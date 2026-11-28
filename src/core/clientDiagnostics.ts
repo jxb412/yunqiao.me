@@ -10,6 +10,7 @@ import { isGatewayCatalogPath, readManagedGatewayModelCatalog } from './agents/c
 import { readOfficialCodexIdentity, getCoexistCatalog } from './gateway/coexist.js';
 import { providerAllowsAnonymous } from './providerEndpoint.js';
 import { registeredWindowsCliPath } from './windowsCliPath.js';
+import { registeredClaudeDesktop } from './windowsClaudeDesktop.js';
 
 export interface ClientDiagnosticCheck {
   id: string;
@@ -48,14 +49,15 @@ async function inspectClient(deps: ActionDeps, payload: unknown): Promise<Client
   const state = states[adapter.id] || (shared ? states['codex-cli'] || states['chatgpt-desktop'] || states['codex-desktop'] : undefined);
   let paths: string[] = [], automatic = false;
   try {
-    const detected = adapter.detect(adapter.category === 'cli' ? await registeredWindowsCliPath() : '');
+    const direct = adapter.detect(adapter.category === 'cli' ? await registeredWindowsCliPath() : '');
+    const detected = adapter.id === 'claude-desktop' ? await registeredClaudeDesktop(direct) : direct;
     const sharedDesktop = adapter.id === 'chatgpt-desktop';
-    add('installation', detected.installed || !adapter.needsInstall ? 'ok' : sharedDesktop && detected.configured ? 'info' : 'warning', '客户端安装', detected.installed || !adapter.needsInstall ? '已检测到客户端或此入口无需安装。' : sharedDesktop ? '尚未确认桌面程序位置。可继续保存与 Codex CLI 共享的编程配置；程序启动与桌面增强需另行确认安装位置。' : '未找到客户端程序。可先安装，再点击“检测本地客户端”；已有配置不代表程序已安装。');
+    add('installation', detected.installed || !adapter.needsInstall ? 'ok' : sharedDesktop && detected.configured ? 'info' : 'warning', '客户端安装', detected.installed || !adapter.needsInstall ? '已检测到客户端或此入口无需安装。' : (detected.detectionError !== direct.detectionError && detected.detectionError) || (sharedDesktop ? '尚未确认桌面程序位置。可继续保存与 Codex CLI 共享的编程配置；程序启动与桌面增强需另行确认安装位置。' : '未找到客户端程序。可先安装，再点击“检测本地客户端”；已有配置不代表程序已安装。'));
     paths = adapter.configPaths();
     automatic = adapter.support === 'automatic';
     add('support', automatic ? 'ok' : 'info', '配置方式', sharedDesktop && automatic ? '可自动备份并写入用户级共享编程配置，遵循 CODEX_HOME；官方登录文件保持不变。' : automatic ? '此客户端提供自动配置适配。' : '此版本需要在客户端内配置，或尚未支持自动接入；请查看接入说明。');
     if (sharedDesktop) add('desktop-capability', detected.supportsCodexConfig ? 'ok' : 'warning', '桌面程序能力', detected.supportsCodexConfig ? '已从桌面安装资源确认 Codex 配置能力；重启后客户端按配置的接口地址、认证和模型发送请求，实际请求仍需验证。' : '尚未确认桌面版本及其读取的配置。可先保存共享配置，再选择实际程序，并在重启后核对请求去向。');
-    const locationError = (!sharedDesktop && detected.detectionError) || (automatic && !paths.length);
+    const locationError = (!sharedDesktop && direct.detectionError) || (automatic && !paths.length);
     add('location', locationError ? 'error' : paths.length ? 'ok' : 'info', '配置位置', locationError ? '无法唯一确认配置目录。请检查是否存在多个版本／配置目录，再重新检测；本次未改写文件。' : paths.length ? '已按当前系统和客户端配置规则确定检查位置。' : '此入口没有已验证的自动配置位置，请在客户端内核对手动配置。');
   } catch {
     add('location', 'error', '配置位置', '无法安全检测客户端或读取配置位置，请检查安装目录与文件权限后重试。');

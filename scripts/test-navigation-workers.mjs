@@ -200,6 +200,30 @@ try {
       }
       assert.equal(detected['chatgpt-desktop'].desktopDetails.executable, desktop);
       assert.equal(inspected.executable, desktop);
+      const claude = detected['claude-desktop'];
+      assert.equal(claude.installed, false);
+      assert.match(claude.detectionError, /安装登记/);
+
+      const registrationApi = path.join(application, 'claude-registration.cjs');
+      await build({ entryPoints: [path.join(base, 'src/core/windowsClaudeDesktop.ts')], outfile: registrationApi, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+      const { registeredClaudeDesktop } = require(registrationApi);
+      const initial = { ...claude, detectionError: undefined };
+      const scan = apps => registeredClaudeDesktop(initial, async () => ({ complete: true, apps }));
+      const pkgRoot = path.join(fixture, 'registered package');
+      const packaged = { family: 'Claude_pzs8sxrjxfjjc', root: pkgRoot, executable: 'app/Claude.exe' };
+      const packagedFile = path.join(pkgRoot, packaged.executable);
+      write(packagedFile, 'fixture manifest target, never launch');
+      assert.equal((await scan([packaged])).command, packagedFile);
+      const squirrel = { id: 'com.squirrel.AnthropicClaude.claude', executable: packagedFile, company: 'Anthropic', product: 'Claude' };
+      assert.equal((await scan([squirrel])).command, packagedFile);
+      const outside = path.join(fixture, 'other', 'claude.exe');
+      write(outside, 'fixture unrelated program, never launch');
+      const rejected = await scan([{ ...packaged, family: 'unrelated_package' }, { ...packaged, executable: '../other/claude.exe' },
+        { ...squirrel, product: 'Claude Code' }, { ...squirrel, executable: path.join(fixture, 'uninstalled', 'claude.exe') }]);
+      assert.equal(rejected.installed, false);
+      assert.equal(rejected.detectionError, undefined);
+      const staleLink = await registeredClaudeDesktop({ ...initial, installed: true, command: path.join(fixture, 'Claude.lnk') }, async () => ({ complete: true, apps: [] }));
+      assert.equal(staleLink.installed, false);
     } finally {
       for (const key of Object.keys(process.env)) delete process.env[key];
       Object.assign(process.env, saved);
