@@ -16,10 +16,26 @@ export interface GatewayModelCatalog {
   yunqiao: { kind: typeof OWNER; providerId: string };
 }
 
+function isValidCatalogId(id: string): boolean {
+  return !!id && id.length <= 400 && !/[\s\u0000-\u001f]/.test(id);
+}
+
 export function isCodexTextModel(model: ProviderModel): boolean {
-  return !!model.id && model.id.length <= 400 && !/[\s\u0000-\u001f]/.test(model.id)
+  return isValidCatalogId(model.id)
     && !/(?:^|[-_./:])(?:image|audio|realtime|tts|transcribe|transcription|embedding|embeddings|whisper|speech|moderation|rerank|reranker|classifier|safety)(?:[-_./:]|$)/i.test(model.id)
     && !/(?:^|\/)(?:dall-e|sora|stable-diffusion|flux)(?:[-_.:/]|$)/i.test(model.id);
+}
+
+const nonChatEndpoints = new Set(['image-generation', 'openai-video', 'embedding', 'embeddings']);
+const chatEndpoints = new Set(['openai', 'openai-response', 'chat/completions', 'responses']);
+
+function isGatewayChatCandidate(model: ProviderModel & { supported_endpoint_types?: unknown }): boolean {
+  const endpoints = model.supported_endpoint_types;
+  if (Array.isArray(endpoints) && endpoints.length) {
+    if (endpoints.every(type => nonChatEndpoints.has(type))) return false;
+    if (endpoints.some(type => chatEndpoints.has(type))) return isValidCatalogId(model.id);
+  }
+  return isCodexTextModel(model);
 }
 
 export function gatewayProviderAvailable(provider: Provider): boolean {
@@ -44,7 +60,7 @@ export function buildGatewayModelCatalog(provider: Provider, templates: readonly
   }
   const seen = new Set<string>();
   let incomplete = false;
-  const models = gatewayProviderAvailable(provider) ? provider.models.filter(isCodexTextModel).flatMap(model => {
+  const models = gatewayProviderAvailable(provider) ? provider.models.filter(isGatewayChatCandidate).flatMap(model => {
     const slug = `${provider.id}/${model.id}`;
     if (seen.has(slug)) return [];
     seen.add(slug);

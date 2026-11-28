@@ -85,6 +85,19 @@ try {
       const disconnected = await f.call('agent.disconnect'); assert(disconnected.ok, disconnected.message); assert.equal(read(f.config), f.configText);
     });
   });
+  await check('网关目录只排除端点明确不支持聊天的候选', () => {
+    const f = fixture('endpoint-types');
+    const models = [
+      { id: 'alpha', supported_endpoint_types: ['openai-video'] },
+      { id: 'beta', supported_endpoint_types: ['image-generation', 'embeddings'] },
+      { id: 'mixed-image', supported_endpoint_types: ['image-generation', 'openai'] },
+      { id: 'untagged' },
+      { id: 'uncertain', supported_endpoint_types: ['openai-video', 'vendor-custom'] },
+      { id: 'invalid id', supported_endpoint_types: ['openai'] },
+    ];
+    const catalog = api.buildGatewayModelCatalog({ ...f.provider, models }, models.map(m => native(m.id)));
+    assert.deepEqual(catalog?.models.map(m => m.slug), ['mixed-image', 'untagged', 'uncertain'].map(id => `${f.provider.id}/${id}`));
+  });
   await check('缺少原生资料或客户端运行中时继续保存配置与 90% 压缩阈值', async () => {
     for (const options of [{ noMetadata: true }, { busy: true }]) {
       const f = fixture('fallback-' + Object.keys(options)[0], undefined, options);
