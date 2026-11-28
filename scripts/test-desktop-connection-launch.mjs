@@ -143,9 +143,20 @@ try {
     const noLaunch = fixture();
     await assert.rejects(api.openDesktopConnection({ ...options, launch: false }, noLaunch.runtime), /调试端口/);
     assert.deepEqual(noLaunch.state.calls, [['portOpen', 9333]]);
-    const running = fixture({ running: async () => ['ChatGPT.exe'] });
-    await assert.rejects(api.openDesktopConnection(options, running.runtime), /正在运行|退出/);
-    assert.equal(running.calls('launchPackaged').length, 0); assert.equal(running.calls('launchProcess').length, 0); assert.equal(running.calls('connect').length, 0);
+    for (const [observed, selectedImages, reason] of [
+      [['ChatGPT.exe', 'codex.exe'], ['ChatGPT.exe'], /选中的 ChatGPT 桌面程序正在运行/],
+      [['codex.exe'], [], /其他 ChatGPT \/ Codex 进程/],
+      [['ChatGPT.exe'], [], /其他 ChatGPT \/ Codex 进程/],
+      [['ChatGPT.exe'], undefined, /暂时无法确认/],
+    ]) {
+      const running = fixture({ running: async (_paths, scope) => {
+        if (scope !== 'selected-desktop') return observed;
+        if (!selectedImages) throw new Error('private error');
+        return selectedImages;
+      } });
+      await assert.rejects(api.openDesktopConnection(options, running.runtime), reason);
+      assert.equal(running.calls('launchPackaged').length, 0); assert.equal(running.calls('launchProcess').length, 0); assert.equal(running.calls('connect').length, 0);
+    }
   });
 
   await test('Missing installation and invalid ports fail before either launch strategy runs', async () => {

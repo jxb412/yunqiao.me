@@ -138,6 +138,24 @@ try {
     assert.equal(child.status, 0, child.stderr);
   });
 
+  test('Gemini indexes native chats in the original project and keeps subagent logs separate from main sessions', () => {
+    const dir = path.join(clients, '.gemini', 'tmp', 'project-slug'), chats = path.join(dir, 'chats');
+    const fixture = [{sessionId: id, kind: 'main'}, {type: 'user', content: 'Gemini project fixture'}, {type: 'gemini', content: 'Fixture answer'}];
+    fs.mkdirSync(path.join(chats, id), {recursive:true});
+    const file = path.join(chats, 'session-2026-11-28T12-00-10000000.jsonl');
+    const child = path.join(chats, id, 'child-fixture.jsonl'), other = path.join(dir, 'session-debug.jsonl');
+    for (const name of [file, child, other]) fs.writeFileSync(name, fixture.map(row => JSON.stringify(row)).join('\n') + '\n');
+    fs.writeFileSync(path.join(dir, '.project_root'), temporary);
+    const rows = api.scanSessions(), main = rows.find(row => row.path === file);
+    assert.equal(main.cwd, temporary); assert.equal(main.project, path.basename(temporary));
+    assert.equal(main.id, id); assert.equal(api.readSession(file)[1].text, 'Fixture answer');
+    assert.ok(api.resumeCommand(main).includes('gemini --resume ' + id));
+    const side = rows.find(row => row.path === child);
+    assert.equal(side.parentSessionId, id); assert.equal(api.resumeCommand(side), '');
+    assert.ok(!rows.some(row => row.path === other)); assert.throws(() => api.readSession(other));
+    fs.unlinkSync(path.join(dir, '.project_root'));
+    assert.equal(api.scanSessions().find(row => row.path === file).id, id);
+  });
   test('sessions without provider metadata keep the original commands on every platform', () => {
     for (const platform of ['win32', 'darwin', 'linux']) {
       assert.equal(api.resumeCommand(summary, platform), `codex resume ${id}`);
@@ -173,23 +191,35 @@ try {
     else console.log('SKIP POSIX shell execution: Git Bash is not installed on this Windows host');
   } else shells.push({ name: 'POSIX sh', shell: '/bin/sh', platform: process.platform, providers: [...common, 'x"y', "x'''y", 'x\u2019y'] });
   for (const { name, shell, platform, providers } of shells) {
-    test(`${name} resumes CodeBuddy inside the literal project directory and restores the calling directory`, () => {
+    for (const client of ['CodeBuddy', 'Gemini CLI']) test(`${name} resumes ${client} in the original project and restores the caller's environment`, () => {
       const folder = "quotes'\u2018\u2019\u201a\u201b & [project] $(exit 99) `tick";
       const projectDir = path.join(temporary, folder);
       fs.mkdirSync(projectDir, { recursive: true });
       const cwd = platform === 'win32' ? projectDir : projectDir.replaceAll('\\', '/').replace(/^([a-z]):\//i, (_, drive) => '/' + drive.toLowerCase() + '/');
-      const command = api.resumeCommand({ ...summary, agent: 'CodeBuddy', canResume: true, cwd }, platform);
+      const binary = client === 'CodeBuddy' ? 'codebuddy' : 'gemini';
+      const profile = platform === 'win32' ? path.join(temporary, "Gemini ' ’资料") : "/tmp/Gemini ' ’资料";
+      const previousHome = process.env.GEMINI_CLI_HOME;
+      const isolation = process.env.AURORA_CLIENT_HOME;
+      let command;
+      try {
+        delete process.env.AURORA_CLIENT_HOME;
+        process.env.GEMINI_CLI_HOME = profile;
+        command = api.resumeCommand({ ...summary, agent: client, canResume: true, cwd }, platform);
+      } finally {
+        if (previousHome === undefined) delete process.env.GEMINI_CLI_HOME; else process.env.GEMINI_CLI_HOME = previousHome;
+        if (isolation !== undefined) process.env.AURORA_CLIENT_HOME = isolation;
+      }
       const script = platform === 'win32'
-        ? `$initial = (Get-Location).Path; function codebuddy { [IO.File]::WriteAllText($env:YUNQIAO_ARGV_REPORT, (ConvertTo-Json -Compress -InputObject @((Get-Location).Path, $args[0], $args[1]))) }; ${command}; if ((Get-Location).Path -ne $initial) { exit 9 }`
-        : `initial="$PWD"; codebuddy() { printf '%s\\0' "${'$'}{PWD##*/}" "$@"; }; ${command}; test "$initial" = "$PWD"`;
+        ? `$initial = (Get-Location).Path; function ${binary} { [IO.File]::WriteAllText($env:YUNQIAO_ARGV_REPORT, (ConvertTo-Json -Compress -InputObject @((Get-Location).Path, $args[0], $args[1], $env:GEMINI_CLI_HOME))) }; ${command}; if ((Get-Location).Path -ne $initial -or $env:GEMINI_CLI_HOME -ne 'original') { exit 9 }`
+        : `initial="$PWD"; ${binary}() { printf '%s\\0' "${'$'}{PWD##*/}" "$@" "$GEMINI_CLI_HOME"; }; ${command}; test "$initial" = "$PWD" && test "$GEMINI_CLI_HOME" = original`;
       fs.rmSync(resultFile, { force: true });
       const file = path.join(temporary, 'codebuddy-argv.sh');
       if (platform !== 'win32') fs.writeFileSync(file, script + '\n');
       const args = platform === 'win32' ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] : [file.replaceAll('\\', '/')];
-      const child = spawnSync(shell, args, { cwd: temporary, env: shellEnv, encoding: 'utf8', windowsHide: true, timeout: 15000 });
+      const child = spawnSync(shell, args, { cwd: temporary, env: {...shellEnv, GEMINI_CLI_HOME:'original'}, encoding: 'utf8', windowsHide: true, timeout: 15000 });
       assert.equal(child.status, 0, child.stderr);
       const actual = platform === 'win32' ? JSON.parse(fs.readFileSync(resultFile, 'utf8')) : child.stdout.split('\0').slice(0, -1);
-      assert.deepEqual([path.basename(actual[0]), ...actual.slice(1)], [folder, '--resume', id]);
+      assert.deepEqual([path.basename(actual[0]), ...actual.slice(1)], [folder, '--resume', id, client === 'Gemini CLI' ? profile : 'original']);
     });
     test(`${name} delivers the exact TOML provider and session ID as process arguments`, () => {
       for (const provider of providers) {

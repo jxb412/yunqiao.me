@@ -3,7 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { getAdapter, type AgentDetection } from '../core/agents/adapters.js';
+import { getAdapter, getDetectionContext, type AgentDetection } from '../core/agents/adapters.js';
+import { inspectDesktopAsync } from '../core/readOnlyJobs.js';
+import { windowsCliExtensions } from '../core/clientPaths.js';
+import { registeredWindowsCliPath } from '../core/windowsCliPath.js';
 import { createMacClientLifecycle, MacLifecycleError } from './clientLifecycleMac.js';
 
 export type ClientKind = 'desktop' | 'cli' | 'service';
@@ -14,7 +17,7 @@ export interface ClientProcess { pid: number; executable: string; started: strin
 export interface ClientLifecycleRuntime {
   platform: NodeJS.Platform;
   home(): string;
-  detect(agentId: string): AgentDetection;
+  detect(agentId: string): AgentDetection | Promise<AgentDetection>;
   resolveTarget(agentId: string, detected: AgentDetection): Promise<ClientTarget | null>;
   validateTarget(target: ClientTarget): boolean;
   listProcesses(target: ClientTarget): Promise<{ processes: ClientProcess[]; uncertain: boolean }>;
@@ -86,15 +89,20 @@ function detached(executable: string, args: string[], cwd?: string): Promise<voi
 // PowerShell can exit successfully before executing its command when stdio is
 // ignored. Let Windows create the console, then require the new shell itself to
 // acknowledge usable terminal handles; the helper's spawn event proves neither.
-const openTerminalScript = `
-$terminal = Start-Process -FilePath $inputData.shell -ArgumentList @('-NoLogo', '-NoProfile', '-NoExit', '-EncodedCommand', [string]$inputData.command) -WorkingDirectory $inputData.workingDirectory -WindowStyle Normal -PassThru
-@{ pid = $terminal.Id } | ConvertTo-Json -Compress
-`;
 const terminalReadyScript = `
 $ErrorActionPreference = 'Stop'
 try {
   if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { throw 'Terminal handles are redirected' }
   Set-Location -LiteralPath $inputData.workingDirectory
+  if ($inputData.profile.CODEX_HOME) { $env:CODEX_HOME = $inputData.profile.CODEX_HOME }
+  if ($inputData.profile.CODEX_SQLITE_HOME) { $env:CODEX_SQLITE_HOME = $inputData.profile.CODEX_SQLITE_HOME }
+  if ($inputData.profile.GEMINI_CLI_HOME) { $env:GEMINI_CLI_HOME = $inputData.profile.GEMINI_CLI_HOME }
+  if ($inputData.profile.CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR = $inputData.profile.CLAUDE_CONFIG_DIR }
+  if ($inputData.isolatedHome -and $inputData.agentId -eq 'claude-code') {
+    $env:HOME = $inputData.isolatedHome
+    $env:USERPROFILE = $inputData.isolatedHome
+    Remove-Item Env:CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue
+  }
   if (!(Test-Path -LiteralPath $inputData.executable -PathType Leaf)) { throw 'Client executable is unavailable' }
   $reply = @{ nonce = $inputData.nonce; pid = $PID; ready = $true } | ConvertTo-Json -Compress
   [IO.File]::WriteAllText($inputData.reply, $reply, (New-Object Text.UTF8Encoding($false)))
@@ -102,6 +110,15 @@ try {
   try { [IO.File]::WriteAllText($inputData.reply, (@{ nonce = $inputData.nonce; pid = $PID; ready = $false } | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false))) } catch { }
   Write-Host 'The client was not started. Please open a new terminal and try again.' -ForegroundColor Red
   return
+}
+if (!$inputData.isolatedHome) {
+  # npm shims may invoke node by name. Inherited environment stays first.
+  try {
+    $inherited = @($env:PATH -split ';')
+    $registered = ([Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')) -split ';'
+    $extra = @($registered | Where-Object { $_ -and $inherited -notcontains $_ })
+    if ($extra.Count) { $env:PATH = ($inherited + $extra) -join ';' }
+  } catch { }
 }
 & $inputData.executable
 `;
@@ -113,12 +130,31 @@ async function openWindowsTerminal(target: ClientTarget, workingDirectory: strin
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'yunqiao-terminal-'));
   const reply = path.join(directory, 'ready.json'), nonce = randomBytes(24).toString('hex');
   try {
-    const source = input({ executable: target.executable, workingDirectory, reply, nonce }) + terminalReadyScript;
+    // Resolve overrides before the new terminal changes to its own working directory.
+    const isolatedHome = process.env.AURORA_CLIENT_HOME ? path.resolve(process.env.AURORA_CLIENT_HOME) : undefined;
+    const profile: Record<string, string> = {};
+    const keys = target.agentId === 'codex-cli' ? ['CODEX_HOME', 'CODEX_SQLITE_HOME'] : target.agentId === 'claude-code' ? ['CLAUDE_CONFIG_DIR'] : target.agentId === 'gemini-cli' ? ['GEMINI_CLI_HOME'] : [];
+    for (const key of keys) {
+      if (isolatedHome && key === 'CLAUDE_CONFIG_DIR') continue;
+      const value = isolatedHome ? (key === 'GEMINI_CLI_HOME' ? isolatedHome : path.join(isolatedHome, '.codex')) : process.env[key];
+      if (value) profile[key] = path.resolve(value);
+    }
+    // Encode the interactive command in the helper, so long Unicode profile
+    // paths do not pass through multiple layers of base64 on one command line.
+    const startup = input({ executable: target.executable, workingDirectory, reply, nonce, agentId: target.agentId, isolatedHome, profile }) + terminalReadyScript;
+    const launch = `
+$startup = @'
+${startup}
+'@
+$command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($startup))
+$terminal = Start-Process -FilePath $inputData.shell -ArgumentList @('-NoLogo','-NoProfile','-NoExit','-EncodedCommand',$command) -WorkingDirectory $inputData.workingDirectory -WindowStyle Normal -PassThru
+@{ pid = $terminal.Id } | ConvertTo-Json -Compress
+`;
     let started: { pid?: number };
-    try { started = await script(openTerminalScript, { shell: powershell(), command: encoded(source), workingDirectory }); }
+    try { started = await script(launch, { shell: powershell(), workingDirectory }); }
     catch { throw new LifecycleError('Windows 未能打开交互终端，请从开始菜单打开终端后重试'); }
     if (!Number.isInteger(started?.pid) || started.pid! <= 0) throw new LifecycleError('Windows 未确认新终端进程，请检查终端窗口后重试');
-    const deadline = Date.now() + 10000;
+    const deadline = Date.now() + 20000;
     while (Date.now() < deadline) {
       let response: { nonce?: string; pid?: number; ready?: boolean } | undefined;
       try {
@@ -267,8 +303,19 @@ $process.Kill()
 const macLifecycle = createMacClientLifecycle();
 export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
   platform: process.platform,
-  home: () => os.homedir(),
-  detect: agentId => getAdapter(agentId)?.detect() || { installed: false, configured: false },
+  home: () => path.resolve(process.env.AURORA_CLIENT_HOME || os.homedir()),
+  async detect(agentId) {
+    if (process.platform === 'win32' && agentId === 'chatgpt-desktop') {
+      // Store registration and resources can take seconds; keep the confirmation window responsive.
+      const desktop = await inspectDesktopAsync(getDetectionContext().exePath);
+      const paths = getAdapter(agentId)!.configPaths();
+      return { installed: desktop.installed, configured: paths.some(file => fs.existsSync(file)), command: desktop.executable,
+        configPath: paths[0], version: desktop.packageVersion || desktop.version, productName: desktop.productName,
+        supportsCodexConfig: desktop.supportsCodexConfig, evidence: desktop.evidence, detectionError: desktop.detectionError, desktopDetails: desktop };
+    }
+    const adapter = getAdapter(agentId);
+    return adapter?.detect(adapter.category === 'cli' ? await registeredWindowsCliPath() : '') || { installed: false, configured: false };
+  },
   async resolveTarget(agentId, detected) {
     const definition = clients[agentId];
     if (process.platform === 'darwin') return macLifecycle.resolveTarget(agentId, definition, detected);
@@ -291,7 +338,7 @@ export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
       executable = found.executable; aumid = found.aumid;
     } else if (!executable) return null;
     if (typeof executable !== 'string' || !path.win32.isAbsolute(executable) || /[\x00-\x1f]/.test(executable)) throw new LifecycleError('未找到可验证的客户端程序路径');
-    if (definition.kind === 'cli' && !path.extname(executable)) executable = ['.exe', '.cmd', '.bat'].map(extension => executable + extension).find(file => { try { return fs.statSync(file).isFile(); } catch { return false; } });
+    if (definition.kind === 'cli' && !path.extname(executable)) executable = windowsCliExtensions({ platform: 'win32', home: os.homedir(), environment: process.env }).map(extension => executable + extension).find(file => { try { return fs.statSync(file).isFile(); } catch { return false; } });
     if (!executable) throw new LifecycleError('未找到可直接启动的 Windows 命令，请在终端手动运行客户端');
     const extension = path.extname(executable).toLowerCase(), basename = path.basename(executable).slice(0, -extension.length).toLowerCase();
     if (!definition.binaries.some(name => name.toLowerCase() === basename) || !(definition.kind === 'desktop' ? ['.exe'] : ['.exe', '.cmd', '.bat']).includes(extension)) throw new LifecycleError('检测到的启动目标与此客户端不匹配，请检查安装路径');
@@ -352,12 +399,14 @@ export function createClientLifecycle(runtime: ClientLifecycleRuntime) {
   async function describeClientLifecycle(payload: unknown): Promise<ClientLifecycleInfo> {
     const agentId = selected(payload), definition = clients[agentId], base = { ok: true as const, agentId, kind: definition.kind };
     if (definition.kind === 'service') return { ...base, installed: false, supported: false, message: '这是模型 API 服务，无需重新启动本机程序' };
-    if (!['win32', 'darwin'].includes(runtime.platform)) return { ...base, installed: runtime.detect(agentId).installed, supported: false, message: '此系统暂不支持自动重启，请保存工作后手动退出并打开客户端' };
-    const detected = runtime.detect(agentId);
+    let installed = false;
     try {
+      const detected = await runtime.detect(agentId);
+      installed = detected.installed;
+      if (!['win32', 'darwin'].includes(runtime.platform)) return { ...base, installed, supported: false, message: '此系统暂不支持自动重启，请保存工作后手动退出并打开客户端' };
       const target = await runtime.resolveTarget(agentId, detected);
       return { ...base, installed: !!target, supported: !!target, message: !target ? `未检测到 ${definition.name}，请先完成安装并重新检测` : definition.kind === 'cli' ? '在新的终端窗口打开客户端；原终端会话保留，请自行结束旧会话后加载新配置' : '强制结束客户端进程后重新打开，包含托盘和后台运行的客户端；未运行时直接启动。当前会话会中断，未保存内容可能丢失，请先保存工作' };
-    } catch (error) { return { ...base, installed: detected.installed, supported: false, message: error instanceof LifecycleError || error instanceof MacLifecycleError ? error.message : '无法确认客户端安装位置，请重新检测或手动打开' }; }
+    } catch (error) { return { ...base, installed, supported: false, message: error instanceof LifecycleError || error instanceof MacLifecycleError ? error.message : '无法确认客户端安装位置，请重新检测或手动打开' }; }
   }
   async function restartClient(payload: unknown): Promise<ClientLifecycleResult> {
     const agentId = selected(payload), definition = clients[agentId], existing = flights.get(agentId);
@@ -366,7 +415,7 @@ export function createClientLifecycle(runtime: ClientLifecycleRuntime) {
       const result = (ok: boolean, operation: ClientLifecycleResult['operation'], message: string): ClientLifecycleResult => ({ ok, agentId, kind: definition.kind, operation, message });
       if (!['win32', 'darwin'].includes(runtime.platform) || definition.kind === 'service') return result(false, 'unsupported', definition.kind === 'service' ? '模型 API 服务无需重启本机程序' : '此系统暂不支持自动重启，请手动退出并打开客户端');
       try {
-        const target = await runtime.resolveTarget(agentId, runtime.detect(agentId));
+        const target = await runtime.resolveTarget(agentId, await runtime.detect(agentId));
         if (!target) return result(false, 'failed', `未检测到 ${definition.name}，请先完成安装并重新检测`);
         if (!runtime.validateTarget(target)) return result(false, 'failed', '客户端程序已变化，请重新检测后再操作');
         if (definition.kind === 'cli') {
@@ -406,13 +455,32 @@ export function createClientLifecycle(runtime: ClientLifecycleRuntime) {
         }
         if (!runtime.validateTarget(target)) return result(false, 'failed', '客户端程序在退出期间已变化，请重新检测后再打开');
         await runtime.startDesktop(target);
-        const deadline = runtime.now() + 10000;
+        const verifyStoreWindow = runtime.platform === 'win32' && !!target.aumid && agentId === 'chatgpt-desktop';
+        const deadline = runtime.now() + (verifyStoreWindow ? 45000 : 10000);
+        let sawProcess = false;
+        let windowOwners = new Set<string>();
         while (true) {
           const started = await runtime.listProcesses(target);
           if (started.uncertain) return result(false, 'failed', '已发出启动请求，但无法确认客户端进程，请检查客户端窗口');
-          if (started.processes.length) return result(true, initial.processes.length ? 'restarted' : 'started', initial.processes.length ? '客户端进程已结束并重新启动' : '客户端已启动');
-          if (runtime.now() >= deadline) return result(false, 'failed', `已发出启动请求，但未检测到客户端运行，请从${runtime.platform === 'darwin' ? 'Finder' : '开始菜单'}手动打开并检查安装`);
-          await runtime.delay(300);
+          const operation = initial.processes.length ? 'restarted' : 'started';
+          if (verifyStoreWindow) {
+            // Store activation can return before a process exists. Electron helpers share
+            // the executable, so verify a window owner across consecutive observations.
+            const visible = started.processes.filter(process => process.hasWindow).map(process => `${process.pid}:${process.started}`);
+            if (visible.some(owner => windowOwners.has(owner))) return result(true, operation, '已确认 ChatGPT 桌面主窗口已打开。');
+            windowOwners = new Set(visible);
+            sawProcess ||= started.processes.length > 0;
+            if (runtime.now() >= deadline) {
+              if (visible.length) return result(false, 'failed', '刚检测到 ChatGPT 主窗口，尚未确认窗口持续打开。请先查看任务栏。');
+              if (started.processes.length) return result(false, 'failed', 'ChatGPT 进程在后台运行，尚未发现主窗口。请查看任务栏和系统托盘。');
+              if (sawProcess) return result(false, 'failed', 'ChatGPT 进程启动后已退出。请在 Microsoft Store 的“库”中打开 ChatGPT，查看系统提示。');
+              return result(false, 'failed', '已向 Windows 请求启动 ChatGPT，在等待时间内未观察到客户端进程。请在 Microsoft Store 的“库”中打开 ChatGPT，检查启动提示。');
+            }
+          } else {
+            if (started.processes.length) return result(true, operation, initial.processes.length ? '客户端进程已结束并重新启动' : '客户端已启动');
+            if (runtime.now() >= deadline) return result(false, 'failed', `已发出启动请求，但未检测到客户端运行，请从${runtime.platform === 'darwin' ? 'Finder' : '开始菜单'}手动打开并检查安装`);
+          }
+          await runtime.delay(verifyStoreWindow ? 1000 : 300);
         }
       } catch (error) { return result(false, 'failed', error instanceof LifecycleError || error instanceof MacLifecycleError ? error.message : '客户端操作未完成，请检查安装或手动退出后重新打开'); }
     })();

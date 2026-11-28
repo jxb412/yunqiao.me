@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { getNodeValue, parseTree, type ParseError } from 'jsonc-parser/lib/esm/main.js';
 import { parse as parseToml } from 'smol-toml';
 import type { AuroraStore, Provider } from './store/index.js';
 import type { ProtocolName } from './types.js';
 import { atomicWrite, readText } from './agents/configFiles.js';
+import { parseGeminiSettings } from './agents/geminiSettings.js';
 import { CLAUDE_DESKTOP_PROFILE, resolveClaudeDesktopConfig } from './claudeDesktopPaths.js';
+import { claudeGlobalConfigPath, usesClaudeCloudProvider } from './agents/claudeCodeSettings.js';
 import { isValidContextWindow } from './modelContext.js';
 
 export type LocalSourceStatus = 'imported' | 'updated' | 'unchanged' | 'linked' | 'modified' | 'ignored' | 'missing-key' | 'unsupported' | 'missing-file';
@@ -48,6 +51,48 @@ const validKey = (v: unknown): v is string => typeof v === 'string' && v.length 
   && !/[\s\u0000-\u001f]/.test(v) && !dynamic(v) && !/^(?:your[-_]?|replace[-_]?|example|placeholder|undefined|null|sk-ant-oat)/i.test(v)
   && !/^eyJ[^.]+\.[^.]+\.[^.]+$/.test(v);
 const modelId = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 300 && !/[\s\u0000-\u001f]/.test(v) && !dynamic(v);
+
+function openCodeProviders(ctx: Context, read: (file: string, label: string) => string | undefined, warnings: string[]) {
+  const env = ctx.environment;
+  const dir = path.join(env.XDG_CONFIG_HOME || path.join(ctx.home, '.config'), 'opencode');
+  const files = [path.join(dir, 'config.json'), path.join(dir, 'opencode.json'), path.join(dir, 'opencode.jsonc')];
+  if (env.OPENCODE_CONFIG) files.push(env.OPENCODE_CONFIG);
+  for (const extra of [path.join(ctx.home, '.opencode'), env.OPENCODE_CONFIG_DIR]) {
+    if (extra) files.push(path.join(extra, 'opencode.json'), path.join(extra, 'opencode.jsonc'));
+  }
+  const providers = new Map<string, { source: string; config: Record<string, any> }>();
+  let enabled: string[] | undefined, disabled: string[] = [];
+  for (const file of files) {
+    if (!path.isAbsolute(file)) {
+      warnings.push('OpenCode 的配置使用相对路径，实际位置取决于终端工作目录。请核对后手动导入。');
+      return [];
+    }
+    if (!fs.existsSync(file)) continue;
+    const raw = read(file, 'OpenCode');
+    if (raw === undefined) return [];
+    const errors: ParseError[] = [];
+    const tree = parseTree(raw.replace(/^\uFEFF/, ''), errors, { allowTrailingComma: true });
+    const parsed = tree && getNodeValue(tree);
+    if (errors.length || !object(parsed) || (parsed.provider !== undefined && !object(parsed.provider))) {
+      warnings.push('OpenCode 配置无法解析，已暂停本次 OpenCode 导入，请检查已有的 JSON 或 JSONC 配置。');
+      return [];
+    }
+    if (Array.isArray(parsed.enabled_providers)) enabled = parsed.enabled_providers;
+    if (Array.isArray(parsed.disabled_providers)) disabled = parsed.disabled_providers;
+    for (const [id, config] of Object.entries(parsed.provider || {})) {
+      if (!object(config)) continue;
+      const prior = providers.get(id);
+      const models: Record<string, any> = Object.assign(Object.create(null), prior?.config.models);
+      for (const [name, model] of Object.entries(config.models || {})) {
+        if (object(model)) models[name] = { ...models[name], ...model };
+      }
+      providers.set(id, { source: prior?.source ?? file, config: { ...prior?.config, ...config,
+        options: { ...prior?.config.options, ...config.options }, models } });
+    }
+  }
+  return [...providers].filter(([id]) => !disabled.includes(id) && (!enabled || enabled.includes(id)))
+    .map(([id, { source, config }]) => ({ id, file: source, config }));
+}
 
 function codexStaticHeadersSupported(value: unknown): boolean {
   if (value === undefined) return true;
@@ -141,9 +186,9 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
       return readText(file);
     } catch { warnings.push(`${label}：配置不是可安全读取的普通文件，已跳过。`); return undefined; }
   };
-  const json = (file: string, label: string): Record<string, any> | undefined => {
+  const json = (file: string, label: string, parse: (text: string) => unknown = JSON.parse): Record<string, any> | undefined => {
     const raw = read(file, label); if (raw === undefined) return undefined;
-    try { const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')); if (!object(parsed)) throw new Error(); return parsed; }
+    try { const parsed = parse(raw.replace(/^\uFEFF/, '')); if (!object(parsed)) throw new Error(); return parsed; }
     catch { warnings.push(`${label}：JSON 配置无效，已跳过；没有改写源文件。`); return undefined; }
   };
   const add = (s: LocalClientSource, name: string, format: ProtocolName, base: unknown, key: unknown, models: unknown[], context?: Candidate['context']): void => {
@@ -226,7 +271,7 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
     if (claude.apiKeyHelper || claude.api_key_helper) note(s, 'unsupported', 'API Key 由动态助手提供，未执行助手。');
     else {
       const env = object(claude.env) ? claude.env : {};
-      if (env.CLAUDE_CODE_USE_BEDROCK || env.CLAUDE_CODE_USE_VERTEX || env.CLAUDE_CODE_USE_FOUNDRY) note(s, 'unsupported', '当前使用云平台身份认证，请按对应平台手动配置。');
+      if (usesClaudeCloudProvider(env)) note(s, 'unsupported', '当前使用云平台身份认证，请按对应平台手动配置。');
       else if (env.ANTHROPIC_AUTH_TOKEN && env.ANTHROPIC_API_KEY && env.ANTHROPIC_AUTH_TOKEN !== env.ANTHROPIC_API_KEY) note(s, 'unsupported', '同时存在不同认证字段，需手动确认密钥优先级。');
       else if (env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_BASE_URL) add(s, 'Claude Code · 本机配置', 'anthropic', env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com', env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN,
         [env.ANTHROPIC_MODEL, env.ANTHROPIC_DEFAULT_OPUS_MODEL, env.ANTHROPIC_DEFAULT_SONNET_MODEL, env.ANTHROPIC_DEFAULT_HAIKU_MODEL]);
@@ -237,7 +282,7 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
   const claudeOAuth = object(claudeCredentials?.claudeAiOauth) ? claudeCredentials.claudeAiOauth : undefined;
   if (claudeOAuth) account('claude', 'Claude 官方账号', claudeCredentialsFile, 'anthropic', claudeOAuth.accessToken ?? claudeOAuth.access_token, claudeOAuth);
   else {
-    const accountFile = path.join(ctx.home, '.claude.json');
+    const accountFile = claudeGlobalConfigPath(ctx.home, ctx.environment.CLAUDE_CONFIG_DIR);
     const record = json(accountFile, 'Claude 本地账号记录');
     if (object(record?.oauthAccount)) account('claude', 'Claude 官方账号', accountFile, 'anthropic', undefined, record.oauthAccount);
   }
@@ -254,8 +299,15 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
         if (!profile) continue;
         const s = source('claude-desktop', `Claude 桌面 · ${textValue(profile.name) || entry.replace(/\.json$/, '')}`, file);
         if (entry === `${CLAUDE_DESKTOP_PROFILE}.json`) { note(s, 'ignored', '云桥管理的桌面 profile 不重复导入。'); continue; }
-        if (profile.inferenceProvider !== 'gateway' || !['bearer', 'api-key', 'x-api-key'].includes(profile.inferenceGatewayAuthScheme)) {
+        const kind = profile.inferenceCredentialKind;
+        if (kind !== undefined && kind !== 'static' || kind === undefined && (profile.inferenceCredentialHelper || profile.inferenceGatewayOidc || profile.inferenceIdpOidc)) {
+          note(s, 'unsupported', '此 profile 使用动态认证，请在 Claude 桌面版中管理其凭据。'); continue;
+        }
+        if (profile.inferenceProvider !== 'gateway' || !['bearer', 'api-key', 'x-api-key'].includes(profile.inferenceGatewayAuthScheme ?? 'bearer')) {
           note(s, 'unsupported', '此 profile 的认证协议不明确，需手动配置。'); continue;
+        }
+        if (typeof profile.inferenceGatewayApiKey === 'string' && profile.inferenceGatewayApiKey.startsWith('__sealed__:')) {
+          note(s, 'missing-key', 'Claude 桌面版已加密保存 API Key，请在供应商设置中填写原密钥。'); continue;
         }
         const models = Array.isArray(profile.inferenceModels) ? profile.inferenceModels.map((m: unknown) => object(m) ? m.name : m) : [];
         add(s, s.label, 'anthropic', profile.inferenceGatewayBaseUrl, profile.inferenceGatewayApiKey, models);
@@ -280,23 +332,33 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
       return values;
     } catch { warnings.push(`${label}：环境文件包含重复、复杂或不明确的值，已跳过。`); return undefined; }
   };
-  const geminiDir = path.join(ctx.home, '.gemini'), geminiEnvFile = path.join(geminiDir, '.env');
+  const geminiDir = path.join(ctx.environment.GEMINI_CLI_HOME || ctx.home, '.gemini'), geminiEnvFile = path.join(geminiDir, '.env');
   const geminiEnv = envFile(geminiEnvFile, 'Gemini CLI');
-  const geminiSettings = json(path.join(geminiDir, 'settings.json'), 'Gemini CLI 设置');
+  const geminiSettings = json(path.join(geminiDir, 'settings.json'), 'Gemini CLI 设置', parseGeminiSettings);
   if (geminiEnv) add(source('gemini-cli', 'Gemini CLI · 本机环境配置', geminiEnvFile), 'Gemini CLI · 本机配置', 'gemini', geminiEnv.GOOGLE_GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com', geminiEnv.GEMINI_API_KEY, [geminiEnv.GEMINI_MODEL ?? geminiSettings?.model?.name]);
   const geminiOauthFile = path.join(geminiDir, 'oauth_creds.json'), geminiOauth = json(geminiOauthFile, 'Gemini 官方登录记录');
   if (geminiOauth && (geminiOauth.access_token || geminiOauth.refresh_token)) account('gemini', 'Google 官方账号（Gemini CLI）', geminiOauthFile, 'gemini', geminiOauth.access_token ?? geminiOauth.refresh_token, geminiOauth);
 
-  const qwenFile = path.join(ctx.home, '.qwen', '.env'), qwenEnv = envFile(qwenFile, 'Qwen Code');
-  if (qwenEnv) add(source('qwen-code', 'Qwen Code · 本机环境配置', qwenFile), 'Qwen Code · 本机配置', 'openai-chat', qwenEnv.OPENAI_BASE_URL, qwenEnv.OPENAI_API_KEY, [qwenEnv.OPENAI_MODEL]);
-  const openCodeFile = path.join(ctx.environment.XDG_CONFIG_HOME || path.join(ctx.home, '.config'), 'opencode', 'opencode.json');
-  const openCode = json(openCodeFile, 'OpenCode');
-  if (object(openCode?.provider)) for (const [id, value] of Object.entries(openCode.provider)) {
-    if (!object(value)) continue;
-    const s = source('opencode', `OpenCode · ${textValue(value.name) || id}`, openCodeFile, id);
+  const legacyQwen = path.join(ctx.home, '.qwen', '.env'), qwenHome = ctx.environment.QWEN_HOME;
+  const qwenDir = !qwenHome ? path.dirname(legacyQwen)
+    : /^~(?:[/\\]|$)/.test(qwenHome) ? path.join(ctx.home, ...qwenHome.slice(1).split(/[/\\]+/)) : qwenHome;
+  if (path.isAbsolute(qwenDir)) {
+    const activeFile = path.join(qwenDir, '.env');
+    const qwenFile = fs.existsSync(activeFile) ? activeFile : legacyQwen;
+    const qwenEnv = envFile(qwenFile, 'Qwen Code');
+    if (qwenEnv) add(source('qwen-code', 'Qwen Code · 本机环境配置', qwenFile), 'Qwen Code · 本机配置', 'openai-chat', qwenEnv.OPENAI_BASE_URL, qwenEnv.OPENAI_API_KEY, [qwenEnv.OPENAI_MODEL]);
+  } else warnings.push('QWEN_HOME 使用相对路径，配置位置取决于启动 qwen 的工作目录。请核对后手动导入。');
+  for (const { id, file, config: value } of openCodeProviders(ctx, read, warnings)) {
+    const s = source('opencode', `OpenCode · ${textValue(value.name) || id}`, file, id);
     const format: ProtocolName | undefined = value.npm === '@ai-sdk/openai-compatible' ? 'openai-chat' : value.npm === '@ai-sdk/anthropic' ? 'anthropic' : undefined;
     if (!format) { note(s, 'unsupported', '仅自动读取明确声明的 OpenAI 兼容或 Anthropic provider。'); continue; }
-    add(s, s.label, format, value.options?.baseURL, value.options?.apiKey, object(value.models) ? Object.keys(value.models) : []);
+    const models = Object.entries(value.models).flatMap(([alias, model]) => {
+      if (!object(model) || (model.provider?.npm && model.provider.npm !== value.npm)) return [];
+      if (Array.isArray(value.blacklist) && value.blacklist.includes(alias)) return [];
+      if (Array.isArray(value.whitelist) && !value.whitelist.includes(alias)) return [];
+      return [model.id ?? alias];
+    });
+    add(s, s.label, format, value.options?.baseURL, value.options?.apiKey, models);
   }
   const copilotRoot = ctx.platform === 'win32' ? ctx.environment.APPDATA || path.join(ctx.home, 'AppData', 'Roaming')
     : ctx.environment.XDG_CONFIG_HOME || path.join(ctx.home, '.config');

@@ -118,7 +118,8 @@ function Get-FixturePortState {
     [IO.File]::WriteAllText($fixtureData.observationLog, (@{ checks=$script:contextPortChecks; elapsed=([DateTime]::UtcNow - $script:contextStarted).TotalMilliseconds } | ConvertTo-Json -Compress))
     if ($fixtureData.contextNeverReady) { return 'empty' }
     if ($fixtureData.contextPort) { return [string]$fixtureData.contextPort }
-    if (([DateTime]::UtcNow - $script:contextStarted).TotalMilliseconds -lt 150) { return 'empty' }
+    # Force one pending observation even when fixture setup or scheduling took longer than 150 ms.
+    if ($script:contextPortChecks -eq 1 -or ([DateTime]::UtcNow - $script:contextStarted).TotalMilliseconds -lt 150) { return 'empty' }
     return 'ready'
   }
   if ($fixtureData.portAfter) { return [string]$fixtureData.portAfter }

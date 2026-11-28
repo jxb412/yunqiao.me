@@ -396,7 +396,7 @@ async function nativeRun(request: WindowsPackagedLaunchRequest): Promise<Windows
   });
 }
 
-function knownPackagePath(executable: string): boolean {
+export function knownPackagePath(executable: string): boolean {
   if (/(?:^|[\\/])WindowsApps(?:[\\/]|$)/i.test(executable)) return true;
   let current = path.dirname(executable);
   for (let depth = 0; depth < 8; depth++) {

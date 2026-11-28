@@ -1,9 +1,11 @@
 /** Native picker boundary with isolated files and injected dialog/disconnect; never launches a client. */
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { mock } from 'node:test';
 import { build } from 'esbuild';
 
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'yunqiao-desktop-select-')));
@@ -13,7 +15,7 @@ let passed = 0;
 const check = async (name, fn) => { await fn(); passed++; console.log('PASS ' + name); };
 try {
   const bundle = path.join(scratch, 'api.cjs');
-  await build({ stdin: { contents: "export * from './src/main/clientDesktopSelection.ts'; export * from './src/core/store/index.ts'; export * from './src/core/gateway/security.ts';", loader: 'ts', resolveDir: root }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent' });
+  await build({ stdin: { contents: "export * from './src/main/clientDesktopSelection.ts'; export * from './src/core/store/index.ts'; export * from './src/core/gateway/security.ts'; export { getAdapter } from './src/core/agents/adapters.ts'; export { inspectCodingDesktop, detectCodingDesktop } from './src/core/desktopDetection.ts';", loader: 'ts', resolveDir: root }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent' });
   const api = createRequire(import.meta.url)(bundle);
   let serial = 0;
   function fixture(platform = 'win32') {
@@ -53,6 +55,79 @@ try {
     assert.equal(f.disconnects(), 1); assert.equal(fs.existsSync(path.join(f.folder, '.codex', 'config.toml')), false);
     assert.deepEqual(f.options().filters[0].extensions, ['exe']);
     await api.selectClientDesktop(f.store, { agentId: 'chatgpt-desktop' }, f.runtime); assert.equal(f.disconnects(), 1);
+  });
+  await check('Windows selection shows the registered package version and falls back to the executable version', async () => {
+    const f = fixture('win32'), inspect = f.runtime.inspect;
+    const packageVersion = '26.1120.6357.0', executableVersion = '1.2.0';
+    for (const [registered, binary, expected] of [
+      [packageVersion, executableVersion, packageVersion],
+      [packageVersion, undefined, packageVersion],
+      [undefined, executableVersion, executableVersion],
+      [undefined, undefined, undefined],
+    ]) {
+      f.runtime.inspect = file => ({ ...inspect(file), packageVersion: registered, version: binary });
+      const result = await api.selectClientDesktop(f.store, { agentId: 'chatgpt-desktop' }, f.runtime);
+      assert.equal(result.ok, true); assert.equal(result.detected.version, expected);
+    }
+  });
+  if (process.platform === 'win32') await check('The default picker and saved adapter only use a manifest for its exact executable', async () => {
+    const f = fixture(), packageRoot = path.join(f.folder, '自定义 O’Neil Store'), current = path.join(packageRoot, 'app', 'ChatGPT.exe');
+    fs.mkdirSync(path.dirname(current), { recursive: true });
+    fs.writeFileSync(path.join(packageRoot, 'AppxManifest.xml'), 'private marker'); fs.writeFileSync(current, 'private fixture');
+    const other = path.join(packageRoot, 'ChatGPT.exe'); fs.writeFileSync(other, 'private fixture');
+    delete f.runtime.inspect; delete process.env.AURORA_CLIENT_HOME;
+    const oldCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = path.join(f.folder, '.codex');
+    const queries = [];
+    const powershell = mock.method(childProcess, 'execFileSync', (file, args) => {
+      assert.equal(path.basename(file).toLowerCase(), 'powershell.exe');
+      const script = Buffer.from(args.at(-1), 'base64').toString('utf16le');
+      assert(script.includes('Get-Item -LiteralPath $file')); assert(!script.includes('CurrentVersion\\Uninstall'));
+      const encoded = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(script)?.[1];
+      const literal = Buffer.from(encoded, 'base64').toString('utf8');
+      assert([current, other, f.executable].includes(literal)); assert(!script.includes(literal));
+      const appx = script.includes('Get-AppxPackageManifest');
+      queries.push(appx);
+      return 'binary:{"version":"1.2.0","name":"ChatGPT"}\n' + (appx ? 'appx:' + JSON.stringify({
+        name: 'OpenAI.Codex', root: packageRoot, version: '26.1120.6357.0', executables: ['app/ChatGPT.exe'],
+      }) : '');
+    });
+    try {
+      for (const [target, expected, registered] of [[current, '26.1120.6357.0', true], [other, '1.2.0', true], [f.executable, '1.2.0', false]]) {
+        f.runtime.choose = async () => ({ canceled: false, filePaths: [target] });
+        const selected = await api.selectClientDesktop(f.store, { agentId: 'chatgpt-desktop' }, f.runtime);
+        assert(selected.ok); assert.equal(selected.detected.version, expected);
+        assert.equal(api.getAdapter('chatgpt-desktop').detect().version, expected);
+        assert.deepEqual(queries.splice(0), [registered, registered]);
+      }
+      const registeredVersions = new Map([[current.toLowerCase(), '26.1120.6357.0']]);
+      assert.equal(api.inspectCodingDesktop(current, {}, registeredVersions).packageVersion, '26.1120.6357.0');
+      assert.deepEqual(queries, [false], 'automatic detection already supplied the registration inventory');
+    } finally {
+      powershell.mock.restore(); process.env.AURORA_CLIENT_HOME = f.folder;
+      if (oldCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldCodexHome;
+    }
+  });
+  await check('Automatic discovery skips an incomplete newer version and stops at the first coding desktop', () => {
+    const f = fixture(), installation = path.join(f.folder, 'AppData', 'Local', 'Programs', 'ChatGPT');
+    const shells = ['3.0', '2.0', '1.0'].map(version => path.join(installation, 'app-' + version, 'ChatGPT.exe'));
+    for (const shell of shells) { fs.mkdirSync(path.dirname(shell), { recursive: true }); fs.writeFileSync(shell, 'private fixture'); }
+    const resources = path.join(path.dirname(shells[1]), 'resources');
+    fs.mkdirSync(path.join(resources, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(resources, 'app', 'package.json'), '{"main":"index.js"}');
+    fs.writeFileSync(path.join(resources, 'app', 'index.js'), 'require("electron");');
+    fs.writeFileSync(path.join(resources, 'app-server.exe'), 'private fixture');
+    const inspected = [], stat = fs.statSync;
+    const files = mock.method(fs, 'statSync', (file, options) => {
+      if (options === undefined && shells.includes(file)) inspected.push(file);
+      return stat(file, options);
+    });
+    try {
+      const detect = () => api.detectCodingDesktop(undefined, { platform: 'win32', isolatedHome: f.folder });
+      assert.equal(detect().executable, shells[1]); assert.deepEqual(inspected.splice(0), shells.slice(0, 2));
+      fs.unlinkSync(path.join(resources, 'app-server.exe'));
+      assert.equal(detect().executable, shells[0]); assert.deepEqual(inspected, shells);
+    } finally { files.mock.restore(); }
   });
   await check('macOS picker accepts the .app bundle as a single file without selecting an internal helper', async () => {
     const f = fixture('darwin');

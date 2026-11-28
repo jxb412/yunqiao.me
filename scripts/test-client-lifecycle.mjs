@@ -14,6 +14,23 @@ try {
   const bundle = path.join(temporary, 'lifecycle.cjs');
   await build({ entryPoints: ['src/main/clientLifecycle.ts'], outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const api = createRequire(import.meta.url)(bundle);
+  if (process.platform === 'win32') await check('The restart preflight inspects ChatGPT off the main thread', async () => {
+    const workerFile = path.join(temporary, 'read-only-worker.cjs');
+    const executable = path.join(temporary, 'selected', 'ChatGPT.exe');
+    fs.writeFileSync(workerFile, `
+      const { parentPort, workerData } = require('node:worker_threads');
+      if (workerData.job !== 'desktop.detect') throw Error('Unexpected job');
+      parentPort.postMessage({ ok: true, value: {
+        installed: true, executable: ${JSON.stringify(executable)}, packageVersion: '1.2.3.4', supportsCodexConfig: false, evidence: []
+      } });
+    `);
+    let yielded = false;
+    setImmediate(() => { yielded = true; });
+    const detected = await api.nativeClientLifecycleRuntime.detect('chatgpt-desktop');
+    assert.equal(detected.command, executable);
+    assert.equal(detected.version, '1.2.3.4');
+    assert.equal(yielded, true);
+  });
   const processEntry = (patch = {}) => ({ pid: 987651, executable: 'C:\\Apps\\Claude\\Claude.exe', started: '638989000000000000', ownerSid: 'S-1-5-21-fixture', sessionId: 2, hasWindow: true, ...patch });
   function fixture(overrides = {}) {
     let now = 0;
@@ -143,6 +160,35 @@ try {
     assert.equal((await f.restartClient({ agentId: 'claude-desktop' })).ok, true); assert.equal(f.state.starts[0].aumid, 'Claude_fixture!App');
     const never = fixture({ startDesktop: async () => {} }); const result = await never.restartClient({ agentId: 'claude-desktop' }); assert.equal(result.ok, false); assert.match(result.message, /未检测到客户端运行/); assert(never.state.delayCount <= 34);
   });
+  await check('Store ChatGPT waits for its desktop window after a slow activation or windowless helper', async () => {
+    for (const earlyHelper of [false, true]) {
+      const f = fixture();
+      f.runtime.resolveTarget = async () => ({ ...f.target, agentId: 'chatgpt-desktop', aumid: 'OpenAI.Codex_fixture!App' });
+      f.runtime.listProcesses = async () => {
+        const showWindow = f.runtime.now() >= 19380;
+        const helper = earlyHelper && f.runtime.now() >= 900;
+        const processes = f.state.starts.length && (helper || showWindow) ? [processEntry({ hasWindow: showWindow })] : [];
+        return { processes, uncertain: false };
+      };
+      const result = await f.restartClient({ agentId: 'chatgpt-desktop' });
+      assert.equal(result.operation, 'started'); assert.match(result.message, /主窗口/);
+      assert(f.runtime.now() >= 20380); assert.equal(f.state.starts.length, 1);
+    }
+  });
+  await check('Failed Store ChatGPT activation distinguishes a remaining background process, early exit and no process', async () => {
+    for (const outcome of ['background', 'exit', 'transient-window', 'no-process']) {
+      const f = fixture();
+      f.runtime.resolveTarget = async () => ({ ...f.target, agentId: 'chatgpt-desktop', aumid: 'OpenAI.Codex_fixture!App' });
+      f.runtime.listProcesses = async () => {
+        const transient = ['exit', 'transient-window'].includes(outcome) && f.runtime.now() >= 900 && f.runtime.now() < 1440;
+        const show = f.state.starts.length && (outcome === 'background' || transient);
+        return { processes: show ? [processEntry({ hasWindow: outcome === 'transient-window' })] : [], uncertain: false };
+      };
+      const result = await f.restartClient({ agentId: 'chatgpt-desktop' });
+      assert.equal(result.ok, false); assert.equal(f.state.starts.length, 1); assert.equal(f.state.closes.length, 0);
+      assert.match(result.message, { background: /后台运行/, exit: /已退出/, 'transient-window': /已退出/, 'no-process': /未观察到/ }[outcome]);
+    }
+  });
   await check('CLI actions only open a new terminal in the home directory', async () => {
     const f = fixture({ listProcesses: async () => { throw new Error('must not enumerate CLI processes'); }, closeProcess: async () => { throw new Error('must not close CLI'); } });
     const result = await f.restartClient({ agentId: 'codex-cli' }); assert.equal(result.operation, 'opened-terminal'); assert.equal(result.ok, true); assert.match(result.message, /查看启动结果/); assert.match(result.message, /原终端会话仍保留/); assert.equal(f.state.terminals[0].cwd, 'C:\\Users\\Fixture User'); assert.equal(f.state.closes.length, 0); assert.equal(f.state.starts.length, 0);
@@ -162,6 +208,14 @@ try {
     const f = fixture({ startDesktop: async () => { throw new Error('fixture-private-network-token'); } });
     const result = await f.restartClient({ agentId: 'claude-desktop' }); assert.equal(result.ok, false); assert(!JSON.stringify(result).includes('fixture-private'));
   });
+  await check('A failed installation probe leaves client controls usable and returns safe manual guidance', async () => {
+    const f = fixture({ detect: async () => { throw new Error('fixture-private-path'); } });
+    const info = await f.describeClientLifecycle({ agentId: 'codex-cli' });
+    assert.equal(info.ok, true); assert.equal(info.installed, false); assert.equal(info.supported, false);
+    assert.match(info.message, /手动打开/); assert(!info.message.includes('fixture-private'));
+    const retry = await f.restartClient({ agentId: 'codex-cli' });
+    assert.equal(retry.ok, false); assert.equal(retry.operation, 'failed'); assert.equal(f.state.terminals.length, 0);
+  });
   if (process.platform === 'win32') await check('Native target validation rejects arbitrary executables and treats npm command shims as literal files', async () => {
     const dir = path.join(temporary, "path with spaces and ' quote"); fs.mkdirSync(dir); const shim = path.join(dir, 'codex.cmd'); fs.writeFileSync(shim, '@rem isolated non-executed fixture\r\n');
     const target = await api.nativeClientLifecycleRuntime.resolveTarget('codex-cli', { installed: true, configured: false, command: shim.slice(0, -4) }); assert.equal(target.executable, fs.realpathSync.native(shim)); assert.equal(api.nativeClientLifecycleRuntime.validateTarget(target), true);
@@ -178,7 +232,7 @@ try {
     const other = path.join(root, 'app-99.99.99', 'claude.exe');
     fs.mkdirSync(path.dirname(other)); fs.writeFileSync(other, 'unused fixture');
     const runtime = api.nativeClientLifecycleRuntime;
-    const detected = runtime.detect('claude-desktop');
+    const detected = await runtime.detect('claude-desktop');
     assert.equal(detected.command, launcher);
     assert.equal((await runtime.resolveTarget('claude-desktop', detected)).executable, fs.realpathSync.native(main));
     fs.unlinkSync(main);

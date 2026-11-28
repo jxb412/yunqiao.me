@@ -15,7 +15,8 @@ const environment = Object.fromEntries(['AURORA_CLIENT_HOME', 'AURORA_EXTENSION_
 const reads = new Map();
 const readFailures = new Map();
 let passed = 0, sequence = 0, processProbes = 0, workerProbes = 0, fetches = 0, evaluations = 0;
-let detections = {}, fetchResponse;
+let detections = {}, fetchResponse, processFailure = false, workerFailure = false;
+let processOutput = '', selectedWindowsOutput = '[]';
 const counts = () => ({ processProbes, workerProbes, fetches, evaluations });
 const check = async (label, work) => { await work(); passed++; console.log('PASS ' + label); };
 const fileKey = file => typeof file === 'string' || Buffer.isBuffer(file) ? path.resolve(String(file)) : '';
@@ -23,7 +24,7 @@ const readCount = file => reads.get(fileKey(file)) || 0;
 
 try {
   const bundle = path.join(scratch, 'api.cjs');
-  await build({ stdin: { contents: "export * from './src/core/extensions/market.ts';export * from './src/core/extensions/index.ts';export * from './src/core/extensions/runtime.ts';export * from './src/core/extensions/catalog.ts';export {AuroraStore} from './src/core/store/index.ts';export {AGENT_ADAPTERS} from './src/core/agents/adapters.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  await build({ stdin: { contents: "export * from './src/core/extensions/market.ts';export * from './src/core/extensions/index.ts';export * from './src/core/extensions/runtime.ts';export * from './src/core/extensions/catalog.ts';export {AuroraStore} from './src/core/store/index.ts';export {AGENT_ADAPTERS} from './src/core/agents/adapters.ts';export {desktopInfo} from './src/core/injector.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   process.env.AURORA_CLIENT_HOME = path.join(scratch, 'clients');
   process.env.AURORA_EXTENSION_ASSETS = path.resolve('third_party', 'codexplusplus');
   fs.readFileSync = function (file, ...args) {
@@ -33,7 +34,11 @@ try {
     return original.readFileSync.call(this, file, ...args);
   };
   const execFixture = () => { processProbes++; throw new Error('Unexpected callback process probe'); };
-  execFixture[promisify.custom] = async () => { processProbes++; return { stdout: '', stderr: '' }; };
+  execFixture[promisify.custom] = async executable => {
+    processProbes++;
+    if (processFailure) throw new Error('private process failure');
+    return { stdout: executable.toLowerCase().endsWith('powershell.exe') ? selectedWindowsOutput : processOutput, stderr: '' };
+  };
   childProcess.execFile = execFixture;
   childProcess.execFileSync = () => { processProbes++; throw new Error('Unexpected synchronous process probe'); };
   workerThreads.Worker = class extends EventEmitter {
@@ -41,7 +46,7 @@ try {
       super(); workerProbes++;
       queueMicrotask(() => this.emit('message', path.basename(String(file)) === 'detection-worker.cjs'
         ? { type: 'complete', data: structuredClone(detections) }
-        : { ok: true, value: structuredClone(detections['chatgpt-desktop'].desktopDetails) }));
+        : workerFailure ? { ok: false, error: 'private worker failure' } : { ok: true, value: structuredClone(detections['chatgpt-desktop'].desktopDetails) }));
     }
     terminate() { return Promise.resolve(0); }
   };
@@ -57,6 +62,43 @@ try {
   const cacheFile = (store, source) => path.join(store.dir, `extension-catalog-${source}.json`);
   const index = (source, revision = 'a', count = 1) => ({ schemaVersion: 1, repository: api.REPOSITORIES[source], revision: revision.repeat(40), updatedAt: '2026-11-16T00:00:00Z', plugins: Array.from({ length: count }, (_, number) => ({ id: `fixture-${number}`, name: `fixture-${number}`, displayName: `Fixture ${number}`, description: 'Local fixture', version: '1.0.0', author: 'Fixture', tags: ['fixture'], license: 'MIT', path: `plugins/fixture-${number}`, tree: 'f'.repeat(40), bytes: 1, skills: 0, requiresAuth: false })) });
   const writeCache = (store, source, value) => fs.writeFileSync(cacheFile(store, source), JSON.stringify(value));
+
+  await check('Native market cards read the current profile registration and respect external edits', async () => {
+    const store = fresh(), source = 'public', catalog = index(source);
+    const p = catalog.plugins[0], key = api.nativeKey(source, p.id), name = api.marketName(source, p.id);
+    const previousHome = process.env.AURORA_CLIENT_HOME;
+    try {
+      process.env.AURORA_CLIENT_HOME = path.join(scratch, 'registration A');
+      const home = api.codexHome(), config = path.join(home, 'config.toml');
+      const record = { id: p.id, name: p.name, source, version: p.version, tree: p.tree, revision: catalog.revision,
+        enabled: true, installedAt: '2026-01-01T00:00:00Z', license: 'MIT' };
+      writeCache(store, source, catalog);
+      store.writeExtra('extension-native.json', { [key]: record });
+      for (const root of [api.packageRoot(store, record), path.join(home, 'plugins', 'cache', name, p.name, p.version)]) {
+        const dir = path.join(root, '.codex-plugin');
+        fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({name: p.name, version: p.version}));
+      }
+      const market = root => `[marketplaces."${name}"]\nsource_type = "local"\nsource = ${JSON.stringify(root)}\n`;
+      const managed = market(api.marketRoot(store, source, p.id)), entry = `[plugins."${p.name}@${name}"]\n`;
+      const card = async () => (await api.listExtensions(store, { source, probeClient: false })).items.find(item => item.id === key);
+      for (const [toml, state, enabled] of [
+        [managed + entry + 'enabled = false\n', 'registered', false], [managed + entry, 'registered', true],
+        [managed, 'missing', false], [entry, 'missing', false],
+        [market(path.join(scratch, 'foreign market')) + entry, 'conflict', false],
+        ['malformed = [\n', 'unknown', false],
+      ]) {
+        fs.writeFileSync(config, toml);
+        const row = await card();
+        assert.equal(row.clientRegistration, state); assert.equal(row.enabled, enabled);
+        assert.equal(row.packagePresent, true); assert.equal(row.installed, true);
+        assert.equal(fs.readFileSync(config, 'utf8'), toml);
+      }
+      store.writeExtra('extension-native.json', { [key]: { ...record, clientHome: home } });
+      process.env.AURORA_CLIENT_HOME = path.join(scratch, 'registration B');
+      assert.equal((await card()).clientRegistration, 'conflict');
+      assert.equal(fs.existsSync(path.join(api.codexHome(), 'config.toml')), false);
+    } finally { process.env.AURORA_CLIENT_HOME = previousHome; }
+  });
 
   await check('Repeated local catalogs reuse parsed content without reading catalog files again', async () => {
     const store = fresh(), before = counts();
@@ -208,6 +250,61 @@ try {
     assert.equal(result.client.detecting, true); assert.equal(result.client.installed, false);
     assert.equal(result.client.compatible, false); assert.equal(result.client.productName, undefined);
     assert.deepEqual(counts(), before);
+  });
+
+  await check('A CLI beside the installed desktop is reported separately from the selected process', async () => {
+    const store = fresh(), desktop = detections['chatgpt-desktop'].desktopDetails;
+    const saved = desktop.executable, win = process.platform === 'win32';
+    const selected = path.join(scratch, win ? 'ChatGPT.exe' : 'ChatGPT');
+    const other = win ? '"codex.exe","42"' : '/user/tools/codex';
+    try {
+      desktop.executable = selected;
+      processOutput = other;
+      const cli = await api.listExtensions(store, { refreshClient: true });
+      assert.equal(cli.client.installed, true); assert.equal(cli.client.running, false);
+      assert.equal(cli.client.processState, 'other-client'); assert.match(cli.client.message, /其他 ChatGPT \/ Codex 进程/);
+      assert.equal(cli.client.processError, undefined);
+      if (win || process.platform === 'darwin') {
+        processOutput += '\n' + (win ? '"ChatGPT.exe","43"' : selected);
+        selectedWindowsOutput = JSON.stringify([selected]);
+        const live = await api.listExtensions(store);
+        assert.equal(live.client.processState, 'selected-desktop'); assert.equal(live.client.running, true);
+      }
+      processOutput = '';
+      const idle = await api.listExtensions(store);
+      assert.equal(idle.client.processState, 'none'); assert.equal(idle.client.running, false);
+    } finally { desktop.executable = saved; processOutput = ''; selectedWindowsOutput = '[]'; }
+  });
+
+  await check('Plugin observation retains the installed client and inventory when process enumeration fails', async () => {
+    processFailure = true;
+    try {
+      const result = await api.listExtensions(listedStore);
+      assert(result.items.length > 0); assert.equal(result.runtime.connected, false);
+      assert.equal(result.client.version, '1.2.3'); assert.equal(result.client.installed, true);
+      assert.equal(result.client.processState, 'unknown');
+      assert.equal(result.client.detecting, false); assert.match(result.client.processError, /进程/);
+      assert(!JSON.stringify(result.client).includes('private process failure'));
+      await assert.rejects(api.desktopInfo(), /无法确认/);
+    } finally { processFailure = false; }
+  });
+  await check('A failed desktop lookup is distinct from a confirmed absence and an explicit refresh repeats the probe', async () => {
+    const store = fresh(), native = detections['chatgpt-desktop'].desktopDetails;
+    try {
+      detections['chatgpt-desktop'].desktopDetails = { installed: false, supportsCodexConfig: false, evidence: [] };
+      const missing = await api.listExtensions(store, { refreshClient: true });
+      assert.equal(missing.client.installed, false); assert.equal(missing.client.detectionError, undefined);
+      workerFailure = true;
+      const failed = await api.listExtensions(store, { refreshClient: true });
+      assert.equal(failed.client.detecting, false); assert.match(failed.client.detectionError, /重新检测/);
+      assert.equal(failed.client.processError, undefined); assert(failed.items.length > 0);
+      assert(!JSON.stringify(failed.client).includes('private worker failure'));
+      workerFailure = false; detections['chatgpt-desktop'].desktopDetails = { ...native, version: '1.2.4' };
+      const found = await api.listExtensions(store, { refreshClient: true });
+      assert.equal(found.client.installed, true); assert.equal(found.client.version, '1.2.4');
+      assert.equal(found.client.processError, undefined); assert.equal(found.client.detectionError, undefined);
+      assert.equal((await api.listExtensions(store)).client.version, '1.2.4', 'Default status cannot revive an earlier shared detection');
+    } finally { workerFailure = false; detections['chatgpt-desktop'].desktopDetails = native; }
   });
 
   console.log(`Extension cache: ${passed} tests passed`);

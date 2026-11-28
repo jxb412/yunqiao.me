@@ -46,7 +46,7 @@ export async function selectClientDesktop(store: AuroraStore, payload: unknown, 
     }
     configureDesktopPath(nextPath); detectReset();
     const detected: AgentDetection = { installed: inspected.installed, configured: false, command: inspected.executable,
-      version: inspected.version, productName: inspected.productName, supportsCodexConfig: inspected.supportsCodexConfig,
+      version: inspected.packageVersion || inspected.version, productName: inspected.productName, supportsCodexConfig: inspected.supportsCodexConfig,
       evidence: inspected.evidence, detectionError: inspected.detectionError };
     try { const files = getAdapter('chatgpt-desktop')!.configPaths(); detected.configPath = files[0]; detected.configured = files.some(file => fs.existsSync(file)); } catch { /* Resource identity is still available for the wizard. */ }
     return { ok: true, detected, message: inspected.supportsCodexConfig ? '已选择并识别桌面程序，请预览后再应用配置。' : '程序路径已保存，但尚未确认编程配置能力；未应用客户端配置。' };

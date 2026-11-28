@@ -15,7 +15,7 @@ FIXTURE = """() => {
  window.readyDetection={...window.initialDetection,installed:true,command:'C:/Fixture/Codex.exe',productName:'Codex',version:'2.0',supportsCodexConfig:true,evidence:['已找到 Codex 编程模块']};
  window.resetFixture=()=>{
    window.generation++;window.calls=[];window.pending=[];window.holdTest=false;window.pendingTests=[];window.testFailure='';window.holdSelect=false;window.holdDetect=false;window.selectFailure='';window.selectCanceled=false;window.previewFailure='';window.connectFailure='';window.detectFailure='';window.selectionNextSupport='automatic';window.selectedDetection=structuredClone(window.readyDetection);window.nextDetection=structuredClone(window.readyDetection);
-   window.state={settings:{},platform:'win32',agents:{},presets:[],providers:[{id:'supplier',name:'已测试供应商',baseUrl:'https://fixture.invalid/v1',format:'openai-responses',enabled:true,models:[{id:'gpt-5.4'},{id:'gpt-5.4-codex',contextWindow:128000}],apiKeys:[]}],detected:{'chatgpt-desktop':structuredClone(window.initialDetection)},agentCatalog:[{id:'chatgpt-desktop',name:'ChatGPT 桌面版',category:'desktop',vendor:'OpenAI',description:'桌面客户端',protocol:'openai-responses',configPath:'C:/Fixture/.codex/config.toml',support:'automatic',supportNote:'共享编程配置可直接应用，程序能力单独识别'}],codexCoexist:{identity:{available:false},models:[],warnings:[]}};
+   window.state={settings:{},platform:'win32',agents:{},presets:[],providers:[{id:'supplier',name:'已测试供应商',baseUrl:'https://fixture.invalid/v1',format:'openai-responses',enabled:true,models:[{id:'gpt-5.4'},{id:'gpt-5.4-codex',contextWindow:128000}],apiKeys:[{id:'fake-key',key:'fixture-only-credential',enabled:true,weight:1}]}],detected:{'chatgpt-desktop':structuredClone(window.initialDetection)},agentCatalog:[{id:'chatgpt-desktop',name:'ChatGPT 桌面版',category:'desktop',vendor:'OpenAI',description:'桌面客户端',protocol:'openai-responses',configPath:'C:/Fixture/.codex/config.toml',support:'automatic',supportNote:'共享编程配置可直接应用，程序能力单独识别'}],codexCoexist:{identity:{available:false},models:[],warnings:[]}};
  };
  window.resetFixture();
  window.aurora={invoke:async(action,payload={})=>{
@@ -393,6 +393,19 @@ window.renderAgents();"""
             expect(diagnostic).not_to_be_visible()
             expect(dialog).to_be_visible()
             passed('Redetection without an executable still previews; nested diagnostics preserve the wizard and model selection')
+
+            dialog = open_wizard(setup="window.state.detected['chatgpt-desktop']={...window.initialDetection,configured:false,detectionError:'Windows 安装信息暂未读取完整'}")
+            expect(page.locator('.client-card').get_by_text('检测未完成', exact=True)).to_be_visible()
+            expect(panel_for(dialog, expand=True)).to_contain_text('Windows 安装信息暂未读取完整')
+            expect(dialog.get_by_role('button', name='预览配置 →', exact=True)).to_be_enabled()
+            passed('Incomplete installation discovery is visible on the client card and still allows configuration preview')
+
+            dialog = open_wizard(setup="window.state.platform='linux';window.state.detected['chatgpt-desktop']={...window.initialDetection,configPath:'/home/fixture/.codex/config.toml'}")
+            panel = panel_for(dialog, expand=True)
+            expect(panel).to_contain_text('/home/fixture/.codex/config.toml')
+            expect(panel.get_by_role('button', name='选择程序并预览', exact=True)).to_have_count(0)
+            expect(dialog.get_by_role('button', name='预览配置 →', exact=True)).to_be_enabled()
+            passed('Linux can preview the local programming configuration without an unavailable Windows or macOS desktop picker')
 
             dialog = open_wizard(setup="window.state.platform='darwin';window.state.detected['chatgpt-desktop']={...window.initialDetection,command:'/Applications/Long Client Name/ChatGPT.app/Contents/MacOS/ChatGPT',configPath:'/Users/Fixture/.codex/config.toml',version:undefined}")
             panel = panel_for(dialog, expand=True)

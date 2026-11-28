@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { clientWorkerEnvironment, clientWorkerPaths } from './clientWorkerEnvironment.js';
 import type { SessionMessage } from './sessions.js';
 import type { SessionSummary } from './store/types.js';
 import type { CodexAsset } from './codex.js';
@@ -19,8 +20,8 @@ interface JobWorker {
   terminate(): Promise<number>;
 }
 interface JobRuntime {
-  worker(job: ReadJob, input: unknown, context: unknown): JobWorker;
-  context(): unknown;
+  worker(job: ReadJob, input: unknown, context: NodeJS.ProcessEnv): JobWorker;
+  context(): NodeJS.ProcessEnv;
   timeoutMs?: number;
   concurrency?: number;
 }
@@ -86,17 +87,11 @@ export class ReadOnlyJobScheduler {
   }
 }
 
-const environmentKeys = ['AURORA_CLIENT_HOME', 'CODEX_HOME', 'CODEX_SQLITE_HOME', 'CLAUDE_CONFIG_DIR'] as const;
 const scheduler = new ReadOnlyJobScheduler({
-  context: () => Object.fromEntries(environmentKeys.map(key => [key, process.env[key]])),
-  worker: (job, input, context) => {
-    const env = { ...process.env };
-    for (const key of environmentKeys) {
-      const value = (context as Record<string, string | undefined>)[key];
-      if (value === undefined) delete env[key]; else env[key] = value;
-    }
-    return new Worker(path.join(__dirname, 'read-only-worker.cjs'), { workerData: { job, input }, env });
-  },
+  context: clientWorkerPaths,
+  worker: (job, input, paths) => new Worker(path.join(__dirname, 'read-only-worker.cjs'), {
+    workerData: { job, input }, env: clientWorkerEnvironment(paths),
+  }),
 });
 export const scanSessionsAsync = () => scheduler.run('sessions.scan', undefined);
 export const readSessionAsync = (file: string) => scheduler.run('sessions.read', { path: file });

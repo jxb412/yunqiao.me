@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -88,20 +88,37 @@ try {
     workers[3].release(0); await new Promise(setImmediate); assert.equal(workers.length, 4);
   });
   await check('Timed-out synchronous child probes cannot exceed the real live-worker limit', async () => {
-    const slow = path.join(root, 'sync-probe-worker.cjs'), marker = path.join(root, 'sync-probe-started');
-    write(slow, `const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(marker)},'started');require('node:child_process').execFileSync(process.execPath,['-e','Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,700)'],{windowsHide:true,stdio:'ignore',timeout:2000});`);
-    let live = 0, maximum = 0; const stopped = [];
-    const scheduler = new api.ReadOnlyJobScheduler({ context: () => 'fixture', concurrency: 1, timeoutMs: 250, worker: () => {
-      const worker = new Worker(slow); live++; maximum = Math.max(maximum, live);
-      const terminate = worker.terminate.bind(worker);
-      stopped.push(new Promise(resolve => { worker.terminate = () => terminate().then(code => { live--; resolve(); return code; }); })); return worker;
-    } });
-    const first = assert.rejects(scheduler.run('sessions.scan'), /超时/);
-    for (let i = 0; !fs.existsSync(marker) && i < 40; i++) await new Promise(resolve => setTimeout(resolve, 5));
-    assert(fs.existsSync(marker), 'Synchronous child probe actually started');
-    await Promise.all([first, assert.rejects(scheduler.run('codex.assets'), /超时/), assert.rejects(scheduler.run('sessions.read', { path: 'fixture' }), /超时/)]);
-    assert.equal(maximum, 1); assert.equal(live, 1);
-    await Promise.all(stopped); assert.equal(live, 0); assert.equal(maximum, 1);
+    const slow = path.join(root, 'sync-probe-worker.cjs'), child = path.join(root, 'sync-probe-child.cjs');
+    const ready = path.join(root, 'sync-probe-started'), release = path.join(root, 'sync-probe-release');
+    write(child, `
+      const fs = require('node:fs'), wait = new Int32Array(new SharedArrayBuffer(4));
+      fs.writeFileSync(process.argv[2], 'started');
+      while (!fs.existsSync(process.argv[3])) Atomics.wait(wait, 0, 0, 20);
+    `);
+    write(slow, `
+      const { execFileSync } = require('node:child_process');
+      execFileSync(process.execPath, ${JSON.stringify([child, ready, release])}, { windowsHide: true, stdio: 'ignore', timeout: 15000 });
+    `);
+    // Start the real synchronous probe before timing the scheduler, so Windows
+    // process startup under load cannot consume the fixture's short job deadline.
+    const firstWorker = new Worker(slow), workers = [];
+    try {
+      const deadline = Date.now() + 10000;
+      while (!fs.existsSync(ready) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+      assert(fs.existsSync(ready), 'Synchronous child probe actually started');
+      const scheduler = new api.ReadOnlyJobScheduler({ context: () => 'fixture', concurrency: 1, timeoutMs: 250, worker: () => {
+        const worker = workers.length ? new Worker(slow) : firstWorker;
+        workers.push(worker); return worker;
+      } });
+      await Promise.all([assert.rejects(scheduler.run('sessions.scan'), /超时/), assert.rejects(scheduler.run('codex.assets'), /超时/), assert.rejects(scheduler.run('sessions.read', { path: 'fixture' }), /超时/)]);
+      assert.equal(workers.length, 1, 'Queued callers must time out without spawning more workers');
+      assert.notEqual(firstWorker.threadId, -1, 'The synchronous probe still owns its worker slot');
+    } finally {
+      const stopped = [firstWorker, ...workers.slice(1)].filter(worker => worker.threadId !== -1).map(worker => once(worker, 'exit'));
+      write(release, 'stop');
+      await Promise.all(stopped);
+    }
+    assert.equal(firstWorker.threadId, -1); assert.equal(workers.length, 1);
   });
   await check('A genuinely blocked worker leaves main-thread timers and unrelated page actions responsive', async () => {
     const slow = path.join(root, 'slow-worker.cjs'); write(slow, "const {parentPort}=require('node:worker_threads');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,300);parentPort.postMessage({ok:true,value:[]});");
@@ -130,6 +147,87 @@ try {
       write(path.join(sessions, 'fresh.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id: 'fresh-fixture' } }));
       assert.equal((await api.scanSessionsAsync()).length, 262);
     } finally { clearInterval(timer); }
+  });
+  await check('Simultaneous scans of different CodeBuddy configuration directories keep their own results', async () => {
+    const saved = { ...process.env };
+    try {
+      delete process.env.AURORA_CLIENT_HOME;
+      process.env.USERPROFILE = process.env.HOME = home;
+      process.env.CLAUDE_CONFIG_DIR = path.join(home, '.claude'); process.env.CODEX_HOME = codex; process.env.GEMINI_CLI_HOME = home;
+      const scans = ['first', 'second'].map(which => {
+        const dir = path.join(home, 'CodeBuddy ' + which), id = 'fixture-' + which;
+        write(path.join(dir, 'projects', 'fixture', id + '.jsonl'), [
+          { type: 'session-meta', sessionId: id },
+          { type: 'message', role: 'user', sessionId: id, content: 'test ' + which },
+        ].map(entry => JSON.stringify(entry)).join('\n'));
+        process.env.CODEBUDDY_CONFIG_DIR = dir;
+        return api.scanSessionsAsync();
+      });
+      const results = await Promise.all(scans);
+      assert.deepEqual(results.map(items => items.filter(item => item.agent === 'CodeBuddy').map(item => item.id)), [['fixture-first'], ['fixture-second']]);
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+      Object.assign(process.env, saved);
+    }
+  });
+  if (process.platform === 'win32') await check('Windows workers honor mixed-case profile names and redirected desktop installations', async () => {
+    const saved = { ...process.env }, fixture = path.join(root, 'redirected paths');
+    try {
+      delete process.env.AURORA_CLIENT_HOME;
+      process.env.USERPROFILE = path.join(fixture, 'user');
+      process.env.SystemRoot = path.join(fixture, 'no host probes');
+      process.env.ProgramFiles = process.env['ProgramFiles(x86)'] = path.join(fixture, 'programs');
+      const directories = { Codex_Home: 'codex', Claude_Config_Dir: 'claude', Gemini_Cli_Home: 'gemini', localappdata: 'local' };
+      for (const [key, dir] of Object.entries(directories)) {
+        delete process.env[key];
+        process.env[key] = path.join(fixture, dir);
+      }
+      const configs = {
+        'codex-cli': path.join(fixture, 'codex', 'config.toml'),
+        'claude-code': path.join(fixture, 'claude', 'settings.json'),
+        'gemini-cli': path.join(fixture, 'gemini', '.gemini', 'settings.json'),
+        'claude-desktop': path.join(fixture, 'local', 'Claude', 'claude_desktop_config.json'),
+      };
+      for (const file of Object.values(configs)) write(file, file.endsWith('.toml') ? '' : '{}');
+      const desktop = path.join(fixture, 'local', 'Programs', 'ChatGPT', 'ChatGPT.exe');
+      write(desktop, 'fixture executable, never launch');
+      const preview = await api.detectAllAsync({ background: true });
+      const [detected, inspected] = await Promise.all([api.detectAllAsync(), api.inspectDesktopAsync()]);
+      for (const [id, file] of Object.entries(configs)) {
+        assert.equal(preview[id].configPath, file);
+        assert.equal(detected[id].configPath, file);
+        assert.equal(detected[id].configured, true);
+      }
+      assert.equal(detected['chatgpt-desktop'].desktopDetails.executable, desktop);
+      assert.equal(inspected.executable, desktop);
+      const claude = detected['claude-desktop'];
+      assert.equal(claude.installed, false);
+      assert.match(claude.detectionError, /安装登记/);
+
+      const registrationApi = path.join(application, 'claude-registration.cjs');
+      await build({ entryPoints: [path.join(base, 'src/core/windowsClaudeDesktop.ts')], outfile: registrationApi, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+      const { registeredClaudeDesktop } = require(registrationApi);
+      const initial = { ...claude, detectionError: undefined };
+      const scan = apps => registeredClaudeDesktop(initial, async () => ({ complete: true, apps }));
+      const pkgRoot = path.join(fixture, 'registered package');
+      const packaged = { family: 'Claude_pzs8sxrjxfjjc', root: pkgRoot, executable: 'app/Claude.exe' };
+      const packagedFile = path.join(pkgRoot, packaged.executable);
+      write(packagedFile, 'fixture manifest target, never launch');
+      assert.equal((await scan([packaged])).command, packagedFile);
+      const squirrel = { id: 'com.squirrel.AnthropicClaude.claude', executable: packagedFile, company: 'Anthropic', product: 'Claude' };
+      assert.equal((await scan([squirrel])).command, packagedFile);
+      const outside = path.join(fixture, 'other', 'claude.exe');
+      write(outside, 'fixture unrelated program, never launch');
+      const rejected = await scan([{ ...packaged, family: 'unrelated_package' }, { ...packaged, executable: '../other/claude.exe' },
+        { ...squirrel, product: 'Claude Code' }, { ...squirrel, executable: path.join(fixture, 'uninstalled', 'claude.exe') }]);
+      assert.equal(rejected.installed, false);
+      assert.equal(rejected.detectionError, undefined);
+      const staleLink = await registeredClaudeDesktop({ ...initial, installed: true, command: path.join(fixture, 'Claude.lnk') }, async () => ({ complete: true, apps: [] }));
+      assert.equal(staleLink.installed, false);
+    } finally {
+      for (const key of Object.keys(process.env)) delete process.env[key];
+      Object.assign(process.env, saved);
+    }
   });
   await check('Worker reads retain the session path boundary and reject an unlisted worker operation', async () => {
     await assert.rejects(api.readSessionAsync(outside), /路径|目录/);

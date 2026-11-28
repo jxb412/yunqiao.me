@@ -3,10 +3,11 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { AGENT_ADAPTERS, getDetectionContext, type AgentDetection } from './adapters.js';
 import { inspectDesktopAsync } from '../readOnlyJobs.js';
+import { clientWorkerEnvironment, clientWorkerPaths } from '../clientWorkerEnvironment.js';
 import type { CodingDesktopDetection } from '../desktopDetection.js';
 
 type Detections = Record<string, AgentDetection>;
-interface DetectionContext { revision: number; exePath?: string; isolatedHome?: string; codexHome?: string; claudeHome?: string }
+interface DetectionContext { revision: number; exePath?: string; paths: NodeJS.ProcessEnv }
 interface DetectionWorker {
   on(event: string, listener: (...args: any[]) => void): unknown;
   removeAllListeners(): unknown;
@@ -114,9 +115,11 @@ function lightweightDetection(): Detections {
   }));
 }
 const scheduler = new AsyncDetectionScheduler({
-  context: () => ({ ...getDetectionContext(), isolatedHome: process.env.AURORA_CLIENT_HOME, codexHome: process.env.CODEX_HOME, claudeHome: process.env.CLAUDE_CONFIG_DIR }),
+  context: () => ({ ...getDetectionContext(), paths: clientWorkerPaths() }),
   fallback: lightweightDetection,
-  worker: context => new Worker(path.join(__dirname, 'detection-worker.cjs'), { workerData: { exePath: context.exePath } }),
+  worker: context => new Worker(path.join(__dirname, 'detection-worker.cjs'), {
+    workerData: { exePath: context.exePath }, env: clientWorkerEnvironment(context.paths),
+  }),
 });
 export const detectAllAsync = (options: { background?: boolean } = {}): Promise<Detections> => scheduler.read(options);
 export const onDetectionUpdated = (listener: () => void): (() => void) => scheduler.subscribe(listener);

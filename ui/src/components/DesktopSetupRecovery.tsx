@@ -10,6 +10,7 @@ export default function DesktopSetupRecovery({ agent, detected, platform, busy, 
 }) {
   const confirmed = detected?.supportsCodexConfig === true;
   const native = !!window.aurora;
+  const canSelectProgram = native && (platform === 'win32' || platform === 'darwin');
   const configPath = detected?.configPath || agent.configPath || (platform === 'win32' ? '%USERPROFILE%\\.codex\\config.toml' : '~/.codex/config.toml');
   return <section className="desktop-setup-recovery" aria-label="共享编程配置" aria-busy={!!operation}>
     <div className="desktop-setup-heading"><b>共享编程配置</b><span className={`chip ${detected?.configured ? 'ok' : ''}`}>{detected?.configured === true ? '已发现配置' : detected?.configured === false ? '应用时创建' : '预览时检查配置'}</span></div>
@@ -28,10 +29,10 @@ export default function DesktopSetupRecovery({ agent, detected, platform, busy, 
         </dl>
         {detected?.detectionError && <p className="desktop-setup-warning">{detected.detectionError}</p>}
         {!!detected?.evidence?.length && <details className="desktop-setup-evidence"><summary>查看识别依据</summary><ul>{detected.evidence.map((item, index) => <li key={index}>{item}</li>)}</ul></details>}
-        <p className="desktop-setup-note">需要一键重启或桌面增强时，可重新检测，或选择实际安装的 {platform === 'darwin' ? '.app 应用包' : '.exe 主程序'}。识别结果来自安装资源；客户端是否已加载配置、请求是否成功，需在实际使用时验证。更换程序位置会断开当前桌面增强连接。</p>
+        <p className="desktop-setup-note">{canSelectProgram ? `可重新检测，或选择实际安装的 ${platform === 'darwin' ? '.app 应用包' : '.exe 主程序'}。更换程序位置会断开当前桌面增强连接。` : 'Windows 和 macOS 桌面端支持手动选择程序。'} 保存后可在原客户端发起对话，确认它已加载配置。</p>
         <div className="desktop-setup-actions">
           <Btn size="sm" disabled={busy || !native || !canPreview} onClick={onDetect}><Ico name="refresh" size={13} />{operation === 'detect' ? '正在重新检测…' : '重新检测并预览'}</Btn>
-          <Btn size="sm" disabled={busy || !native || !canPreview} onClick={onSelect}><Ico name="search" size={13} />{operation === 'select' ? '正在选择程序…' : '选择程序并预览'}</Btn>
+          {canSelectProgram && <Btn size="sm" disabled={busy || !canPreview} onClick={onSelect}><Ico name="search" size={13} />{operation === 'select' ? '正在选择程序…' : '选择程序并预览'}</Btn>}
           <ClientDiagnostics agent={agent} />
         </div>
         {!native && <p className="desktop-setup-note">请在运行云桥的电脑桌面端选择程序路径。</p>}

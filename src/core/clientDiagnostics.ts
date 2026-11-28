@@ -4,7 +4,13 @@ import { parse as parseToml } from 'smol-toml';
 import type { ActionDeps } from './actions.js';
 import { getAdapter, type ConnectContext } from './agents/adapters.js';
 import { inspectAppliedPlan, jsonObject, readText } from './agents/configFiles.js';
+import { parseGeminiSettings } from './agents/geminiSettings.js';
+import { nativeDirectCredentialIssue } from './agents/directConnection.js';
+import { isGatewayCatalogPath, readManagedGatewayModelCatalog } from './agents/catalogStorage.js';
 import { readOfficialCodexIdentity, getCoexistCatalog } from './gateway/coexist.js';
+import { providerAllowsAnonymous } from './providerEndpoint.js';
+import { registeredWindowsCliPath } from './windowsCliPath.js';
+import { registeredClaudeDesktop } from './windowsClaudeDesktop.js';
 
 export interface ClientDiagnosticCheck {
   id: string;
@@ -23,15 +29,15 @@ const ENVIRONMENT: Record<string, string[]> = {
   'claude-code': ['CLAUDE_CONFIG_DIR', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL'],
   'codex-cli': ['CODEX_HOME', 'OPENAI_BASE_URL', 'OPENAI_API_KEY'],
   'chatgpt-desktop': ['CODEX_HOME', 'OPENAI_BASE_URL', 'OPENAI_API_KEY'],
-  'gemini-cli': ['GOOGLE_GEMINI_BASE_URL', 'GEMINI_API_KEY', 'GEMINI_MODEL', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI'],
+  'gemini-cli': ['GEMINI_CLI_HOME', 'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_GENAI_API_VERSION', 'GEMINI_API_KEY', 'GEMINI_MODEL', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_USE_VERTEXAI'],
 };
 
 /** Desktop IPC only. Strict payload; reads host-selected files, never renderer-supplied paths. */
-export function diagnoseClient(deps: ActionDeps, payload: unknown): ClientDiagnosticReport | { ok: false; message: string } {
-  try { return inspectClient(deps, payload); }
+export async function diagnoseClient(deps: ActionDeps, payload: unknown): Promise<ClientDiagnosticReport | { ok: false; message: string }> {
+  try { return await inspectClient(deps, payload); }
   catch { return { ok: false, message: '无法读取本机连接记录，请检查配置文件与权限后重试；本次未改写文件' }; }
 }
-function inspectClient(deps: ActionDeps, payload: unknown): ClientDiagnosticReport | { ok: false; message: string } {
+async function inspectClient(deps: ActionDeps, payload: unknown): Promise<ClientDiagnosticReport | { ok: false; message: string }> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).some(key => key !== 'agentId') || typeof (payload as any).agentId !== 'string')
     return { ok: false, message: '请选择要诊断的客户端' };
   const adapter = getAdapter((payload as { agentId: string }).agentId);
@@ -43,26 +49,32 @@ function inspectClient(deps: ActionDeps, payload: unknown): ClientDiagnosticRepo
   const state = states[adapter.id] || (shared ? states['codex-cli'] || states['chatgpt-desktop'] || states['codex-desktop'] : undefined);
   let paths: string[] = [], automatic = false;
   try {
-    const detected = adapter.detect();
+    const direct = adapter.detect(adapter.category === 'cli' ? await registeredWindowsCliPath() : '');
+    const detected = adapter.id === 'claude-desktop' ? await registeredClaudeDesktop(direct) : direct;
     const sharedDesktop = adapter.id === 'chatgpt-desktop';
-    add('installation', detected.installed || !adapter.needsInstall ? 'ok' : sharedDesktop && detected.configured ? 'info' : 'warning', '客户端安装', detected.installed || !adapter.needsInstall ? '已检测到客户端或此入口无需安装。' : sharedDesktop ? '尚未确认桌面程序位置。可继续保存与 Codex CLI 共享的编程配置；程序启动与桌面增强需另行确认安装位置。' : '未找到客户端程序。可先安装，再点击“检测本地客户端”；已有配置不代表程序已安装。');
+    add('installation', detected.installed || !adapter.needsInstall ? 'ok' : sharedDesktop && detected.configured ? 'info' : 'warning', '客户端安装', detected.installed || !adapter.needsInstall ? '已检测到客户端或此入口无需安装。' : (detected.detectionError !== direct.detectionError && detected.detectionError) || (sharedDesktop ? '尚未确认桌面程序位置。可继续保存与 Codex CLI 共享的编程配置；程序启动与桌面增强需另行确认安装位置。' : '未找到客户端程序。可先安装，再点击“检测本地客户端”；已有配置不代表程序已安装。'));
     paths = adapter.configPaths();
     automatic = adapter.support === 'automatic';
     add('support', automatic ? 'ok' : 'info', '配置方式', sharedDesktop && automatic ? '可自动备份并写入用户级共享编程配置，遵循 CODEX_HOME；官方登录文件保持不变。' : automatic ? '此客户端提供自动配置适配。' : '此版本需要在客户端内配置，或尚未支持自动接入；请查看接入说明。');
     if (sharedDesktop) add('desktop-capability', detected.supportsCodexConfig ? 'ok' : 'warning', '桌面程序能力', detected.supportsCodexConfig ? '已从桌面安装资源确认 Codex 配置能力；重启后客户端按配置的接口地址、认证和模型发送请求，实际请求仍需验证。' : '尚未确认桌面版本及其读取的配置。可先保存共享配置，再选择实际程序，并在重启后核对请求去向。');
-    const locationError = (!sharedDesktop && detected.detectionError) || (automatic && !paths.length);
+    const locationError = (!sharedDesktop && direct.detectionError) || (automatic && !paths.length);
     add('location', locationError ? 'error' : paths.length ? 'ok' : 'info', '配置位置', locationError ? '无法唯一确认配置目录。请检查是否存在多个版本／配置目录，再重新检测；本次未改写文件。' : paths.length ? '已按当前系统和客户端配置规则确定检查位置。' : '此入口没有已验证的自动配置位置，请在客户端内核对手动配置。');
   } catch {
     add('location', 'error', '配置位置', '无法安全检测客户端或读取配置位置，请检查安装目录与文件权限后重试。');
   }
+  let codexCatalogPath: unknown;
   if (paths.length) {
     let present = 0, invalid = false;
     for (const file of paths) {
       try {
         if (!fs.existsSync(file)) continue;
         present++;
-        if (path.extname(file) === '.json') jsonObject(file);
-        else if (path.extname(file) === '.toml') parseToml(readText(file).replace(/^\uFEFF/, ''));
+        if (adapter.id === 'gemini-cli' && path.basename(file) === 'settings.json') parseGeminiSettings(readText(file));
+        else if (path.extname(file) === '.json') jsonObject(file);
+        else if (path.extname(file) === '.toml') {
+          const parsed = parseToml(readText(file).replace(/^\uFEFF/, ''));
+          if (shared) codexCatalogPath = parsed.model_catalog_json;
+        }
         else readText(file);
       } catch { invalid = true; }
     }
@@ -82,12 +94,25 @@ function inspectClient(deps: ActionDeps, payload: unknown): ClientDiagnosticRepo
       const modelsValid = selected.length > 0 && selected.every(id => provider!.models.some(model => model.id === id));
       add('models', modelsValid ? 'ok' : 'warning', '所选模型', modelsValid ? '默认模型与已设置的角色映射均在当前供应商模型列表中。' : '部分所选模型不在当前列表，请同步模型后重新配置；列表缺失不代表上游一定不可用。');
       let local = false;
-      try { local = ['localhost', '127.0.0.1', '[::1]'].includes(new URL(provider.baseUrl).hostname); } catch { /* invalid handled by configuration check */ }
-      add('credential', official || local || provider.apiKeys.some(key => key.enabled && key.key) ? 'ok' : 'error', '凭据配置', official ? '当前选择使用本机官方登录，下方单独检查登录记录。' : local && !provider.apiKeys.some(key => key.enabled && key.key) ? '本地服务未设置 API Key，请确认服务允许匿名访问。' : provider.apiKeys.some(key => key.enabled && key.key) ? '至少存在一个已启用的 API Key；有效性与额度需在供应商页手动测试。' : '没有已启用且非空的 API Key，请在供应商页补全。');
+      try { local = providerAllowsAnonymous(new URL(provider.baseUrl).hostname, provider.apiKeys); } catch { /* invalid handled by configuration check */ }
+      const hasKey = provider.apiKeys.some(key => key.enabled && !!key.key.trim());
+      const nativeIssue = state.mode === 'direct' ? nativeDirectCredentialIssue(adapter.id, hasKey) : '';
+      const credentialMessage = official ? '当前选择使用本机官方登录，下方单独检查登录记录。' : nativeIssue
+        || (hasKey ? '至少存在一个已启用的 API Key，有效性与额度可在供应商页测试。'
+          : local ? '本地服务未设置 API Key，请确认服务允许匿名访问。' : '没有已启用且非空的 API Key，请在供应商页补全。');
+      add('credential', official || (!nativeIssue && (hasKey || local)) ? 'ok' : 'error', '凭据配置', credentialMessage);
       if (automatic && adapter.matchesConfiguration) {
         try {
           const context: ConnectContext = { provider, model: state.model || '', modelMap: state.modelMap, mode: state.mode || 'gateway', authMode: state.authMode || 'api', permissionMode: state.permissionMode || 'preserve', skipOnboarding: state.skipOnboarding, previousBackup: state.backupPath, gatewayUrl: deps.gatewayUrl(), token: deps.store.settings.read().gatewayToken, globalProxy: deps.store.settings.read().proxy, modelCatalogPath: path.join(deps.store.dir, 'codex-model-catalog.json') };
-          const matches = adapter.matchesConfiguration(context);
+          let catalogMatches = true;
+          if (shared && context.mode === 'gateway' && context.authMode === 'api' && isGatewayCatalogPath(codexCatalogPath, deps.store.dir)) {
+            const managed = readManagedGatewayModelCatalog(codexCatalogPath, deps.store.dir);
+            catalogMatches = managed?.catalog.yunqiao.providerId === provider.id
+              && managed.catalog.models.some(entry => entry?.slug === `${provider.id}/${context.model}`);
+            context.gatewayModelCatalog = true;
+            context.modelCatalogPath = codexCatalogPath;
+          }
+          const matches = catalogMatches && adapter.matchesConfiguration(context);
           add('parameters', matches ? 'ok' : 'warning', '连接参数一致性', matches ? '受管理配置与当前供应商、模型、地址及凭据选择一致。' : '本地配置与当前选择不同，可能已更改端口、令牌或供应商。请重新预览；有外部编辑时先处理冲突。');
         } catch { add('parameters', 'error', '连接参数一致性', '无法按当前选择生成有效配置，请检查供应商、模型与配置目录，再重新预览。'); }
       }
@@ -108,7 +133,7 @@ function inspectClient(deps: ActionDeps, payload: unknown): ClientDiagnosticRepo
     if (state.backupPath) {
       try {
         const restorePaths = adapter.restorePaths?.(state.backupPath) ?? paths;
-        const sameRoot = paths.length === restorePaths.length && paths.every((file, index) => path.resolve(file) === path.resolve(restorePaths[index]));
+        const sameRoot = restorePaths.length > 0 && restorePaths.every(file => paths.some(current => path.relative(current, file) === ''));
         add('backup-location', sameRoot ? 'ok' : 'warning', '备份所属位置', sameRoot ? '备份属于当前配置位置。' : '备份属于此前的配置位置，当前检测到的安装位置已变化；恢复只处理原位置，请核对后再接入新位置。');
         const inspected = inspectAppliedPlan(shared ? 'codex-cli' : adapter.id, state.backupPath, restorePaths);
         add('backup', inspected.backupReadable ? 'ok' : 'error', '原始备份', inspected.backupReadable ? '接入前备份可以读取。' : '接入前的部分备份缺失或不可读，请检查备份目录与权限。');

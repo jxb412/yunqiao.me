@@ -4,10 +4,11 @@ export interface ExtensionItem {
   installed: boolean; enabled: boolean; status: string; reason?: string;
   configSchema?: any; config?: any; requiresRestart?: boolean; requiresAuth?: boolean; tags?: string[];
   availableVersion?: string; updateAvailable?: boolean; catalogMissing?: boolean; missingFiles?: boolean; packagePresent?: boolean;
+  clientRegistration?: 'registered' | 'missing' | 'unknown' | 'conflict';
 }
 export interface ExtensionState {
   ok: boolean; message?: string; upstream: { repository: string; version: string; revision: string; license: string };
-  client: { installed: boolean; detecting?: boolean; exePath?: string; version?: string; lastVersion?: string; versionChanged?: boolean; running: boolean; debugPortOpen?: boolean; connected?: boolean; compatible?: boolean; message?: string };
+  client: { installed: boolean; detecting?: boolean; detectionError?: string; processError?: string; processState?: 'selected-desktop' | 'other-client' | 'none' | 'unknown'; exePath?: string; version?: string; packageVersion?: string; lastVersion?: string; versionChanged?: boolean; running: boolean; debugPortOpen?: boolean; connected?: boolean; compatible?: boolean; message?: string };
   items: ExtensionItem[]; connection: { port: number; exePath?: string; lastVersion?: string };
   runtime: { connected: boolean; checking?: boolean; targetTitle?: string; targetUrl?: string; applied?: number | string[]; errors?: any[] };
 }
@@ -51,7 +52,7 @@ class ExtensionSnapshot {
         if (epoch !== this.epoch) return false;
         this.publish({ data: result });
         if (result.client.detecting || result.runtime.checking) {
-          result = this.validate(await this.invoke('extension.list'));
+          result = this.validate(await this.invoke('extension.list', force ? { refreshClient: true } : undefined));
           if (epoch !== this.epoch) return false;
           if (result.client.detecting || result.runtime.checking) throw new Error('客户端检测尚未完成，请刷新列表重试');
         }
