@@ -74,6 +74,8 @@ window.renderPage=()=>{if(fixtureGeneration!==window.generation&&window.aurora)w
                 expect(recovery.get_by_role('alert')).to_contain_text('无法连接调试端口')
 
             card = page.locator('.desktop-connection')
+            waiting_plugin = page.locator('.extension-card').filter(has=page.get_by_role('heading', name='保留的插件', exact=True))
+            expect(waiting_plugin).to_contain_text('开关已保存。等待 ChatGPT 桌面插件连接，当前效果尚未生效。')
             page.evaluate("window.ext.client={installed:false,running:false,message:'自动检测未找到已安装的程序'}")
             page.get_by_role('button', name='刷新状态', exact=True).click()
             expect(card.get_by_text('未检测到桌面程序', exact=True)).to_be_visible()

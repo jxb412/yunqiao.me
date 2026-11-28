@@ -225,6 +225,7 @@ export default function DesktopExtensions() {
         <h3>{item.name}</h3><p className="extension-description" title={packageDescription(item)}>{packageDescription(item) || '暂无插件描述'}</p>
         <div className="tag-list"><span className="chip">{SOURCES[item.source]}</span>{item.version && <span className="chip">v{item.version}</span>}{item.updateAvailable && <span className="chip accent">可更新至 {item.availableVersion || '新版本'}</span>}{item.catalogMissing && <span className="chip">目录已下架</span>}{item.missingFiles && <span className="chip warn">文件缺失</span>}{item.requiresAuth && <span className="chip">需服务授权</span>}{item.requiresRestart && <span className="chip">重启生效</span>}</div>
         {!detecting && item.reason && <p className="extension-reason">{item.reason}</p>}
+        {!detecting && item.enabled && item.status === 'needs-connection' && !item.reason && item.id !== 'builtin:plugin-market-unlock' && <p className="extension-reason">开关已保存。等待 ChatGPT 桌面插件连接，当前效果尚未生效。</p>}
         {!detecting && item.id === 'builtin:plugin-market-unlock' && item.status === 'needs-connection' && <p className="extension-reason">{recheckProcess ? '等待桌面插件连接，请查看页面顶部的客户端状态。' : '已开启，尚未连接桌面；使用页面顶部的“启动并连接”完成应用。'}</p>}
         {packageLimitations(item.id) && <p className="extension-reason">{packageLimitations(item.id)}</p>}
         <div className="extension-card-actions"><button className="text-button" disabled={blocked} onClick={() => { setError(''); setDetail(item); }}>详情与来源 ↗</button><div className="grow" />{item.installed ? <>
