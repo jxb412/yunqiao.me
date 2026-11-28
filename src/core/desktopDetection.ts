@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { windowsDesktopCandidates, windowsPowerShellPath } from './windowsDesktopCandidates.js';
+import { windowsDesktopCandidates, windowsDesktopFileMetadata } from './windowsDesktopCandidates.js';
 
 // Electron treats *.asar paths as virtual directories. Capability inspection needs
 // the archive's real bytes and metadata; never toggle process.noAsar globally.
@@ -69,10 +69,6 @@ export function resolveMacApplication(candidate: string, options: MacApplication
     version: text(metadata.CFBundleShortVersionString) || text(metadata.CFBundleVersion) || undefined };
 }
 
-function powershell(source: string): string {
-  return execFileSync(windowsPowerShellPath(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from('[Console]::OutputEncoding=[Text.Encoding]::UTF8\n' + source, 'utf16le').toString('base64')],
-    { encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-}
 function candidates(options: DesktopDetectionOptions, packageVersions: Map<string, string>, onIncomplete: () => void): string[] {
   const platform = options.platform || process.platform, isolated = options.isolatedHome ?? process.env.AURORA_CLIENT_HOME;
   const home = isolated || options.home || os.homedir();
@@ -218,7 +214,7 @@ function inspectResources(root: string): string[] {
   return evidence;
 }
 
-export function inspectCodingDesktop(candidate: string, options: DesktopDetectionOptions = {}): CodingDesktopDetection {
+export function inspectCodingDesktop(candidate: string, options: DesktopDetectionOptions = {}, registeredVersions?: ReadonlyMap<string, string>): CodingDesktopDetection {
   const platform = options.platform || process.platform;
   const missing = { installed: false, supportsCodexConfig: false, evidence: [] };
   if (!path.isAbsolute(candidate)) return missing;
@@ -226,15 +222,15 @@ export function inspectCodingDesktop(candidate: string, options: DesktopDetectio
   const executable = mac?.executable || candidate;
   if ((platform === 'darwin' && !mac) || !regular(executable)) return missing;
   if (platform === 'win32' && !/\.exe$/i.test(executable)) throw new Error('请选择桌面客户端的 .exe 程序');
-  let version = mac?.version, productName = mac?.productName || path.basename(executable, path.extname(executable));
+  let version = mac?.version, productName = mac?.productName || path.basename(executable, path.extname(executable)), packageVersion: string | undefined;
   if (platform === 'win32' && process.platform === 'win32' && !(options.isolatedHome ?? process.env.AURORA_CLIENT_HOME)) try {
-    const meta = JSON.parse(powershell(`$v=(Get-Item -LiteralPath '${executable.replace(/'/g, "''")}').VersionInfo; @{version=$v.FileVersion;name=$v.ProductName}|ConvertTo-Json -Compress`));
-    version = meta.version || undefined; productName = meta.name || productName;
+    const meta = windowsDesktopFileMetadata(executable, registeredVersions);
+    version = meta.version; productName = meta.productName || productName; packageVersion = meta.packageVersion;
   } catch { /* Binary metadata is optional. */ }
   const evidence: string[] = [];
   const roots = mac ? [mac.resourcesPath] : [path.join(path.dirname(executable), 'resources'), path.resolve(path.dirname(executable), '../Resources')];
   for (const root of roots) evidence.push(...inspectResources(root));
-  return { installed: true, executable, exePath: mac?.bundlePath || executable, productName, version, supportsCodexConfig: evidence.length > 0, evidence,
+  return { installed: true, executable, exePath: mac?.bundlePath || executable, productName, version, ...(packageVersion ? { packageVersion } : {}), supportsCodexConfig: evidence.length > 0, evidence,
     ...(mac ? { bundlePath: mac.bundlePath, bundleId: mac.bundleId, resourcesPath: mac.resourcesPath } : {}) };
 }
 
@@ -245,21 +241,18 @@ export function detectCodingDesktop(exePath?: string, options?: DesktopDetection
   if (cached && Date.now() - cached.at < 15000) return cached.value;
   const unavailable = (file: string): CodingDesktopDetection => ({ installed: false, supportsCodexConfig: false, evidence: [], exePath: file,
     detectionError: '客户端程序暂时不可用，可能正在更新或安装不完整。请稍后重新检测，或在连接设置中重新选择程序路径。' });
-  const configured = (): CodingDesktopDetection[] => {
-    try { const value = inspectCodingDesktop(path.resolve(exePath!), options); return [value.installed ? value : unavailable(exePath!)]; }
-    catch { return [unavailable(exePath!)]; }
-  };
-  const packageVersions = new Map<string, string>();
-  let incomplete = false;
-  const detected = exePath ? configured() : candidates(options || {}, packageVersions, () => { incomplete = true; }).flatMap(file => {
+  const packageVersions = exePath ? undefined : new Map<string, string>();
+  let incomplete = false, firstInstalled: CodingDesktopDetection | undefined, firstError: CodingDesktopDetection | undefined;
+  const files = packageVersions ? candidates(options || {}, packageVersions, () => { incomplete = true; }) : [path.resolve(exePath!)];
+  for (const file of files) {
     try {
-      const value = inspectCodingDesktop(file, options);
-      if (!value.installed) return [];
-      const packageVersion = packageVersions.get(file.toLowerCase());
-      return [packageVersion ? { ...value, packageVersion } : value];
-    } catch { return [unavailable(file)]; }
-  });
-  const value = detected.find(item => item.supportsCodexConfig) || detected.find(item => item.installed) || detected.find(item => item.detectionError)
+      const value = inspectCodingDesktop(file, options, packageVersions);
+      if (value.supportsCodexConfig) { firstInstalled = value; break; }
+      if (value.installed) firstInstalled ??= value;
+      else if (exePath) firstError = unavailable(exePath);
+    } catch { firstError ??= unavailable(exePath || file); }
+  }
+  const value = firstInstalled || firstError
     || { installed: false, supportsCodexConfig: false, evidence: [], ...(incomplete ? { detectionError: 'Windows 安装信息暂未读取完整，请重新检测或选择桌面程序。' } : {}) };
   // Host discovery is expensive, including when no installation is found. Keep all
   // results briefly; explicit refresh/path selection clears this cache immediately.

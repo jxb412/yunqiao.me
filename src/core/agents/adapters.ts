@@ -377,7 +377,7 @@ const codexDesktop = makeAdapter({
   warnings: ['此变更也会影响使用同一配置的 Codex CLI。', CODEX_CONTEXT_WARNING], previewWarnings: codexProviderWarnings,
 });
 const desktopPreview = codexDesktop.preview.bind(codexDesktop), desktopConnect = codexDesktop.connect.bind(codexDesktop);
-codexDesktop.detect = () => { const detected = desktopDetection(); return { installed: detected.installed, configured: fs.existsSync(codexConfig()), command: detected.executable, version: detected.version, configPath: codexConfig(), productName: detected.productName, supportsCodexConfig: detected.supportsCodexConfig, evidence: detected.evidence, detectionError: detected.detectionError, desktopDetails: detected }; };
+codexDesktop.detect = () => { const detected = desktopDetection(); return { installed: detected.installed, configured: fs.existsSync(codexConfig()), command: detected.executable, version: detected.packageVersion || detected.version, configPath: codexConfig(), productName: detected.productName, supportsCodexConfig: detected.supportsCodexConfig, evidence: detected.evidence, detectionError: detected.detectionError, desktopDetails: detected }; };
 function desktopConfigurationNotice(snapshot?: CodingDesktopDetection): string | undefined {
   let status = '尚未确认桌面程序位置。';
   try {

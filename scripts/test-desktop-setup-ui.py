@@ -394,6 +394,12 @@ window.renderAgents();"""
             expect(dialog).to_be_visible()
             passed('Redetection without an executable still previews; nested diagnostics preserve the wizard and model selection')
 
+            dialog = open_wizard(setup="window.state.detected['chatgpt-desktop']={...window.initialDetection,configured:false,detectionError:'Windows 安装信息暂未读取完整'}")
+            expect(page.locator('.client-card').get_by_text('检测未完成', exact=True)).to_be_visible()
+            expect(panel_for(dialog, expand=True)).to_contain_text('Windows 安装信息暂未读取完整')
+            expect(dialog.get_by_role('button', name='预览配置 →', exact=True)).to_be_enabled()
+            passed('Incomplete installation discovery is visible on the client card and still allows configuration preview')
+
             dialog = open_wizard(setup="window.state.platform='linux';window.state.detected['chatgpt-desktop']={...window.initialDetection,configPath:'/home/fixture/.codex/config.toml'}")
             panel = panel_for(dialog, expand=True)
             expect(panel).to_contain_text('/home/fixture/.codex/config.toml')
