@@ -34,6 +34,19 @@ try {
     assert.equal(result.installed, true); assert.equal(result.supportsCodexConfig, false);
     assert.throws(() => api.desktopDebugLaunch(result, 9222, 'darwin'), /原生聊天版/);
   });
+  test('the current macOS ChatGPT nested CLI requires a real Electron entry before counting as programming support', () => {
+    const current = path.join(temporaryRoot, '安装', 'ChatGPT.app'), contents = path.join(current, 'Contents');
+    const resources = path.join(contents, 'Resources'), nested = 'codex-cli/CodexCLI.app/Contents/MacOS/codex';
+    write(path.join(contents, 'Info.plist'), JSON.stringify({ ...metadata('ChatGPT'), CFBundleIdentifier: 'com.openai.codex' }));
+    write(path.join(contents, 'MacOS', 'ChatGPT'), 'stand-in for an installed main executable');
+    write(path.join(resources, nested), 'fixture CLI');
+    assert.equal(api.inspectCodingDesktop(current, options).supportsCodexConfig, false);
+    write(path.join(resources, 'app', 'package.json'), '{"name":"openai-codex-electron","main":".vite/build/early-bootstrap.js"}');
+    write(path.join(resources, 'app', '.vite/build/early-bootstrap.js'), 'require("electron");');
+    assert(api.inspectCodingDesktop(current, options).evidence.includes('桌面 resources/' + nested));
+    fs.unlinkSync(path.join(resources, nested)); write(path.join(resources, 'codex-cli/bin/codex'), 'fixture wrapper');
+    assert(api.inspectCodingDesktop(current, options).evidence.includes('桌面 resources/codex-cli/bin/codex'));
+  });
   test('macOS isolated discovery reads Applications and actual Contents/Resources', () => {
     write(path.join(app, 'Contents', 'Resources', 'app', 'package.json'), '{"main":"index.js"}');
     write(path.join(app, 'Contents', 'Resources', 'app', 'index.js'), 'require("electron");');
@@ -79,6 +92,15 @@ try {
     const rows = '"ChatGPT.exe","1"\r\n"Codex.exe","2"\r\n"not-codex.exe","3"\r\n"ChatGPT Beta.exe","4"';
     assert.deepEqual(api.parseCodingClientProcesses(rows, 'win32'), ['ChatGPT.exe', 'Codex.exe', 'ChatGPT Beta.exe']);
     assert.deepEqual(api.codingProcessCommand('win32').args, ['/FO', 'CSV', '/NH']);
+    assert.equal(api.codingProcessCommand('win32').command, path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tasklist.exe'));
+  });
+  test('Windows plugin status attributes only the selected executable and reports unreadable namesakes', () => {
+    const target = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex\\app\\ChatGPT.exe';
+    assert.deepEqual(api.parseCodingClientProcesses('"codex.exe","1"', 'win32', [target], 'selected-desktop'), []);
+    assert.throws(() => api.parseCodingClientProcesses('"ChatGPT.exe","1"', 'win32', [target], 'selected-desktop'));
+    assert.deepEqual(api.selectedWindowsProcesses(['C:\\Other\\ChatGPT.exe'], [target]), []);
+    assert.deepEqual(api.selectedWindowsProcesses([target.toUpperCase(), ''], [target]), ['CHATGPT.EXE']);
+    assert.throws(() => api.selectedWindowsProcesses(['', 'C:\\Other\\ChatGPT.exe'], [target]));
   });
   test('macOS repair detects custom bundle main and helper processes using comm only', () => {
     const rows = '/Applications/ChatGPT Beta.app/Contents/MacOS/Desktop Main\n/Applications/Codex.app/Contents/Frameworks/Codex Helper.app/Contents/MacOS/Codex Helper\n/usr/local/bin/codex\n/usr/bin/node\n/Applications/Other.app/Contents/MacOS/Other';
@@ -86,6 +108,15 @@ try {
     assert.deepEqual(api.codingProcessCommand('darwin'), { command: '/bin/ps', args: ['-ww', '-axo', 'comm='] });
     assert.deepEqual(api.parseCodingClientProcesses('/custom/Renamed.app/Contents/MacOS/Main', 'darwin', ['/custom/Renamed.app/Contents/MacOS/Main']), ['Main']);
     assert.deepEqual(api.parseCodingClientProcesses('/custom/Renamed.app/Contents/Frameworks/Utility Helper', 'darwin', ['/custom/Renamed.app/Contents/MacOS/Main']), ['Utility Helper']);
+  });
+  test('macOS desktop status distinguishes the selected app from CLI, helpers and other installations', () => {
+    const target = '/Applications/Codex.app/Contents/MacOS/Codex';
+    const other = ['/opt/homebrew/bin/codex', '/Volumes/Test/Codex.app/Contents/MacOS/Codex',
+      '/Applications/Codex.app/Contents/Frameworks/Codex Helper.app/Contents/MacOS/Codex Helper'].join('\n');
+    assert.deepEqual(api.parseCodingClientProcesses(other, 'darwin', [target], 'selected-desktop'), []);
+    assert.deepEqual(api.parseCodingClientProcesses(other + '\n' + target, 'darwin', [target], 'selected-desktop'), ['Codex']);
+    assert.deepEqual(api.parseCodingClientProcesses(target, 'darwin', [], 'selected-desktop'), []);
+    assert(api.parseCodingClientProcesses(other, 'darwin', [target]).includes('codex'));
   });
   test('all bundled themes compile for both Windows and macOS artwork', () => {
     for (const platform of ['win32', 'darwin']) for (const theme of ['dream', 'snow', 'glass', 'tiger']) {

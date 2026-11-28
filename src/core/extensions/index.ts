@@ -11,13 +11,15 @@ import { dictationConfiguration } from './dictation.js';
 import { stepwiseSettings } from './stepwise.js';
 import { extensionOperation } from './operations.js';
 import { planned } from '../agents/configFiles.js';
+import { detectReset } from '../agents/adapters.js';
 function sourceKey(id:string):{source:MarketSource;id:string}|null{const m=/^(public|full):(.+)$/.exec(id);return m?{source:m[1] as MarketSource,id:m[2]}:null;}
 const clientSnapshots=new WeakMap<AuroraStore,{key:string;value:CodexDesktopInfo}>();
 export async function listExtensions(store:AuroraStore,payload:any={}):Promise<any>{
   const state=loadState(store),rt=runtimeFor(store);
   const probeClient=payload.probeClient!==false,key=JSON.stringify(state.connection),previous=clientSnapshots.get(store);
+  if(probeClient && payload.refreshClient===true)detectReset();
   const [runtime,client]=probeClient
-    ?await Promise.all([rt.status(),desktopInfo(state.connection.lastVersion,state.connection.exePath,state.connection.port)])
+    ?await Promise.all([rt.status(),desktopInfo(state.connection.lastVersion,state.connection.exePath,state.connection.port,payload.refreshClient===true,'plugin-list')])
     :[rt.snapshot(),previous?.key===key?previous.value:{installed:false,supportsCodexConfig:false,evidence:[],running:false,debugPortOpen:false,versionChanged:false,lastVersion:state.connection.lastVersion} as CodexDesktopInfo];
   if(probeClient)clientSnapshots.set(store,{key,value:client});
   const upstream=JSON.parse(fs.readFileSync(path.join(resourceRoot(),'UPSTREAM.json'),'utf8'));const applied=new Set(runtime.applied),errors=new Map(runtime.errors.map(e=>[e.id,e.message]));

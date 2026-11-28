@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { windowsDesktopCandidates } from './windowsDesktopCandidates.js';
+import { windowsDesktopCandidates, windowsPowerShellPath } from './windowsDesktopCandidates.js';
 
 // Electron treats *.asar paths as virtual directories. Capability inspection needs
 // the archive's real bytes and metadata; never toggle process.noAsar globally.
@@ -12,6 +12,7 @@ const fs: typeof nativeFs = process.versions.electron ? createRequire(process.ex
 export interface CodingDesktopDetection {
   installed: boolean; executable?: string; exePath?: string; productName?: string;
   supportsCodexConfig: boolean; version?: string; evidence: string[];
+  packageVersion?: string;
   bundlePath?: string; bundleId?: string; resourcesPath?: string;
   detectionError?: string;
 }
@@ -69,15 +70,15 @@ export function resolveMacApplication(candidate: string, options: MacApplication
 }
 
 function powershell(source: string): string {
-  return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')],
+  return execFileSync(windowsPowerShellPath(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from('[Console]::OutputEncoding=[Text.Encoding]::UTF8\n' + source, 'utf16le').toString('base64')],
     { encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 }
-function candidates(options: DesktopDetectionOptions): string[] {
+function candidates(options: DesktopDetectionOptions, packageVersions: Map<string, string>, onIncomplete: () => void): string[] {
   const platform = options.platform || process.platform, isolated = options.isolatedHome ?? process.env.AURORA_CLIENT_HOME;
   const home = isolated || options.home || os.homedir();
   if (platform === 'darwin') return names.flatMap(name => (isolated ? [path.join(home, 'Applications')] : ['/Applications', path.join(home, 'Applications')]).map(root => path.join(root, name + '.app')));
   if (platform !== 'win32') return [];
-  return windowsDesktopCandidates({ home, isolated: !!isolated });
+  return windowsDesktopCandidates({ home, isolated: !!isolated, packageVersions, onIncomplete });
 }
 
 const MAX_ENTRY_BYTES = 8 * 1024 * 1024;
@@ -202,6 +203,11 @@ function inspectResources(root: string): string[] {
     }
   }
   if (!desktopRuntime) return [];
+  // ChatGPT for macOS ships its CLI inside a nested signed application and a bin wrapper.
+  for (const relative of ['codex-cli/bin/codex', 'codex-cli/CodexCLI.app/Contents/MacOS/codex']) {
+    const file = confinedFile(root, path.join(root, ...relative.split('/')));
+    if (file && fs.statSync(file).size > 0) evidence.push(`桌面 resources/${relative}`);
+  }
   for (const folder of ['', 'bin', 'cli', 'app.asar.unpacked', 'app.asar.unpacked/bin', 'app.asar.unpacked/cli']) {
     for (const binary of ['codex.exe', 'codex', 'app-server.exe', 'app-server', 'codex-app-server.exe', 'codex-app-server']) {
       const relative = folder ? `${folder}/${binary}` : binary;
@@ -243,10 +249,18 @@ export function detectCodingDesktop(exePath?: string, options?: DesktopDetection
     try { const value = inspectCodingDesktop(path.resolve(exePath!), options); return [value.installed ? value : unavailable(exePath!)]; }
     catch { return [unavailable(exePath!)]; }
   };
-  const detected = exePath ? configured() : candidates(options || {}).flatMap(file => {
-    try { const value = inspectCodingDesktop(file, options); return value.installed ? [value] : []; } catch { return [unavailable(file)]; }
+  const packageVersions = new Map<string, string>();
+  let incomplete = false;
+  const detected = exePath ? configured() : candidates(options || {}, packageVersions, () => { incomplete = true; }).flatMap(file => {
+    try {
+      const value = inspectCodingDesktop(file, options);
+      if (!value.installed) return [];
+      const packageVersion = packageVersions.get(file.toLowerCase());
+      return [packageVersion ? { ...value, packageVersion } : value];
+    } catch { return [unavailable(file)]; }
   });
-  const value = detected.find(item => item.supportsCodexConfig) || detected.find(item => item.installed) || detected.find(item => item.detectionError) || { installed: false, supportsCodexConfig: false, evidence: [] };
+  const value = detected.find(item => item.supportsCodexConfig) || detected.find(item => item.installed) || detected.find(item => item.detectionError)
+    || { installed: false, supportsCodexConfig: false, evidence: [], ...(incomplete ? { detectionError: 'Windows 安装信息暂未读取完整，请重新检测或选择桌面程序。' } : {}) };
   // Host discovery is expensive, including when no installation is found. Keep all
   // results briefly; explicit refresh/path selection clears this cache immediately.
   if (!options) cache.set(key, { at: Date.now(), value });

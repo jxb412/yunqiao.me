@@ -12,7 +12,7 @@ const check = (label, fn) => { fn(); checks++; console.log('PASS ' + label); };
 try {
   const output = path.join(scratch, 'candidates.cjs');
   await build({ entryPoints: ['src/core/windowsDesktopCandidates.ts'], outfile: output, platform: 'node', format: 'cjs', bundle: true, logLevel: 'silent' });
-  const { windowsDesktopCandidates } = createRequire(import.meta.url)(output);
+  const { windowsDesktopCandidates, windowsPowerShellPath } = createRequire(import.meta.url)(output);
   const fixture = () => { const home = path.join(scratch, `home-${++sequence}`); fs.mkdirSync(home); return { home, environment: { LOCALAPPDATA: path.join(home, 'Local') }, readHost: () => [] }; };
   check('Standard installations retain exact main executable candidates without CLI/runtime directories', () => {
     const f = fixture(), paths = windowsDesktopCandidates(f), root = f.environment.LOCALAPPDATA;
@@ -26,6 +26,14 @@ try {
     f.readHost = source => source === 'appx' ? [{ name: 'OpenAI.ChatGPT-Desktop', root, executables: ['client\\desktop\\ChatGPT.exe', 'support\\helper.exe'] }] : [];
     const paths = windowsDesktopCandidates(f); assert(paths.includes(path.join(root, 'client', 'desktop', 'ChatGPT.exe'))); assert(!paths.some(file => file.endsWith('helper.exe'))); assert(!paths.includes(path.join(root, 'ChatGPT.exe')));
   });
+  check('Appx display versions are associated only with contained manifest desktop executables', () => {
+    const f = fixture(), root = path.join(f.home, '已安装 Codex'), versions = new Map();
+    f.readHost = source => source === 'appx' ? [{ name: 'OpenAI.Codex', root, version: '26.1120.6357.0',
+      executables: ['app/ChatGPT.exe', '../outside/Codex.exe', 'app/resources/codex-command-runner.exe'] }] : [];
+    windowsDesktopCandidates({ ...f, packageVersions: versions });
+    assert.deepEqual([...versions], [[path.join(root, 'app', 'ChatGPT.exe').toLowerCase(), '26.1120.6357.0']]);
+    assert.equal(windowsPowerShellPath(), path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'));
+  });
   check('Only relevant package identities and contained executable paths become candidates', () => {
     const f = fixture(), root = path.join(f.home, 'Store', 'ChatGPT');
     f.readHost = source => source === 'appx' ? [
@@ -37,8 +45,17 @@ try {
   });
   check('Appx discovery failure still permits verified registry and shortcut locations', () => {
     const f = fixture(), installed = path.join(f.home, 'Custom installation'), linked = path.join(f.home, 'Other installation', 'Codex.exe'), calls = [];
+    let incomplete = false;
+    f.onIncomplete = () => { incomplete = true; };
     f.readHost = source => { calls.push(source); if (source === 'appx') throw new Error('Appx unavailable'); return source === 'uninstall' ? [{ name: 'ChatGPT', root: installed }] : [{ name: 'Codex', target: linked }]; };
-    const paths = windowsDesktopCandidates(f); assert.deepEqual(calls, ['appx', 'uninstall', 'shortcuts']); assert(paths.includes(path.join(installed, 'ChatGPT.exe'))); assert(paths.includes(linked));
+    const paths = windowsDesktopCandidates(f); assert.deepEqual(calls, ['appx', 'uninstall', 'shortcuts']); assert(incomplete); assert(paths.includes(path.join(installed, 'ChatGPT.exe'))); assert(paths.includes(linked));
+  });
+  check('An empty completed scan is distinct from an interrupted registration query', () => {
+    const f = fixture(); let incomplete = false;
+    f.onIncomplete = () => { incomplete = true; };
+    windowsDesktopCandidates(f); assert.equal(incomplete, false);
+    f.readHost = () => { throw new Error('system discovery unavailable'); };
+    windowsDesktopCandidates(f); assert.equal(incomplete, true);
   });
   check('Registered application targets are considered before old version-directory leftovers', () => {
     const f = fixture(), old = path.join(f.environment.LOCALAPPDATA, 'Programs', 'ChatGPT', 'app-1.0.0', 'ChatGPT.exe'), current = path.join(f.home, 'Store', 'app', 'ChatGPT.exe');

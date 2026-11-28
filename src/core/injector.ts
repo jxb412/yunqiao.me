@@ -17,13 +17,20 @@ export async function debugPortOpen(port = 9222): Promise<boolean> {
   try { return (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1200), redirect: 'error' })).ok; } catch { return false; }
 }
 export interface CodexDesktopInfo extends CodingDesktopDetection {
-  running: boolean; debugPortOpen: boolean; versionChanged: boolean; lastVersion?: string; message?: string;
+  running: boolean; processError?: string; debugPortOpen: boolean; versionChanged: boolean; lastVersion?: string; message?: string;
 }
-export async function desktopInfo(lastVersion?: string, exePath?: string, port = 9222, fresh = false): Promise<CodexDesktopInfo> {
-  const detected = await detectDesktopAsync(exePath, fresh);
-  const [processes, open] = await Promise.all([runningCodingClients(detected.executable ? [detected.executable] : []), debugPortOpen(port)]);
-  const running = processes.length > 0;
-  return { ...detected, running, debugPortOpen: open, lastVersion, versionChanged: !!(lastVersion && detected.version && lastVersion !== detected.version),
+export async function desktopInfo(lastVersion?: string, exePath?: string, port = 9222, fresh = false, observation?: 'plugin-list'): Promise<CodexDesktopInfo> {
+  const detected: CodingDesktopDetection = await detectDesktopAsync(exePath, fresh).catch(error => {
+    if (!observation) throw error;
+    return { installed: false, supportsCodexConfig: false, evidence: [], detectionError: '暂时无法确认桌面程序的位置，请重新检测。' };
+  });
+  const processProbe = runningCodingClients(detected.executable ? [detected.executable] : [], observation ? 'selected-desktop' : 'all-clients').catch(error => {
+    if (!observation) throw error;
+    return undefined;
+  });
+  const [processes, open] = await Promise.all([processProbe, debugPortOpen(port)]);
+  const running = !!processes?.length;
+  return { ...detected, running, ...(processes ? {} : { processError: '暂时无法读取桌面进程状态，请重新检测。' }), debugPortOpen: open, lastVersion, versionChanged: !!(lastVersion && detected.version && lastVersion !== detected.version),
     message: detected.detectionError || (!detected.installed ? '没有找到 ChatGPT 桌面版，可指定程序路径。' : !detected.supportsCodexConfig ? '尚未从安装资源确认编程桌面能力；连接时将检测实际页面。旧聊天客户端不支持 Codex 配置。' : running && !open ? '客户端正在运行但没有开启调试端口，请完全退出后使用启动并连接。' : undefined) };
 }
 

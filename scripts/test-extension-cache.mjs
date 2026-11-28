@@ -15,7 +15,7 @@ const environment = Object.fromEntries(['AURORA_CLIENT_HOME', 'AURORA_EXTENSION_
 const reads = new Map();
 const readFailures = new Map();
 let passed = 0, sequence = 0, processProbes = 0, workerProbes = 0, fetches = 0, evaluations = 0;
-let detections = {}, fetchResponse;
+let detections = {}, fetchResponse, processFailure = false, workerFailure = false;
 const counts = () => ({ processProbes, workerProbes, fetches, evaluations });
 const check = async (label, work) => { await work(); passed++; console.log('PASS ' + label); };
 const fileKey = file => typeof file === 'string' || Buffer.isBuffer(file) ? path.resolve(String(file)) : '';
@@ -23,7 +23,7 @@ const readCount = file => reads.get(fileKey(file)) || 0;
 
 try {
   const bundle = path.join(scratch, 'api.cjs');
-  await build({ stdin: { contents: "export * from './src/core/extensions/market.ts';export * from './src/core/extensions/index.ts';export * from './src/core/extensions/runtime.ts';export * from './src/core/extensions/catalog.ts';export {AuroraStore} from './src/core/store/index.ts';export {AGENT_ADAPTERS} from './src/core/agents/adapters.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  await build({ stdin: { contents: "export * from './src/core/extensions/market.ts';export * from './src/core/extensions/index.ts';export * from './src/core/extensions/runtime.ts';export * from './src/core/extensions/catalog.ts';export {AuroraStore} from './src/core/store/index.ts';export {AGENT_ADAPTERS} from './src/core/agents/adapters.ts';export {desktopInfo} from './src/core/injector.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   process.env.AURORA_CLIENT_HOME = path.join(scratch, 'clients');
   process.env.AURORA_EXTENSION_ASSETS = path.resolve('third_party', 'codexplusplus');
   fs.readFileSync = function (file, ...args) {
@@ -33,7 +33,11 @@ try {
     return original.readFileSync.call(this, file, ...args);
   };
   const execFixture = () => { processProbes++; throw new Error('Unexpected callback process probe'); };
-  execFixture[promisify.custom] = async () => { processProbes++; return { stdout: '', stderr: '' }; };
+  execFixture[promisify.custom] = async () => {
+    processProbes++;
+    if (processFailure) throw new Error('private process failure');
+    return { stdout: '', stderr: '' };
+  };
   childProcess.execFile = execFixture;
   childProcess.execFileSync = () => { processProbes++; throw new Error('Unexpected synchronous process probe'); };
   workerThreads.Worker = class extends EventEmitter {
@@ -41,7 +45,7 @@ try {
       super(); workerProbes++;
       queueMicrotask(() => this.emit('message', path.basename(String(file)) === 'detection-worker.cjs'
         ? { type: 'complete', data: structuredClone(detections) }
-        : { ok: true, value: structuredClone(detections['chatgpt-desktop'].desktopDetails) }));
+        : workerFailure ? { ok: false, error: 'private worker failure' } : { ok: true, value: structuredClone(detections['chatgpt-desktop'].desktopDetails) }));
     }
     terminate() { return Promise.resolve(0); }
   };
@@ -208,6 +212,36 @@ try {
     assert.equal(result.client.detecting, true); assert.equal(result.client.installed, false);
     assert.equal(result.client.compatible, false); assert.equal(result.client.productName, undefined);
     assert.deepEqual(counts(), before);
+  });
+
+  await check('Plugin observation retains the installed client and inventory when process enumeration fails', async () => {
+    processFailure = true;
+    try {
+      const result = await api.listExtensions(listedStore);
+      assert(result.items.length > 0); assert.equal(result.runtime.connected, false);
+      assert.equal(result.client.version, '1.2.3'); assert.equal(result.client.installed, true);
+      assert.equal(result.client.detecting, false); assert.match(result.client.processError, /进程/);
+      assert(!JSON.stringify(result.client).includes('private process failure'));
+      await assert.rejects(api.desktopInfo(), /无法确认/);
+    } finally { processFailure = false; }
+  });
+  await check('A failed desktop lookup is distinct from a confirmed absence and an explicit refresh repeats the probe', async () => {
+    const store = fresh(), native = detections['chatgpt-desktop'].desktopDetails;
+    try {
+      detections['chatgpt-desktop'].desktopDetails = { installed: false, supportsCodexConfig: false, evidence: [] };
+      const missing = await api.listExtensions(store, { refreshClient: true });
+      assert.equal(missing.client.installed, false); assert.equal(missing.client.detectionError, undefined);
+      workerFailure = true;
+      const failed = await api.listExtensions(store, { refreshClient: true });
+      assert.equal(failed.client.detecting, false); assert.match(failed.client.detectionError, /重新检测/);
+      assert.equal(failed.client.processError, undefined); assert(failed.items.length > 0);
+      assert(!JSON.stringify(failed.client).includes('private worker failure'));
+      workerFailure = false; detections['chatgpt-desktop'].desktopDetails = { ...native, version: '1.2.4' };
+      const found = await api.listExtensions(store, { refreshClient: true });
+      assert.equal(found.client.installed, true); assert.equal(found.client.version, '1.2.4');
+      assert.equal(found.client.processError, undefined); assert.equal(found.client.detectionError, undefined);
+      assert.equal((await api.listExtensions(store)).client.version, '1.2.4', 'Default status cannot revive an earlier shared detection');
+    } finally { workerFailure = false; detections['chatgpt-desktop'].desktopDetails = native; }
   });
 
   console.log(`Extension cache: ${passed} tests passed`);

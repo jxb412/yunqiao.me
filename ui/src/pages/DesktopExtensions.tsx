@@ -103,6 +103,14 @@ export default function DesktopExtensions() {
   const detecting = !state || loading || !!listError || snapshot.mutating || !!state.client.detecting || !!state.runtime.checking;
   const detectionLabel = listError && !loading && !snapshot.mutating ? '连接状态待确认' : '正在检测连接';
   const connected = !detecting && !!state?.runtime?.connected;
+  const client = state?.client;
+  const installationUnknown = !!client?.detectionError;
+  const installationLabel = connected ? '已连接桌面' : client?.installed ? '已发现客户端'
+    : detecting ? detectionLabel : installationUnknown ? '安装状态待确认' : '未检测到桌面程序';
+  const clientVersion = client?.packageVersion || client?.version;
+  const clientMessage = detecting ? (listError ? '连接状态暂时无法确认，可继续浏览插件并刷新重试。' : '正在后台确认客户端与插件状态，可继续浏览或切换页面。')
+    : client?.detectionError || client?.processError || client?.message || (connected ? '桌面客户端已连接。'
+      : client?.installed ? '已识别本机桌面程序。' : '可重新检测或在连接设置中指定已安装的程序。');
   const unlock = state?.items.find(item => item.id === 'builtin:plugin-market-unlock');
   const errors = detecting ? [] : state?.runtime?.errors || [];
   const runtimeConnectionError = errors.find(item => typeof item !== 'string' && item.id === 'runtime');
@@ -167,7 +175,10 @@ export default function DesktopExtensions() {
       </section>}
       <div className="desktop-connection">
         <div className="desktop-connection-icon"><Ico name="puzzle" size={28} /></div>
-        <div className="grow"><div className="row"><h2>ChatGPT 桌面版插件</h2><span className={`chip ${connected ? 'ok' : ''}`}>{detecting ? detectionLabel : connected ? '已连接桌面' : state?.client?.installed ? '已发现客户端' : '等待检测'}</span></div><p>{detecting ? listError ? '连接状态暂时无法确认，可继续浏览插件并刷新重试。' : '正在后台确认客户端与插件状态，可继续浏览或切换页面。' : state?.client?.message || (connected ? '已连接本机桌面客户端，可挂载扩展与解锁插件入口。' : '自动识别 ChatGPT、ChatGPT Beta 及原 Codex 桌面版。连接后启用插件。')}</p><div className="row wrap"><span className="hint">{state?.client?.version ? `客户端 ${state.client.version}` : '版本待检测'}</span>{state?.client?.exePath && <span className="mono ellipsis hint" style={{ maxWidth: 440 }} title={state.client.exePath}>{state.client.exePath}</span>}</div></div>
+        <div className="grow"><div className="row"><h2>ChatGPT 桌面版插件</h2><span className={`chip ${connected ? 'ok' : ''}`}>{installationLabel}</span></div>
+          <p>{clientMessage}</p>
+          {(client?.installed || connected) && <div className="row wrap">{clientVersion && <span className="hint">客户端 {clientVersion}</span>}{client?.exePath && <span className="mono ellipsis hint" style={{ maxWidth: 440 }} title={client.exePath}>{client.exePath}</span>}</div>}
+        </div>
         <div className="connection-buttons"><Btn size="sm" disabled={blocked} onClick={() => { setError(''); setPath(state?.connection?.exePath || state?.client?.exePath || ''); setPort(state?.connection?.port || 9222); setSettingsOpen(true); }}><Ico name="gear" size={13} />连接设置</Btn><Btn variant="primary" disabled={blocked || detecting || (!connected && !!state?.client?.versionChanged && !acknowledgeVersion)} onClick={() => action(connected ? 'extension.disconnect' : 'extension.connect', { launch: true, acknowledgeVersion })}><Ico name={connected ? 'stop' : 'plug'} size={14} />{busy === 'extension.connect' ? '连接中…' : detecting ? detectionLabel : connected ? '断开连接' : '启动并连接'}</Btn></div>
       </div>
       {!detecting && state?.client?.versionChanged && (!connected || !!connectionProblem) && <div className="notice warning"><label className="checkbox-label"><input type="checkbox" disabled={blocked} checked={acknowledgeVersion} onChange={e => setAcknowledgeVersion(e.target.checked)} />客户端已更新到 {state.client.version}。确认重新检测插件兼容性并连接此版本。</label></div>}
