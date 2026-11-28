@@ -238,6 +238,42 @@ try {
     assert(result.sources.every(s => s.path.startsWith(codexRoot) || s.path.startsWith(claudeRoot)));
     assert.equal(result.accounts.find(a => a.kind === 'claude')?.source, path.join(claudeRoot, '.claude.json'));
   });
+  test('OpenCode reads layered user JSONC and custom files, preserves ledger identity and imports the wire model ID', () => {
+    const f = fixture('opencode-layers'), dir = path.join(f.home, 'XDG 中文', 'opencode');
+    const input = path.join(dir, 'opencode.json'), jsonc = path.join(dir, 'opencode.jsonc');
+    const overlay = path.join(f.home, '覆盖 file.jsonc'), extra = path.join(f.home, 'extra settings');
+    const environment = { XDG_CONFIG_HOME: path.dirname(dir), OPENCODE_CONFIG: overlay, OPENCODE_CONFIG_DIR: extra };
+    const staticProvider = { npm: '@ai-sdk/openai-compatible', options: { baseURL: 'https://original.test/v1', apiKey: 'original-static-fixture' }, models: { current: { id: 'first' } } };
+    write(input, { provider: { vendor: staticProvider } });
+    const initial = scan(f, { environment });
+    assert.equal(initial.added, 1);
+    const providerId = f.store.listProviders()[0].id;
+    write(jsonc, '{// valid OpenCode comment\n"provider":{"vendor":{"options":{"baseURL":"https://jsonc.test/proxy/v1"},"models":{"current":{"id":"layer-two"},},}},}');
+    write(overlay, { provider: { vendor: { options: { apiKey: 'override-static-fixture' }, models: { current: { id: 'vendor/actual' } } } } });
+    write(path.join(extra, 'opencode.jsonc'), { provider: { vendor: { models: { current: { name: 'Display name' }, hidden: {} }, blacklist: ['hidden'] } } });
+    const updated = scan(f, { environment });
+    assert.equal(updated.added, 0); assert.equal(updated.updated, 1);
+    const actual = f.store.getProvider(providerId);
+    assert.equal(actual.baseUrl, 'https://jsonc.test/proxy/v1');
+    assert.deepEqual(actual.models.map(m => m.id), ['first', 'vendor/actual']); assert.equal(actual.apiKeys[0].key, 'override-static-fixture');
+    assert(!JSON.stringify(updated).includes('override-static-fixture'));
+    write(overlay, '{"provider": BROKEN');
+    const failed = scan(f, { environment }); assert(failed.warnings.some(message => message.includes('OpenCode')));
+    assert.equal(f.store.getProvider(providerId).apiKeys[0].key, 'override-static-fixture');
+    assert.equal(f.store.listProviders().length, 1);
+  });
+  test('An OpenCode JSONC-only user profile and a Qwen custom home with spaces are discovered on their own', () => {
+    const f = fixture('custom-user-files'), file = path.join(f.home, '.config', 'opencode', 'opencode.jsonc');
+    write(file, '{/* user config */"provider":{"secondary":{"npm":"@ai-sdk/anthropic","options":{"baseURL":"https://claude.test","apiKey":"fixture-source-anthropic"},"models":{"friendly":{"id":"claude-code-fixture"},}},}}');
+    const legacy = path.join(f.home, '.qwen', '.env'), active = path.join(f.home, '配置 目录', '.env');
+    write(legacy, 'OPENAI_API_KEY=fallback-fixture-key\nOPENAI_BASE_URL=https://old.test\n');
+    write(active, 'OPENAI_API_KEY=active-fixture-key\nOPENAI_BASE_URL=https://active.test\n');
+    const result = scan(f, { environment: { QWEN_HOME: '~/配置 目录' } });
+    assert.equal(result.added, 2);
+    assert.equal(result.sources.find(s => s.clientId === 'qwen-code').path, active);
+    assert.equal(result.sources.find(s => s.clientId === 'opencode').path, file);
+    assert(f.store.listProviders().some(p => p.format === 'anthropic' && p.models[0].id === 'claude-code-fixture'));
+  });
   test('macOS XDG override applies to Copilot and OpenCode without scanning stale default credentials', () => {
     const f = fixture('xdg-macos'), xdg = path.join(f.home, 'custom-xdg');
     write(path.join(f.home, '.config', 'github-copilot', 'hosts.json'), { 'github.com': { oauth_token: 'stale-default-oauth' } });

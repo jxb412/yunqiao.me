@@ -9,6 +9,7 @@ import { nativeDirectCredentialIssue } from './agents/directConnection.js';
 import { isGatewayCatalogPath, readManagedGatewayModelCatalog } from './agents/catalogStorage.js';
 import { readOfficialCodexIdentity, getCoexistCatalog } from './gateway/coexist.js';
 import { providerAllowsAnonymous } from './providerEndpoint.js';
+import { registeredWindowsCliPath } from './windowsCliPath.js';
 
 export interface ClientDiagnosticCheck {
   id: string;
@@ -31,11 +32,11 @@ const ENVIRONMENT: Record<string, string[]> = {
 };
 
 /** Desktop IPC only. Strict payload; reads host-selected files, never renderer-supplied paths. */
-export function diagnoseClient(deps: ActionDeps, payload: unknown): ClientDiagnosticReport | { ok: false; message: string } {
-  try { return inspectClient(deps, payload); }
+export async function diagnoseClient(deps: ActionDeps, payload: unknown): Promise<ClientDiagnosticReport | { ok: false; message: string }> {
+  try { return await inspectClient(deps, payload); }
   catch { return { ok: false, message: '无法读取本机连接记录，请检查配置文件与权限后重试；本次未改写文件' }; }
 }
-function inspectClient(deps: ActionDeps, payload: unknown): ClientDiagnosticReport | { ok: false; message: string } {
+async function inspectClient(deps: ActionDeps, payload: unknown): Promise<ClientDiagnosticReport | { ok: false; message: string }> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).some(key => key !== 'agentId') || typeof (payload as any).agentId !== 'string')
     return { ok: false, message: '请选择要诊断的客户端' };
   const adapter = getAdapter((payload as { agentId: string }).agentId);
@@ -47,7 +48,7 @@ function inspectClient(deps: ActionDeps, payload: unknown): ClientDiagnosticRepo
   const state = states[adapter.id] || (shared ? states['codex-cli'] || states['chatgpt-desktop'] || states['codex-desktop'] : undefined);
   let paths: string[] = [], automatic = false;
   try {
-    const detected = adapter.detect();
+    const detected = adapter.detect(adapter.category === 'cli' ? await registeredWindowsCliPath() : '');
     const sharedDesktop = adapter.id === 'chatgpt-desktop';
     add('installation', detected.installed || !adapter.needsInstall ? 'ok' : sharedDesktop && detected.configured ? 'info' : 'warning', '客户端安装', detected.installed || !adapter.needsInstall ? '已检测到客户端或此入口无需安装。' : sharedDesktop ? '尚未确认桌面程序位置。可继续保存与 Codex CLI 共享的编程配置；程序启动与桌面增强需另行确认安装位置。' : '未找到客户端程序。可先安装，再点击“检测本地客户端”；已有配置不代表程序已安装。');
     paths = adapter.configPaths();

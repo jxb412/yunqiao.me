@@ -106,7 +106,7 @@ export function buildManualGuide(input: ManualGuideInput, apiKey = MANUAL_TOKEN_
     const v2 = variant === 'opencode-v2';
     guide.title = `OpenCode ${v2 ? 'V2' : 'V1'} · 自定义供应商`;
     guide.path = homePath(input.platform, '.config/opencode/opencode.json');
-    guide.pathNote = '也支持 opencode.jsonc。自定义配置目录、项目中的 opencode.json 或 .opencode/opencode.json 可能覆盖用户设置。';
+    guide.pathNote = '这是默认用户目录。设置 XDG_CONFIG_HOME 时请查看其中的 opencode 目录。OpenCode V1 先合并用户的 opencode.json，再合并 opencode.jsonc；也请核对 OPENCODE_CONFIG、OPENCODE_CONFIG_DIR 和当前项目中的配置。';
     guide.steps = ['先运行 opencode --version，并在上方选择匹配的 V1 / V2 格式。', `备份已有配置，再合并示例中的 ${v2 ? 'providers' : 'provider'} 和 model 设置。若已有 yunqiao 供应商，请核对后合并，保留其他设置。`, '重新启动 OpenCode，在 /models 中选择“云桥”下的模型，再发起一条对话。'];
     guide.document = { label: 'opencode.json 配置示例', language: 'JSON', content: json({
       $schema: 'https://opencode.ai/config.json', model: 'yunqiao/current',
@@ -128,7 +128,7 @@ export function buildManualGuide(input: ManualGuideInput, apiKey = MANUAL_TOKEN_
   } else if (input.agentId === 'qwen-code') {
     guide.title = 'Qwen Code · 自定义模型';
     guide.path = homePath(input.platform, '.qwen/settings.json');
-    guide.pathNote = '合并到用户级配置，保留已有模型、其他 env 项和安全设置。';
+    guide.pathNote = '这是默认用户目录。设置 QWEN_HOME 时，用户设置文件是该目录下的 settings.json。合并时保留已有模型、其他 env 项和安全设置。';
     guide.steps = ['先备份 settings.json，再将示例中的模型条目、令牌和所选模型合并到已有设置。', '确认认证方式为 OpenAI；如仍使用旧账号，可在 Qwen Code 的 /auth 中核对。', '重新启动 qwen，通过 /model 选择下面的模型，再发起一条对话。'];
     guide.document = { label: 'settings.json 配置示例', language: 'JSON', content: json({ modelProviders: { openai: [{ id: model, name: `云桥 · ${model}`, envKey: 'YUNQIAO_API_KEY', baseUrl, wireApi: 'chat-completions' }] }, env: { YUNQIAO_API_KEY: apiKey }, security: { auth: { selectedType: 'openai' } }, model: { name: model } }) };
     guide.notices.push('终端环境变量和 .env 可覆盖 settings.json 中同名令牌。若仍连接旧服务，请核对当前终端与项目的配置来源。');

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { getNodeValue, parseTree, type ParseError } from 'jsonc-parser/lib/esm/main.js';
 import { parse as parseToml } from 'smol-toml';
 import type { AuroraStore, Provider } from './store/index.js';
 import type { ProtocolName } from './types.js';
@@ -50,6 +51,48 @@ const validKey = (v: unknown): v is string => typeof v === 'string' && v.length 
   && !/[\s\u0000-\u001f]/.test(v) && !dynamic(v) && !/^(?:your[-_]?|replace[-_]?|example|placeholder|undefined|null|sk-ant-oat)/i.test(v)
   && !/^eyJ[^.]+\.[^.]+\.[^.]+$/.test(v);
 const modelId = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 300 && !/[\s\u0000-\u001f]/.test(v) && !dynamic(v);
+
+function openCodeProviders(ctx: Context, read: (file: string, label: string) => string | undefined, warnings: string[]) {
+  const env = ctx.environment;
+  const dir = path.join(env.XDG_CONFIG_HOME || path.join(ctx.home, '.config'), 'opencode');
+  const files = [path.join(dir, 'config.json'), path.join(dir, 'opencode.json'), path.join(dir, 'opencode.jsonc')];
+  if (env.OPENCODE_CONFIG) files.push(env.OPENCODE_CONFIG);
+  for (const extra of [path.join(ctx.home, '.opencode'), env.OPENCODE_CONFIG_DIR]) {
+    if (extra) files.push(path.join(extra, 'opencode.json'), path.join(extra, 'opencode.jsonc'));
+  }
+  const providers = new Map<string, { source: string; config: Record<string, any> }>();
+  let enabled: string[] | undefined, disabled: string[] = [];
+  for (const file of files) {
+    if (!path.isAbsolute(file)) {
+      warnings.push('OpenCode 的配置使用相对路径，实际位置取决于终端工作目录。请核对后手动导入。');
+      return [];
+    }
+    if (!fs.existsSync(file)) continue;
+    const raw = read(file, 'OpenCode');
+    if (raw === undefined) return [];
+    const errors: ParseError[] = [];
+    const tree = parseTree(raw.replace(/^\uFEFF/, ''), errors, { allowTrailingComma: true });
+    const parsed = tree && getNodeValue(tree);
+    if (errors.length || !object(parsed) || (parsed.provider !== undefined && !object(parsed.provider))) {
+      warnings.push('OpenCode 配置无法解析，已暂停本次 OpenCode 导入，请检查已有的 JSON 或 JSONC 配置。');
+      return [];
+    }
+    if (Array.isArray(parsed.enabled_providers)) enabled = parsed.enabled_providers;
+    if (Array.isArray(parsed.disabled_providers)) disabled = parsed.disabled_providers;
+    for (const [id, config] of Object.entries(parsed.provider || {})) {
+      if (!object(config)) continue;
+      const prior = providers.get(id);
+      const models: Record<string, any> = Object.assign(Object.create(null), prior?.config.models);
+      for (const [name, model] of Object.entries(config.models || {})) {
+        if (object(model)) models[name] = { ...models[name], ...model };
+      }
+      providers.set(id, { source: prior?.source ?? file, config: { ...prior?.config, ...config,
+        options: { ...prior?.config.options, ...config.options }, models } });
+    }
+  }
+  return [...providers].filter(([id]) => !disabled.includes(id) && (!enabled || enabled.includes(id)))
+    .map(([id, { source, config }]) => ({ id, file: source, config }));
+}
 
 function codexStaticHeadersSupported(value: unknown): boolean {
   if (value === undefined) return true;
@@ -296,16 +339,26 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
   const geminiOauthFile = path.join(geminiDir, 'oauth_creds.json'), geminiOauth = json(geminiOauthFile, 'Gemini 官方登录记录');
   if (geminiOauth && (geminiOauth.access_token || geminiOauth.refresh_token)) account('gemini', 'Google 官方账号（Gemini CLI）', geminiOauthFile, 'gemini', geminiOauth.access_token ?? geminiOauth.refresh_token, geminiOauth);
 
-  const qwenFile = path.join(ctx.home, '.qwen', '.env'), qwenEnv = envFile(qwenFile, 'Qwen Code');
-  if (qwenEnv) add(source('qwen-code', 'Qwen Code · 本机环境配置', qwenFile), 'Qwen Code · 本机配置', 'openai-chat', qwenEnv.OPENAI_BASE_URL, qwenEnv.OPENAI_API_KEY, [qwenEnv.OPENAI_MODEL]);
-  const openCodeFile = path.join(ctx.environment.XDG_CONFIG_HOME || path.join(ctx.home, '.config'), 'opencode', 'opencode.json');
-  const openCode = json(openCodeFile, 'OpenCode');
-  if (object(openCode?.provider)) for (const [id, value] of Object.entries(openCode.provider)) {
-    if (!object(value)) continue;
-    const s = source('opencode', `OpenCode · ${textValue(value.name) || id}`, openCodeFile, id);
+  const legacyQwen = path.join(ctx.home, '.qwen', '.env'), qwenHome = ctx.environment.QWEN_HOME;
+  const qwenDir = !qwenHome ? path.dirname(legacyQwen)
+    : /^~(?:[/\\]|$)/.test(qwenHome) ? path.join(ctx.home, ...qwenHome.slice(1).split(/[/\\]+/)) : qwenHome;
+  if (path.isAbsolute(qwenDir)) {
+    const activeFile = path.join(qwenDir, '.env');
+    const qwenFile = fs.existsSync(activeFile) ? activeFile : legacyQwen;
+    const qwenEnv = envFile(qwenFile, 'Qwen Code');
+    if (qwenEnv) add(source('qwen-code', 'Qwen Code · 本机环境配置', qwenFile), 'Qwen Code · 本机配置', 'openai-chat', qwenEnv.OPENAI_BASE_URL, qwenEnv.OPENAI_API_KEY, [qwenEnv.OPENAI_MODEL]);
+  } else warnings.push('QWEN_HOME 使用相对路径，配置位置取决于启动 qwen 的工作目录。请核对后手动导入。');
+  for (const { id, file, config: value } of openCodeProviders(ctx, read, warnings)) {
+    const s = source('opencode', `OpenCode · ${textValue(value.name) || id}`, file, id);
     const format: ProtocolName | undefined = value.npm === '@ai-sdk/openai-compatible' ? 'openai-chat' : value.npm === '@ai-sdk/anthropic' ? 'anthropic' : undefined;
     if (!format) { note(s, 'unsupported', '仅自动读取明确声明的 OpenAI 兼容或 Anthropic provider。'); continue; }
-    add(s, s.label, format, value.options?.baseURL, value.options?.apiKey, object(value.models) ? Object.keys(value.models) : []);
+    const models = Object.entries(value.models).flatMap(([alias, model]) => {
+      if (!object(model) || (model.provider?.npm && model.provider.npm !== value.npm)) return [];
+      if (Array.isArray(value.blacklist) && value.blacklist.includes(alias)) return [];
+      if (Array.isArray(value.whitelist) && !value.whitelist.includes(alias)) return [];
+      return [model.id ?? alias];
+    });
+    add(s, s.label, format, value.options?.baseURL, value.options?.apiKey, models);
   }
   const copilotRoot = ctx.platform === 'win32' ? ctx.environment.APPDATA || path.join(ctx.home, 'AppData', 'Roaming')
     : ctx.environment.XDG_CONFIG_HOME || path.join(ctx.home, '.config');

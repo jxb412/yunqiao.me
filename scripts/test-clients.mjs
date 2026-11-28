@@ -26,6 +26,16 @@ try {
   const context = { provider, model: 'model-one', mode: 'gateway', gatewayUrl: 'http://127.0.0.1:3425', token: 'gateway-secret-0123456789' };
   const codex = api.getAdapter('codex-cli'), claude = api.getAdapter('claude-code'), desktop = api.getAdapter('claude-desktop'), gemini = api.getAdapter('gemini-cli');
   const codexFile = codex.configPaths()[0];
+  check('Copied environment snippets preserve typographic quotes and spaces in the model ID', () => {
+    const model = "x‘quoted’ '中文' model";
+    const windows = process.platform === 'win32', script = api.exportEnvScript({ ...context, model }, 'anthropic', process.platform);
+    const shell = windows ? path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe') : '/bin/sh';
+    const report = windows ? script + '\n[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::Write($env:ANTHROPIC_MODEL)'
+      : script + '\nprintf %s "$ANTHROPIC_MODEL"';
+    const args = windows ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(report, 'utf16le').toString('base64')] : ['-c', report];
+    const run = spawnSync(shell, args, {windowsHide:true, timeout:15000, encoding:'utf8'});
+    assert.equal(run.status, 0, run.stderr); assert.equal(run.stdout, provider.id + '/' + model);
+  });
   const original = '# keep this comment\nmodel = "old"\nmodel_reasoning_effort = "high"\n\n[projects."D:/important"]\ntrust_level = "trusted"\nmodel = "project-model"\n\n[mcp_servers.example]\ncommand = "npx"\nargs = ["example"]\n';
   write(codexFile, original);
   const pre = codex.preview(context);

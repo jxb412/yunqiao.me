@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { resolveMacApplication, type MacApplication } from '../core/desktopDetection.js';
+import { shellLiteral } from '../core/shellArgument.js';
 import type { AgentDetection } from '../core/agents/adapters.js';
 import type { ClientKind, ClientProcess, ClientTarget } from './clientLifecycle.js';
 
@@ -32,10 +33,10 @@ function identity(target: Pick<ClientTarget, 'executable' | 'bundlePath' | 'bund
 }
 export function quotePosixArgument(value: string): string {
   if (/[\u0000-\u001f\u007f]/.test(value)) throw new MacLifecycleError('客户端路径包含不可用字符');
-  return "'" + value.replace(/'/g, "'\"'\"'") + "'";
+  return shellLiteral(value, 'darwin');
 }
 const TERMINAL_CONFIG_VARIABLES = new Set(['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GEMINI_CLI_HOME', 'HOME']);
-export function macTerminalCommand(executable: string, workingDirectory: string, configuration: Record<string, string | undefined> = {}): string {
+export function macTerminalCommand(executable: string, workingDirectory: string, configuration: Record<string, string | undefined> = {}, runtimeBin?: string): string {
   if (!safePath(executable) || !safePath(workingDirectory)) throw new MacLifecycleError('终端启动需要完整的客户端路径和工作目录');
   const variables: string[] = [], unset: string[] = [];
   for (const [key, value] of Object.entries(configuration)) {
@@ -43,6 +44,7 @@ export function macTerminalCommand(executable: string, workingDirectory: string,
     if (value === undefined) unset.push(`-u ${quotePosixArgument(key)}`);
     else variables.push(quotePosixArgument(`${key}=${value}`));
   }
+  if (runtimeBin) variables.push(quotePosixArgument('PATH=' + runtimeBin + ':') + '"$PATH"');
   const environment = [...unset, ...variables];
   return `cd -- ${quotePosixArgument(workingDirectory)} && ${environment.length ? `/usr/bin/env ${environment.join(' ')} ` : ''}${quotePosixArgument(executable)}`;
 }
@@ -166,9 +168,11 @@ export function createMacClientLifecycle(host: MacLifecycleHost = nativeMacLifec
       if (!detected.command) return null;
       if (!definition.binaries.includes(path.basename(detected.command))) throw new MacLifecycleError('检测到的命令与此客户端不匹配');
       try {
-        const executable = ownRealpath(detected.command);
+        // Volta and other multicall shims select a tool by the invoked filename.
+        // stamp() still fingerprints the resolved file, including a retargeted link.
+        const executable = detected.command;
         fs.accessSync(executable, fs.constants.X_OK);
-        if (executable === ownExecutable()) throw new MacLifecycleError('不能把云桥自身作为命令行客户端启动');
+        if (ownRealpath(executable) === ownExecutable()) throw new MacLifecycleError('不能把云桥自身作为命令行客户端启动');
         const target = { agentId, kind: definition.kind, executable, identity: '' };
         target.identity = identity(target); return target;
       } catch (error) { throw error instanceof MacLifecycleError ? error : new MacLifecycleError('命令行客户端不存在或没有执行权限，请重新安装'); }
@@ -182,7 +186,9 @@ export function createMacClientLifecycle(host: MacLifecycleHost = nativeMacLifec
       catch { throw new MacLifecycleError('无法验证客户端应用包，请检查 Info.plist、主程序与执行权限，或重新安装'); }
       if (!application) continue;
       const bundleName = path.basename(application.bundlePath).replace(/\.app$/i, '');
-      if (!definition.binaries.some(name => name.toLowerCase() === bundleName.toLowerCase())) throw new MacLifecycleError('检测到的应用包与此客户端不匹配，请选择正确的客户端');
+      const knownId = agentId === 'chatgpt-desktop' && ['com.openai.codex', 'com.openai.chat'].includes(application.bundleId || '')
+        || agentId === 'claude-desktop' && application.bundleId === 'com.anthropic.claudefordesktop';
+      if (!knownId && !definition.binaries.some(name => name.toLowerCase() === bundleName.toLowerCase())) throw new MacLifecycleError('检测到的应用包与此客户端不匹配，请选择正确的客户端');
       if (!application.bundleId || !/^[A-Za-z0-9][A-Za-z0-9.-]{2,254}$/.test(application.bundleId)) throw new MacLifecycleError('应用包缺少有效的 CFBundleIdentifier，不能安全重启');
       if (application.executable === ownExecutable()) throw new MacLifecycleError('此应用包是云桥自身，不能作为外部客户端重新启动');
       if (isolated && !inside(ownRealpath(isolated), application.bundlePath)) throw new MacLifecycleError('客户端应用包指向隔离目录之外，已停止操作');
@@ -232,7 +238,17 @@ export function createMacClientLifecycle(host: MacLifecycleHost = nativeMacLifec
       configuration.HOME = isolated || host.home();
       configuration.CLAUDE_CONFIG_DIR = isolated ? undefined : environment.CLAUDE_CONFIG_DIR || undefined;
     }
-    const result = await jxa('terminal', undefined, undefined, terminal, macTerminalCommand(target.executable, workingDirectory, configuration));
+    // A bin installed by npm can use /usr/bin/env node even when Terminal has a minimal PATH.
+    const bin = path.dirname(target.executable);
+    let runtimeBin: string | undefined;
+    if (!bin.includes(':')) try {
+      const node = path.join(bin, 'node');
+      if (fs.statSync(node).isFile()) {
+        fs.accessSync(node, fs.constants.X_OK);
+        runtimeBin = bin;
+      }
+    } catch { /* Native/standalone clients need no sibling runtime. */ }
+    const result = await jxa('terminal', undefined, undefined, terminal, macTerminalCommand(target.executable, workingDirectory, configuration, runtimeBin));
     if (result?.submitted !== true) throw new MacLifecycleError('Terminal 未确认新的启动命令，请检查新终端窗口');
   }
   return { resolveTarget, validateTarget, listProcesses, closeProcess, startDesktop, openTerminal };

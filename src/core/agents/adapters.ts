@@ -5,12 +5,13 @@ import { parse as parseToml } from 'smol-toml';
 import type { AgentId, Provider } from '../store/types.js';
 import { nowIso } from '../util.js';
 import { defaultAutoCompactTokenLimit, isValidContextWindow } from '../modelContext.js';
-import { detectCodingDesktop, clearDesktopDetectionCache, type CodingDesktopDetection } from '../desktopDetection.js';
+import { detectCodingDesktop, clearDesktopDetectionCache, resolveMacApplication, type CodingDesktopDetection } from '../desktopDetection.js';
 import { cliCandidates, desktopCandidates, type ClientPathContext } from '../clientPaths.js';
 import { CLAUDE_DESKTOP_PROFILE, claudeDesktopConfigFiles, claudeDesktopRestorePaths, resolveClaudeDesktopConfig } from '../claudeDesktopPaths.js';
 import { readOfficialCodexIdentity, codexCoexistBaseUrl, CODEX_COEXIST_BASE_PATH } from '../gateway/coexist.js';
 import { codexHistoryBasePath } from '../gateway/historyRoute.js';
 import { nativeDirectCredentialIssue, nativeDirectParameters } from './directConnection.js';
+import { shellLiteral } from '../shellArgument.js';
 import { patchGeminiSettings, previewGeminiSettings } from './geminiSettings.js';
 import { providerAllowsAnonymous } from '../providerEndpoint.js';
 import { claudeDesktopModels, isClaudeDesktopModel } from './claudeDesktopModels.js';
@@ -52,7 +53,7 @@ export interface AgentAdapter {
   preview(ctx: ConnectContext): ConnectPreview;
   connect(ctx: ConnectContext): ConnectResult;
   disconnect(backupPath?: string): ConnectResult;
-  detect(): AgentDetection;
+  detect(registeredWindowsPath?: string): AgentDetection;
   launchHint(model: string): string;
 }
 
@@ -60,8 +61,8 @@ export interface AgentAdapter {
 function home(...parts: string[]): string { return path.join(process.env.AURORA_CLIENT_HOME || os.homedir(), ...parts); }
 function envDir(name: string, fallback: string): string { return process.env.AURORA_CLIENT_HOME ? fallback : process.env[name] || fallback; }
 function pathContext(): ClientPathContext { return { platform: process.platform, home: home(), environment: process.env, isolated: !!process.env.AURORA_CLIENT_HOME }; }
-function cliPath(command: string): string | undefined {
-  for (const candidate of cliCandidates(command, pathContext())) {
+function cliPath(command: string, registeredWindowsPath?: string): string | undefined {
+  for (const candidate of cliCandidates(command, pathContext(), registeredWindowsPath)) {
     try {
       if (!fs.statSync(candidate).isFile()) continue;
       if (process.platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK);
@@ -72,7 +73,7 @@ function cliPath(command: string): string | undefined {
 }
 function desktopPath(names: string | readonly string[]): string | undefined {
   return desktopCandidates(typeof names === 'string' ? [names] : names, pathContext()).find(candidate => {
-    try { return process.platform === 'darwin' ? fs.statSync(candidate).isDirectory() : fs.statSync(candidate).isFile(); }
+    try { return process.platform === 'darwin' ? !!resolveMacApplication(candidate) : fs.statSync(candidate).isFile(); }
     catch { return false; }
   });
 }
@@ -151,8 +152,8 @@ function makeAdapter(spec: AdapterSpec): AgentAdapter {
   const adapter: AgentAdapter = {
     ...spec, needsInstall: spec.category !== 'service', hotSwitch: false,
     configPaths: spec.paths || (() => []), launchHint: () => spec.hint || `完全退出并重新启动 ${spec.name}`,
-    detect() {
-      const command = spec.command ? cliPath(spec.command) : spec.desktop ? desktopPath(spec.desktop) : undefined;
+    detect(registeredWindowsPath) {
+      const command = spec.command ? cliPath(spec.command, registeredWindowsPath) : spec.desktop ? desktopPath(spec.desktop) : undefined;
       return { installed: !!command, configured: this.configPaths().some(p => fs.existsSync(p)), command, configPath: this.configPaths()[0] };
     },
     preview(ctx) {
@@ -470,9 +471,7 @@ export function detectAll(_fast = false): Record<string, AgentDetection> {
 export function detectReset(): void { detectionRevision++; detectCache = null; clearDesktopDetectionCache(); }
 export function exportEnvScript(ctx: ConnectContext, protocol: string, platform: NodeJS.Platform = process.platform): string {
   const ep = connectionParameters(ctx, protocol);
-  const quote = (value: string) => `'${value.replace(/'/g, `'"'"'`)}'`;
   const prefix = platform === 'win32' ? '$env:' : 'export ';
-  const literal = platform === 'win32' ? (value: string) => `'${value.replace(/'/g, "''")}'` : quote;
   const keyVariable = protocol === 'anthropic' ? claudeApiKeyVariable(ctx) : undefined;
   const values: Record<string, string> = keyVariable ? { ANTHROPIC_BASE_URL: ep.baseUrl, [keyVariable]: ep.apiKey, ANTHROPIC_MODEL: ep.model } : protocol === 'gemini' ? { GOOGLE_GEMINI_BASE_URL: ep.baseUrl, GOOGLE_GENAI_API_VERSION: ep.apiVersion!, GEMINI_API_KEY: ep.apiKey, GEMINI_MODEL: ep.model } : { OPENAI_BASE_URL: ep.baseUrl, OPENAI_API_KEY: ep.apiKey, OPENAI_MODEL: ep.model };
   const lines = [`# 云桥 AI · 当前终端环境变量 (${nowIso()})`];
@@ -480,5 +479,5 @@ export function exportEnvScript(ctx: ConnectContext, protocol: string, platform:
     const previous = keyVariable === 'ANTHROPIC_API_KEY' ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY';
     lines.push(platform === 'win32' ? `Remove-Item Env:${previous} -ErrorAction SilentlyContinue` : `unset ${previous}`);
   }
-  return [...lines, ...Object.entries(values).map(([key, value]) => `${prefix}${key}=${literal(value)}`)].join('\n');
+  return [...lines, ...Object.entries(values).map(([key, value]) => `${prefix}${key}=${shellLiteral(value, platform)}`)].join('\n');
 }

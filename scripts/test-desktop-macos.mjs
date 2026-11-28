@@ -57,6 +57,24 @@ try {
   assert.throws(() => api.resolveMacApplication(app), /执行权限/);
   fs.chmodSync(executable, 0o700);
   console.log('PASS native bundle validation rejects a non-executable main program'); passed++;
+  const incomplete = path.join(root, 'Applications', 'WorkBuddy.app'), alternate = path.join(root, 'Applications', 'CodeBuddy.app');
+  fs.mkdirSync(incomplete); fs.cpSync(app, alternate, { recursive: true });
+  const buddy = api.getAdapter('workbuddy').detect();
+  assert.equal(buddy.installed, true); assert.equal(buddy.command, alternate);
+  console.log('PASS an incomplete first desktop bundle cannot hide the usable alternative'); passed++;
+  const previousPath = process.env.PATH;
+  try {
+    const bin1 = path.join(root, 'PATH 工具 A'), bin2 = path.join(root, 'PATH 工具 B'), standalone = path.join(root, '.opencode', 'bin', 'opencode');
+    process.env.PATH = [bin1, bin2, '/usr/bin', '/bin'].join(':');
+    const first = path.join(bin1, 'opencode'), second = path.join(bin2, 'opencode');
+    for (const [file, mode] of [[first, 0o600], [second, 0o700], [standalone, 0o700]]) write(file, '#!/bin/sh\nexit 0\n', mode);
+    const adapter = api.getAdapter('opencode');
+    assert.equal(adapter.detect().command, second);
+    fs.chmodSync(first, 0o700); assert.equal(adapter.detect().command, first);
+    fs.chmodSync(first, 0o600); fs.chmodSync(second, 0o600);
+    assert.equal(adapter.detect().command, standalone);
+  } finally { if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath; }
+  console.log('PASS native executable permissions and PATH priority precede OpenCode standalone discovery'); passed++;
   const recoveryHome = path.join(root, 'updating-profile');
   const updatingApp = path.join(recoveryHome, 'Applications', 'ChatGPT.app');
   fs.mkdirSync(path.dirname(updatingApp), { recursive: true }); fs.cpSync(app, updatingApp, { recursive: true });

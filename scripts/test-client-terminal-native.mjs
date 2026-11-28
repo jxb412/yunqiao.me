@@ -58,6 +58,7 @@ class TerminalFixture {
   static void Main() {
     string root=AppDomain.CurrentDomain.BaseDirectory;
     IntPtr window=GetConsoleWindow();
+    File.WriteAllLines(Path.Combine(root,"profile.txt"), Array.ConvertAll(new[]{"USERPROFILE","CLAUDE_CONFIG_DIR","CODEX_HOME","CODEX_SQLITE_HOME","GEMINI_CLI_HOME"}, name => Environment.GetEnvironmentVariable(name) ?? "<unset>"));
     File.WriteAllText(Path.Combine(root,"ready.json"), "{\\"pid\\":"+Process.GetCurrentProcess().Id+",\\"window\\":"+window.ToInt64()+",\\"visible\\":"+IsWindowVisible(window).ToString().ToLowerInvariant()+",\\"inputRedirected\\":"+Console.IsInputRedirected.ToString().ToLowerInvariant()+",\\"outputRedirected\\":"+Console.IsOutputRedirected.ToString().ToLowerInvariant()+"}");
     File.WriteAllText(Path.Combine(root,"cwd.txt"),Environment.CurrentDirectory);
     DateTime deadline=DateTime.UtcNow.AddSeconds(90);
@@ -69,11 +70,11 @@ class TerminalFixture {
   const bundle = path.join(temporary, 'lifecycle.cjs');
   await build({ entryPoints: ['src/main/clientLifecycle.ts'], outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const api = createRequire(import.meta.url)(bundle);
-  function fixture(name, shim = false) {
+  function fixture(name, shim = false, basename = 'claude') {
     const dir = path.join(temporary, name); fs.mkdirSync(dir);
-    const exe = path.join(dir, 'claude.exe'); fs.copyFileSync(binary, exe);
-    const command = path.join(dir, shim ? 'claude.cmd' : 'claude.exe');
-    if (shim) fs.writeFileSync(command, '@echo off\r\n"%~dp0claude.exe"\r\n');
+    const exe = path.join(dir, basename + '.exe'); fs.copyFileSync(binary, exe);
+    const command = shim ? path.join(dir, basename + '.cmd') : exe;
+    if (shim) fs.writeFileSync(command, '@echo off\r\n"%~dp0' + basename + '.exe"\r\n');
     const value = { dir, command }; fixtures.push(value); return value;
   }
   const native = fixture('native client with spaces');
@@ -89,12 +90,17 @@ class TerminalFixture {
     // without requiring the old defect to occur on every supported machine.
     console.log('LEGACY', JSON.stringify({ exit: exited, fixtureStarted: !!report(old) }));
   }
-  for (const fixture of [native, shim]) await check(`A real interactive window executes ${path.extname(fixture.command)} at its literal path`, async () => {
+  const codex = fixture('Codex 隔离', false, 'codex'), gemini = fixture('Gemini 隔离', false, 'gemini');
+  for (const [agentId, fixture] of [['claude-code', native], ['claude-code', shim], ['codex-cli', codex], ['gemini-cli', gemini]]) await check(`A real interactive window executes ${agentId} ${path.extname(fixture.command)} at its literal path and reads its isolated profile`, async () => {
     const lifecycle = api.createClientLifecycle({ ...api.nativeClientLifecycleRuntime, home: () => fixture.dir, detect: () => ({ installed: true, configured: true, command: fixture.command }) });
-    const result = await lifecycle.restartClient({ agentId: 'claude-code' });
+    const result = await lifecycle.restartClient({ agentId });
     assert.equal(result.ok, true, result.message); assert.equal(result.operation, 'opened-terminal');
     const ready = await waitFor(() => report(fixture), 'Private CLI was not launched');
     assert.equal(ready.inputRedirected, false); assert.equal(ready.outputRedirected, false);
+    const [home, claudeHome, codexHome, sqliteHome, geminiHome] = fs.readFileSync(path.join(fixture.dir, 'profile.txt'), 'utf8').trimEnd().split(/\r?\n/);
+    if (agentId === 'claude-code') { assert.equal(home, temporary); assert.equal(claudeHome, '<unset>'); }
+    if (agentId === 'codex-cli') { assert.equal(codexHome, path.join(temporary, '.codex')); assert.equal(sqliteHome, codexHome); }
+    if (agentId === 'gemini-cli') assert.equal(geminiHome, temporary);
     // With Windows Terminal/ConPTY, GetConsoleWindow can refer to a hidden
     // compatibility window. Real CLI execution with interactive handles is the
     // invariant; report the classic HWND visibility without requiring it.

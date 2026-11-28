@@ -24,7 +24,7 @@ try {
     const ctx = { platform, home, environment: { PATH: custom } };
     check(`${platform}: explicit PATH keeps priority and uses native extensions`, () => {
       const candidates = api.cliCandidates('codex', ctx);
-      assert.equal(candidates[0], p.join(custom, 'codex'));
+      assert.equal(candidates[0], p.join(custom, windows ? 'codex.exe' : 'codex'));
       assert.equal(candidates.includes(p.join(custom, 'codex.cmd')), windows);
       assert.equal(candidates.includes('/opt/homebrew/bin/codex'), !windows);
       assert.equal(candidates.includes('/usr/local/bin/codex'), !windows);
@@ -51,6 +51,21 @@ try {
     for (const prefix of ['/Users/a/.local/bin', '/Users/a/.npm-global/bin', '/Users/a/.volta/bin', '/opt/homebrew/bin', '/usr/local/bin', '/Users/a/npm custom/bin', '/opt/custom-brew/bin', '/Users/a/.nvm/versions/node/v22.0.0/bin']) assert(candidates.includes(`${prefix}/claude`));
     assert(candidates.indexOf('/usr/bin/claude') < candidates.indexOf('/opt/homebrew/bin/claude'));
   });
+  check('A Finder-launched app discovers OpenCode standalone, Bun and pnpm bin directories', () => {
+    const ctx = { platform: 'darwin', home: '/Users/测试 用户', environment: {
+      PATH: '/usr/bin:/bin', BUN_INSTALL: '/opt/Bun 安装', PNPM_HOME: '/Volumes/tools/pnpm',
+    } };
+    const paths = api.cliCandidates('opencode', ctx);
+    for (const prefix of ['/Users/测试 用户/.opencode/bin', '/Users/测试 用户/.bun/bin', '/Users/测试 用户/Library/pnpm', '/opt/Bun 安装/bin', '/Volumes/tools/pnpm']) {
+      assert(paths.includes(prefix + '/opencode'), prefix);
+    }
+    assert(paths.indexOf('/usr/bin/opencode') < paths.indexOf('/opt/Bun 安装/bin/opencode'));
+    assert(paths.indexOf('/opt/Bun 安装/bin/opencode') < paths.indexOf('/Users/测试 用户/.bun/bin/opencode'));
+    assert(paths.indexOf('/Volumes/tools/pnpm/opencode') < paths.indexOf('/Users/测试 用户/Library/pnpm/opencode'));
+    assert(!api.cliCandidates('codex', ctx).includes('/Users/测试 用户/.opencode/bin/codex'));
+    const isolated = api.cliCandidates('opencode', { ...ctx, isolated: true });
+    assert(!isolated.includes('/Volumes/tools/pnpm/opencode') && !isolated.includes('/opt/Bun 安装/bin/opencode'));
+  });
   check('Windows worker environment preserves case-insensitive path and application-root lookup', () => {
     const ctx = { platform: 'win32', home: 'C:\\Users\\fixture', environment: { Path: 'D:\\Tools', LocalAppData: 'E:\\Local', AppData: 'E:\\Roaming' } };
     assert(api.cliCandidates('gemini', ctx).includes('D:\\Tools\\gemini.cmd'));
@@ -62,10 +77,32 @@ try {
     assert(!api.cliCandidates('gemini', { ...ctx, platform: 'darwin', home: '/Users/fixture', isolated: true, environment: { Path: '/mixed-case' } }).includes('/mixed-case/gemini'));
   });
   check('PATH ignores empty/relative entries and deduplicates Windows directories case-insensitively', () => {
-    assert.deepEqual(api.cliCandidates('codex', { platform: 'win32', home: 'C:\\Users\\a', environment: { PATH: ';.;relative;"C:\\Tools";c:\\tools;' } }), ['C:\\Tools\\codex', 'C:\\Tools\\codex.exe', 'C:\\Tools\\codex.cmd', 'C:\\Tools\\codex.bat']);
+    const windows = api.cliCandidates('codex', { platform: 'win32', home: 'C:\\Users\\a', environment: { Path: ';.;relative;\\cwd-only; "C:\\Tools" ;c:\\tools;', PathExt: '.CMD;.EXE;.BAT;.JS' } });
+    assert.deepEqual(windows.slice(0, 3), ['C:\\Tools\\codex.cmd', 'C:\\Tools\\codex.exe', 'C:\\Tools\\codex.bat']);
+    assert.equal(windows.filter(p => p.toLowerCase().startsWith('c:\\tools\\')).length, 3);
+    assert(windows.every(p => /^[A-Z]:\\/i.test(p) && !p.endsWith('.js') && !p.endsWith('\\codex')));
     const candidates = api.cliCandidates('codex', { platform: 'darwin', home: '/Users/a', isolated: true, environment: { PATH: ':.:relative:/custom/bin:/custom/bin:' } });
     assert.equal(candidates.filter(value => value === '/custom/bin/codex').length, 1);
     assert(candidates.every(value => value.startsWith('/')));
+  });
+  check('Windows keeps explicit PATH ahead of registered PATH, native and package-manager locations', () => {
+    const context = { platform: 'win32', home: 'C:\\Users\\用户', environment: {
+      Path: 'D:\\First', AppData: 'E:\\Roaming', npm_config_prefix: 'E:\\Custom NPM', PNPM_HOME: 'E:\\pnpm',
+    } };
+    const candidates = api.cliCandidates('claude', context, 'D:\\First;F:\\Kimi and Node');
+    assert.equal(candidates[0], 'D:\\First\\claude.exe');
+    for (const folder of ['F:\\Kimi and Node', 'E:\\Custom NPM', 'E:\\pnpm', 'C:\\Users\\用户\\.local\\bin', 'E:\\Roaming\\npm']) {
+      assert(candidates.includes(path.win32.join(folder, 'claude.cmd')));
+    }
+    const isolated = api.cliCandidates('claude', { ...context, isolated: true }, 'F:\\Kimi and Node');
+    assert(isolated.every(file => !/^[EF]:/i.test(file)));
+  });
+  check('Windows detects machine-wide desktop installs in redirected Program Files directories', () => {
+    const context = { platform: 'win32', home: 'C:\\Users\\fixture', environment: { PROGRAMFILES: 'E:\\Apps', 'ProgramFiles(x86)': 'F:\\32 位应用' } };
+    const files = api.desktopCandidates(['ZCode'], context);
+    assert(files.includes('E:\\Apps\\ZCode\\ZCode.exe'));
+    assert(files.includes('F:\\32 位应用\\ZCode\\ZCode.exe'));
+    assert(api.desktopCandidates(['ZCode'], { ...context, isolated: true }).every(file => file.startsWith(context.home)));
   });
   check('session project labels handle Windows, UNC and POSIX history on either host', () => {
     for (const cwd of ['C:\\work\\中文项目\\', 'C:/work/中文项目/', '\\\\server\\share\\中文项目\\', '/Users/a/中文项目/']) assert.equal(api.sessionProjectName(cwd), '中文项目');
@@ -109,6 +146,17 @@ try {
       fs.chmodSync(executable, 0o700);
     }
     assert.equal(api.getAdapter('codex-cli').detect().command, executable);
+  });
+  if (process.platform === 'win32') check('A POSIX-only shim on PATH cannot hide a working Windows command in a later folder', () => {
+    const saved = process.env.PATH;
+    try {
+      const first = path.join(scratch, 'POSIX bin'), last = path.join(scratch, '命令 bin');
+      write(path.join(first, 'qwen')); write(path.join(last, 'qwen.cmd'));
+      process.env.PATH = first + ';' + last;
+      assert.equal(api.getAdapter('qwen-code').detect().command, path.join(last, 'qwen.cmd'));
+      process.env.PATH = first;
+      assert.equal(api.getAdapter('qwen-code').detect().installed, false);
+    } finally { process.env.PATH = saved; }
   });
   if (['win32', 'darwin'].includes(process.platform)) check('ZCode desktop and CLI are discovered independently', () => {
     const desktop = api.getAdapter('zcode-desktop'), cli = api.getAdapter('zcode');

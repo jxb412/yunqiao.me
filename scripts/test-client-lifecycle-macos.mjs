@@ -65,6 +65,22 @@ try {
     fs.appendFileSync(f.infoPlist, ' changed'); assert.equal(f.driver.validateTarget(target), false); await assert.rejects(() => f.driver.startDesktop(target), /已变化/); assert.equal(f.state.calls.length, 0);
     const fresh = await f.driver.resolveTarget('claude-desktop', definition, { installed: true, configured: false, command: f.bundle }); fs.appendFileSync(f.executable, '# changed\n'); assert.equal(f.driver.validateTarget(fresh), false);
   });
+  await check('A renamed application in a custom directory is matched by its exact native bundle ID', async () => {
+    const f = fixture();
+    const moved = path.join(f.home, '外部目录 Release', '编程工具.app');
+    fs.mkdirSync(path.dirname(moved), { recursive: true }); fs.renameSync(f.bundle, moved);
+    const detected = { installed: true, configured: false, command: moved };
+    for (const [agentId, id, binaries] of [
+      ['chatgpt-desktop', 'com.openai.codex', ['ChatGPT', 'Codex']], ['chatgpt-desktop', 'com.openai.chat', ['ChatGPT']],
+      ['claude-desktop', 'com.anthropic.claudefordesktop', ['Claude']],
+    ]) {
+      f.metadata.CFBundleIdentifier = id;
+      const target = await f.driver.resolveTarget(agentId, { ...definition, binaries }, detected);
+      assert.equal(target.bundlePath, fs.realpathSync.native(moved)); assert.equal(target.bundleId, id);
+      f.metadata.CFBundleIdentifier = id + '.helper';
+      await assert.rejects(() => f.driver.resolveTarget(agentId, { ...definition, binaries }, detected), /不匹配/);
+    }
+  });
   await check('Process enumeration preserves UID, PID and launch identity without requiring a window', async () => {
     const f = fixture(); const target = await f.driver.resolveTarget('claude-desktop', definition, { installed: true, configured: false, command: f.bundle }); f.state.processes = [f.row(target)];
     const found = await f.driver.listProcesses(target); assert.equal(found.uncertain, false); assert.equal(found.processes.length, 1); assert.equal(found.processes[0].hasWindow, false);
@@ -124,6 +140,27 @@ try {
     assert(request.command.includes("'\"'\"'")); assert(!request.command.includes('kill')); assert(!request.command.includes('--resume'));
     assert.equal(api.macTerminalCommand('/tmp/a;$(touch bad)/codex', '/tmp/a b'), "cd -- '/tmp/a b' && '/tmp/a;$(touch bad)/codex'");
     assert.throws(() => api.macTerminalCommand('/tmp/codex\nwhoami', f.home));
+  });
+  await check('CLI aliases retain their dispatch name and can resolve their sibling Node with a minimal Terminal PATH', async () => {
+    const f = fixture();
+    const bin = path.join(f.home, "node 安装 ' $dir", 'bin'), command = path.join(bin, 'opencode');
+    fs.mkdirSync(bin, { recursive: true });
+    const shim = path.join(f.home, 'multiplexer'), node = path.join(bin, 'node');
+    fs.writeFileSync(shim, '#!/usr/bin/env node\n', { mode: 0o700 });
+    fs.writeFileSync(node, '#!/bin/sh\nprintf "%s\\n" "$1"\n', { mode: 0o700 });
+    fs.symlinkSync(shim, command, 'file');
+    const target = await f.driver.resolveTarget('opencode', { kind: 'cli', name: 'OpenCode', binaries: ['opencode'] }, { installed: true, configured: false, command });
+    assert.equal(target.executable, command);
+    await f.driver.openTerminal(target, f.home);
+    const invocation = JSON.parse(f.state.calls.at(-1).args.at(-1)).command;
+    assert.equal(invocation, api.macTerminalCommand(command, f.home, {}, bin.includes(':') ? undefined : bin));
+    if (process.platform !== 'win32') {
+      const result = spawnSync('/bin/sh', ['-c', invocation], { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr); assert.equal(result.stdout.trimEnd(), command);
+    }
+    fs.unlinkSync(command); fs.symlinkSync(node, command, 'file');
+    assert.equal(f.driver.validateTarget(target), false);
+    await assert.rejects(() => f.driver.openTerminal(target, f.home), /已变化/);
   });
   await check('Terminal pins custom and default config directories without exposing credentials or unrelated overrides', async () => {
     for (const [agentId, binary, key, folder] of [['codex-cli', 'codex', 'CODEX_HOME', '.codex'], ['claude-code', 'claude', 'CLAUDE_CONFIG_DIR', '.claude'], ['gemini-cli', 'gemini', 'GEMINI_CLI_HOME', '']]) {

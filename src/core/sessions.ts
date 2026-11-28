@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { SessionSummary } from './store/types.js';
 import { nativeSessionRegions } from './historyRepairIO.js';
 import { sessionProjectName } from './clientPaths.js';
+import { shellLiteral } from './shellArgument.js';
 import { readClaudeDesktopSession, scanClaudeDesktopSessions, type ClaudeDesktopSessionRecord } from './claudeDesktopSessions.js';
 
 /**
@@ -16,6 +17,23 @@ function home(...p: string[]): string {
 }
 function clientDir(env: string, fallback: string): string { return process.env.AURORA_CLIENT_HOME ? fallback : process.env[env] || fallback; }
 interface SessionRoot { dir: string; agent: string; archived?: boolean; codeBuddyProjects?: boolean }
+/** Gemini keeps primary sessions in <project>/chats and child sessions in <project>/chats/<parent ID>. */
+function geminiTranscript(root: string, file: string): { project: string; parentId?: string } | undefined {
+  const parts = path.relative(root, file).split(path.sep);
+  if (!parts[0] || parts[0] === '..' || parts[1] !== 'chats') return;
+  if (parts.length === 3 && /^session-.+\.jsonl?$/.test(parts[2])) return { project: parts[0] };
+  if (parts.length === 4 && sessionIdentifier(parts[2]) && /^[\w-]+\.jsonl$/.test(parts[3])) return { project: parts[0], parentId: parts[2] };
+}
+function geminiProjectDirectory(root: string, project: string): string | undefined {
+  // Older hashed directories may have no marker. The UUID can still be used from the original project.
+  const marker = path.join(root, project, '.project_root');
+  try {
+    const stat = fs.lstatSync(marker);
+    if (!stat.isFile() || stat.size > 32 * 1024) return;
+    const value = readChunk(marker, stat.size).trim();
+    if (path.isAbsolute(value) && !/[\u0000-\u001f\u007f]/.test(value)) return value;
+  } catch { /* Optional project metadata must not prevent reading a conversation. */ }
+}
 function sessionRoots(): SessionRoot[] {
   const codeBuddy = clientDir('CODEBUDDY_CONFIG_DIR', home('.codebuddy'));
   return [
@@ -44,7 +62,9 @@ function checkSessionPath(file: string): SessionRoot {
   const allowed = sessionRoots().find(root => {
     try {
       if (root.agent === 'CodeBuddy') return codeBuddyFile(root, file, resolved);
-      const rel = path.relative(fs.realpathSync(root.dir), resolved); return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+      const canonicalRoot = fs.realpathSync(root.dir);
+      if (root.agent === 'Gemini CLI') return !!geminiTranscript(canonicalRoot, resolved);
+      const rel = path.relative(canonicalRoot, resolved); return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
     }
     catch { return false; }
   });
@@ -143,7 +163,7 @@ function readChunk(file: string, bytes: number, offset = 0): string {
   }
 }
 
-function walk(dir: string, filter: (f: string) => boolean, remainingDepth = 8, out: string[] = []): string[] {
+function walk(dir: string, filter: (name: string, file: string) => boolean, remainingDepth = 8, out: string[] = []): string[] {
   if (out.length >= 5000) return out;
   let entries: fs.Dirent[];
   try {
@@ -157,7 +177,7 @@ function walk(dir: string, filter: (f: string) => boolean, remainingDepth = 8, o
     if (e.isDirectory()) {
       if (remainingDepth <= 0 || e.name === 'node_modules' || e.name.startsWith('.')) continue;
       walk(full, filter, remainingDepth - 1, out);
-    } else if (e.isFile() && filter(e.name)) {
+    } else if (e.isFile() && filter(e.name, full)) {
       out.push(full);
     }
   }
@@ -278,17 +298,16 @@ function claudePathRelation(file: string, root: string): SessionRelation {
   return match ? { isSubagent: true, parentSessionId: relative[1], subagentId: match[1] } : {};
 }
 
-function codeBuddyResume(id: string, cwd: unknown, platform: NodeJS.Platform): string {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_:-]{0,200}$/.test(id) || typeof cwd !== 'string' || /[\u0000-\u001f\u007f]/.test(cwd)) return '';
-  const command = `codebuddy --resume ${id}`;
+function projectCommand(command: string, cwd: unknown, platform: NodeJS.Platform): string {
+  if (typeof cwd !== 'string' || /[\u0000-\u001f\u007f]/.test(cwd)) return '';
   if (platform === 'win32') {
     if (!/^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/.test(cwd)) return '';
-    // PowerShell also treats typographic single quotes as delimiters. Doubling the
-    // actual delimiter retains that exact character inside a single-quoted literal.
-    const literal = cwd.replace(/['\u2018-\u201b]/g, char => char + char);
-    return `& { Push-Location -LiteralPath '${literal}' -ErrorAction Stop; try { ${command} } finally { Pop-Location } }`;
+    return `& { Push-Location -LiteralPath ${shellLiteral(cwd, platform)} -ErrorAction Stop; try { ${command} } finally { Pop-Location } }`;
   }
-  return path.posix.isAbsolute(cwd) ? `(cd '${cwd.replace(/'/g, `'"'"'`)}' && ${command})` : '';
+  return path.posix.isAbsolute(cwd) ? `(cd ${shellLiteral(cwd, platform)} && ${command})` : '';
+}
+function codeBuddyResume(id: string, cwd: unknown, platform: NodeJS.Platform): string {
+  return /^[A-Za-z0-9][A-Za-z0-9_:-]{0,200}$/.test(id) ? projectCommand(`codebuddy --resume ${id}`, cwd, platform) : '';
 }
 function codeBuddySummary(file: string, root: string, stat: fs.Stats): SessionSummary | null {
   const id = path.basename(file, '.jsonl');
@@ -414,13 +433,23 @@ export function scanSessions(): SessionSummary[] {
   let regions: ReturnType<typeof nativeSessionRegions> = new Map();
   try { regions = nativeSessionRegions(); } catch { /* Log-only histories still remain readable when the native index is unavailable. */ }
   for (const root of sessionRoots()) {
-    const files = walk(root.dir, n => n.endsWith('.jsonl') || (root.agent === 'Gemini CLI' && /^session.*\.json$/.test(n)), root.codeBuddyProjects ? 1 : 8);
+    const files = root.agent === 'Gemini CLI'
+      ? walk(root.dir, (_, file) => !!geminiTranscript(root.dir, file), 3)
+      : walk(root.dir, name => name.endsWith('.jsonl'), root.codeBuddyProjects ? 1 : 8);
+    const geminiProjects = new Map<string, string | undefined>();
     for (const f of files) {
+      const gemini = root.agent === 'Gemini CLI' ? geminiTranscript(root.dir, f) : undefined;
       if (root.agent === 'CodeBuddy') {
         try { if (!codeBuddyFile(root, f, fs.realpathSync(f))) continue; } catch { continue; }
       }
       const s = summarize(f, root.agent, root.dir, root.codeBuddyProjects);
       if (s) {
+        if (gemini) {
+          if (!geminiProjects.has(gemini.project)) geminiProjects.set(gemini.project, geminiProjectDirectory(root.dir, gemini.project));
+          const cwd = geminiProjects.get(gemini.project);
+          if (cwd) { s.cwd = cwd; s.project = sessionProjectName(cwd); }
+          if (gemini.parentId) { s.isSubagent = true; s.parentSessionId = gemini.parentId; }
+        }
         if (root.codeBuddyProjects) {
           const previous = codeBuddyById.get(s.id);
           if (previous) { previous.canResume = false; s.canResume = false; }
@@ -505,10 +534,22 @@ export function resumeCommand(s: SessionSummary, platform: NodeJS.Platform = pro
     if (platform === 'win32' && /"|'''|[\u2018-\u201f]/.test(provider)) return '';
     const value = platform === 'win32' ? provider.includes("'") ? `'''${provider}'''` : `'${provider}'` : JSON.stringify(provider);
     const override = `model_provider=${value}`;
-    const argument = platform === 'win32' ? `'${override.replace(/'/g, "''")}'` : `'${override.replace(/'/g, `'"'"'`)}'`;
+      const argument = shellLiteral(override, platform);
     return `codex -c ${argument} resume ${s.id}`;
   }
-  if (s.agent === 'Gemini CLI') return `gemini --resume ${s.id}`;
+  if (s.agent === 'Gemini CLI') {
+    let cmd = `gemini --resume ${s.id}`;
+    const profile = !process.env.AURORA_CLIENT_HOME && process.env.GEMINI_CLI_HOME;
+    if (profile) {
+      if (/[\u0000-\u001f\u007f]/.test(profile)) return '';
+      // The caller is about to change directory. Pin the same profile path used by this scan.
+      const literal = shellLiteral(path.isAbsolute(profile) ? profile : path.resolve(profile), platform);
+      if (platform === 'win32') {
+        cmd = `& { $prior = $env:GEMINI_CLI_HOME; try { $env:GEMINI_CLI_HOME = ${literal}; ${cmd} } finally { $env:GEMINI_CLI_HOME = $prior } }`;
+      } else cmd = `GEMINI_CLI_HOME=${literal} ${cmd}`;
+    }
+    return s.cwd ? projectCommand(cmd, s.cwd, platform) : cmd;
+  }
   return '';
 }
 

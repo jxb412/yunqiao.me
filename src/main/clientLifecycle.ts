@@ -4,6 +4,8 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { getAdapter, type AgentDetection } from '../core/agents/adapters.js';
+import { windowsCliExtensions } from '../core/clientPaths.js';
+import { registeredWindowsCliPath } from '../core/windowsCliPath.js';
 import { createMacClientLifecycle, MacLifecycleError } from './clientLifecycleMac.js';
 
 export type ClientKind = 'desktop' | 'cli' | 'service';
@@ -14,7 +16,7 @@ export interface ClientProcess { pid: number; executable: string; started: strin
 export interface ClientLifecycleRuntime {
   platform: NodeJS.Platform;
   home(): string;
-  detect(agentId: string): AgentDetection;
+  detect(agentId: string): AgentDetection | Promise<AgentDetection>;
   resolveTarget(agentId: string, detected: AgentDetection): Promise<ClientTarget | null>;
   validateTarget(target: ClientTarget): boolean;
   listProcesses(target: ClientTarget): Promise<{ processes: ClientProcess[]; uncertain: boolean }>;
@@ -95,6 +97,16 @@ $ErrorActionPreference = 'Stop'
 try {
   if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { throw 'Terminal handles are redirected' }
   Set-Location -LiteralPath $inputData.workingDirectory
+  if ($inputData.isolatedHome -and $inputData.agentId -eq 'codex-cli') {
+    $env:CODEX_HOME = [IO.Path]::Combine($inputData.isolatedHome, '.codex')
+    $env:CODEX_SQLITE_HOME = $env:CODEX_HOME
+  } elseif ($inputData.isolatedHome -and $inputData.agentId -eq 'gemini-cli') {
+    $env:GEMINI_CLI_HOME = $inputData.isolatedHome
+  } elseif ($inputData.isolatedHome -and $inputData.agentId -eq 'claude-code') {
+    $env:USERPROFILE = $inputData.isolatedHome
+    $env:HOME = $inputData.isolatedHome
+    Remove-Item Env:CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue
+  }
   if (!(Test-Path -LiteralPath $inputData.executable -PathType Leaf)) { throw 'Client executable is unavailable' }
   $reply = @{ nonce = $inputData.nonce; pid = $PID; ready = $true } | ConvertTo-Json -Compress
   [IO.File]::WriteAllText($inputData.reply, $reply, (New-Object Text.UTF8Encoding($false)))
@@ -102,6 +114,15 @@ try {
   try { [IO.File]::WriteAllText($inputData.reply, (@{ nonce = $inputData.nonce; pid = $PID; ready = $false } | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false))) } catch { }
   Write-Host 'The client was not started. Please open a new terminal and try again.' -ForegroundColor Red
   return
+}
+if (!$inputData.isolatedHome) {
+  # npm shims may invoke node by name. Inherited environment stays first.
+  try {
+    $inherited = @($env:PATH -split ';')
+    $registered = ([Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')) -split ';'
+    $extra = @($registered | Where-Object { $_ -and $inherited -notcontains $_ })
+    if ($extra.Count) { $env:PATH = ($inherited + $extra) -join ';' }
+  } catch { }
 }
 & $inputData.executable
 `;
@@ -113,12 +134,12 @@ async function openWindowsTerminal(target: ClientTarget, workingDirectory: strin
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'yunqiao-terminal-'));
   const reply = path.join(directory, 'ready.json'), nonce = randomBytes(24).toString('hex');
   try {
-    const source = input({ executable: target.executable, workingDirectory, reply, nonce }) + terminalReadyScript;
+    const source = input({ executable: target.executable, workingDirectory, reply, nonce, agentId: target.agentId, isolatedHome: process.env.AURORA_CLIENT_HOME }) + terminalReadyScript;
     let started: { pid?: number };
     try { started = await script(openTerminalScript, { shell: powershell(), command: encoded(source), workingDirectory }); }
     catch { throw new LifecycleError('Windows 未能打开交互终端，请从开始菜单打开终端后重试'); }
     if (!Number.isInteger(started?.pid) || started.pid! <= 0) throw new LifecycleError('Windows 未确认新终端进程，请检查终端窗口后重试');
-    const deadline = Date.now() + 10000;
+    const deadline = Date.now() + 20000;
     while (Date.now() < deadline) {
       let response: { nonce?: string; pid?: number; ready?: boolean } | undefined;
       try {
@@ -267,8 +288,11 @@ $process.Kill()
 const macLifecycle = createMacClientLifecycle();
 export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
   platform: process.platform,
-  home: () => os.homedir(),
-  detect: agentId => getAdapter(agentId)?.detect() || { installed: false, configured: false },
+  home: () => process.env.AURORA_CLIENT_HOME || os.homedir(),
+  async detect(agentId) {
+    const adapter = getAdapter(agentId);
+    return adapter?.detect(adapter.category === 'cli' ? await registeredWindowsCliPath() : '') || { installed: false, configured: false };
+  },
   async resolveTarget(agentId, detected) {
     const definition = clients[agentId];
     if (process.platform === 'darwin') return macLifecycle.resolveTarget(agentId, definition, detected);
@@ -291,7 +315,7 @@ export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
       executable = found.executable; aumid = found.aumid;
     } else if (!executable) return null;
     if (typeof executable !== 'string' || !path.win32.isAbsolute(executable) || /[\x00-\x1f]/.test(executable)) throw new LifecycleError('未找到可验证的客户端程序路径');
-    if (definition.kind === 'cli' && !path.extname(executable)) executable = ['.exe', '.cmd', '.bat'].map(extension => executable + extension).find(file => { try { return fs.statSync(file).isFile(); } catch { return false; } });
+    if (definition.kind === 'cli' && !path.extname(executable)) executable = windowsCliExtensions({ platform: 'win32', home: os.homedir(), environment: process.env }).map(extension => executable + extension).find(file => { try { return fs.statSync(file).isFile(); } catch { return false; } });
     if (!executable) throw new LifecycleError('未找到可直接启动的 Windows 命令，请在终端手动运行客户端');
     const extension = path.extname(executable).toLowerCase(), basename = path.basename(executable).slice(0, -extension.length).toLowerCase();
     if (!definition.binaries.some(name => name.toLowerCase() === basename) || !(definition.kind === 'desktop' ? ['.exe'] : ['.exe', '.cmd', '.bat']).includes(extension)) throw new LifecycleError('检测到的启动目标与此客户端不匹配，请检查安装路径');
@@ -352,12 +376,14 @@ export function createClientLifecycle(runtime: ClientLifecycleRuntime) {
   async function describeClientLifecycle(payload: unknown): Promise<ClientLifecycleInfo> {
     const agentId = selected(payload), definition = clients[agentId], base = { ok: true as const, agentId, kind: definition.kind };
     if (definition.kind === 'service') return { ...base, installed: false, supported: false, message: '这是模型 API 服务，无需重新启动本机程序' };
-    if (!['win32', 'darwin'].includes(runtime.platform)) return { ...base, installed: runtime.detect(agentId).installed, supported: false, message: '此系统暂不支持自动重启，请保存工作后手动退出并打开客户端' };
-    const detected = runtime.detect(agentId);
+    let installed = false;
     try {
+      const detected = await runtime.detect(agentId);
+      installed = detected.installed;
+      if (!['win32', 'darwin'].includes(runtime.platform)) return { ...base, installed, supported: false, message: '此系统暂不支持自动重启，请保存工作后手动退出并打开客户端' };
       const target = await runtime.resolveTarget(agentId, detected);
       return { ...base, installed: !!target, supported: !!target, message: !target ? `未检测到 ${definition.name}，请先完成安装并重新检测` : definition.kind === 'cli' ? '在新的终端窗口打开客户端；原终端会话保留，请自行结束旧会话后加载新配置' : '强制结束客户端进程后重新打开，包含托盘和后台运行的客户端；未运行时直接启动。当前会话会中断，未保存内容可能丢失，请先保存工作' };
-    } catch (error) { return { ...base, installed: detected.installed, supported: false, message: error instanceof LifecycleError || error instanceof MacLifecycleError ? error.message : '无法确认客户端安装位置，请重新检测或手动打开' }; }
+    } catch (error) { return { ...base, installed, supported: false, message: error instanceof LifecycleError || error instanceof MacLifecycleError ? error.message : '无法确认客户端安装位置，请重新检测或手动打开' }; }
   }
   async function restartClient(payload: unknown): Promise<ClientLifecycleResult> {
     const agentId = selected(payload), definition = clients[agentId], existing = flights.get(agentId);
@@ -366,7 +392,7 @@ export function createClientLifecycle(runtime: ClientLifecycleRuntime) {
       const result = (ok: boolean, operation: ClientLifecycleResult['operation'], message: string): ClientLifecycleResult => ({ ok, agentId, kind: definition.kind, operation, message });
       if (!['win32', 'darwin'].includes(runtime.platform) || definition.kind === 'service') return result(false, 'unsupported', definition.kind === 'service' ? '模型 API 服务无需重启本机程序' : '此系统暂不支持自动重启，请手动退出并打开客户端');
       try {
-        const target = await runtime.resolveTarget(agentId, runtime.detect(agentId));
+        const target = await runtime.resolveTarget(agentId, await runtime.detect(agentId));
         if (!target) return result(false, 'failed', `未检测到 ${definition.name}，请先完成安装并重新检测`);
         if (!runtime.validateTarget(target)) return result(false, 'failed', '客户端程序已变化，请重新检测后再操作');
         if (definition.kind === 'cli') {

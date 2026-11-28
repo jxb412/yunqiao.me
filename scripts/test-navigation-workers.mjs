@@ -148,6 +148,28 @@ try {
       assert.equal((await api.scanSessionsAsync()).length, 262);
     } finally { clearInterval(timer); }
   });
+  await check('Simultaneous scans of different CodeBuddy configuration directories keep their own results', async () => {
+    const saved = { ...process.env };
+    try {
+      delete process.env.AURORA_CLIENT_HOME;
+      process.env.USERPROFILE = process.env.HOME = home;
+      process.env.CLAUDE_CONFIG_DIR = path.join(home, '.claude'); process.env.CODEX_HOME = codex; process.env.GEMINI_CLI_HOME = home;
+      const scans = ['first', 'second'].map(which => {
+        const dir = path.join(home, 'CodeBuddy ' + which), id = 'fixture-' + which;
+        write(path.join(dir, 'projects', 'fixture', id + '.jsonl'), [
+          { type: 'session-meta', sessionId: id },
+          { type: 'message', role: 'user', sessionId: id, content: 'test ' + which },
+        ].map(entry => JSON.stringify(entry)).join('\n'));
+        process.env.CODEBUDDY_CONFIG_DIR = dir;
+        return api.scanSessionsAsync();
+      });
+      const results = await Promise.all(scans);
+      assert.deepEqual(results.map(items => items.filter(item => item.agent === 'CodeBuddy').map(item => item.id)), [['fixture-first'], ['fixture-second']]);
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+      Object.assign(process.env, saved);
+    }
+  });
   await check('Worker reads retain the session path boundary and reject an unlisted worker operation', async () => {
     await assert.rejects(api.readSessionAsync(outside), /路径|目录/);
     await assert.rejects(api.exportSessionAsync({ summary: { path: outside } }), /路径|目录/);

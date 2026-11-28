@@ -162,6 +162,14 @@ try {
     const f = fixture({ startDesktop: async () => { throw new Error('fixture-private-network-token'); } });
     const result = await f.restartClient({ agentId: 'claude-desktop' }); assert.equal(result.ok, false); assert(!JSON.stringify(result).includes('fixture-private'));
   });
+  await check('A failed installation probe leaves client controls usable and returns safe manual guidance', async () => {
+    const f = fixture({ detect: async () => { throw new Error('fixture-private-path'); } });
+    const info = await f.describeClientLifecycle({ agentId: 'codex-cli' });
+    assert.equal(info.ok, true); assert.equal(info.installed, false); assert.equal(info.supported, false);
+    assert.match(info.message, /手动打开/); assert(!info.message.includes('fixture-private'));
+    const retry = await f.restartClient({ agentId: 'codex-cli' });
+    assert.equal(retry.ok, false); assert.equal(retry.operation, 'failed'); assert.equal(f.state.terminals.length, 0);
+  });
   if (process.platform === 'win32') await check('Native target validation rejects arbitrary executables and treats npm command shims as literal files', async () => {
     const dir = path.join(temporary, "path with spaces and ' quote"); fs.mkdirSync(dir); const shim = path.join(dir, 'codex.cmd'); fs.writeFileSync(shim, '@rem isolated non-executed fixture\r\n');
     const target = await api.nativeClientLifecycleRuntime.resolveTarget('codex-cli', { installed: true, configured: false, command: shim.slice(0, -4) }); assert.equal(target.executable, fs.realpathSync.native(shim)); assert.equal(api.nativeClientLifecycleRuntime.validateTarget(target), true);
@@ -178,7 +186,7 @@ try {
     const other = path.join(root, 'app-99.99.99', 'claude.exe');
     fs.mkdirSync(path.dirname(other)); fs.writeFileSync(other, 'unused fixture');
     const runtime = api.nativeClientLifecycleRuntime;
-    const detected = runtime.detect('claude-desktop');
+    const detected = await runtime.detect('claude-desktop');
     assert.equal(detected.command, launcher);
     assert.equal((await runtime.resolveTarget('claude-desktop', detected)).executable, fs.realpathSync.native(main));
     fs.unlinkSync(main);
