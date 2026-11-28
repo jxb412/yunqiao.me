@@ -255,9 +255,11 @@ try {
   if (process.platform === 'win32') for (const originalSource of ['standard', 'msix']) await check(`Claude Desktop ${originalSource} undo snapshots its original root after another installation appears`, async () => {
     const f = fixture(`claude-root-change-${originalSource}`), base = path.join(f.client, 'AppData', 'Local');
     const msix = path.join(base, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Local');
-    if (originalSource === 'msix') fs.mkdirSync(msix, { recursive: true });
+    const originalRoot = originalSource === 'msix' ? msix : base;
+    const originalConfig = path.join(originalRoot, 'Claude', 'claude_desktop_config.json');
+    write(originalConfig, '{"deploymentMode":"1p","originalInstallation":true}\n');
     const adapter = api.getAdapter('claude-desktop'), files = adapter.configPaths();
-    write(files[0], '{"deploymentMode":"1p","originalInstallation":true}\n');
+    assert.equal(files[0], originalConfig);
     write(files[2], '{"appliedId":"original","entries":[{"id":"original","name":"Keep"}]}\n');
     const originals = snapshot(files);
     const connect = () => f.call('agent.connect', { agentId: 'claude-desktop', model: 'claude-sonnet-4-6', authMode: 'api' });
