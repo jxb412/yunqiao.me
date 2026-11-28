@@ -35,7 +35,8 @@ try {
       process.env.HOME = process.env.USERPROFILE = isolated;
       for (const [key, adapter] of [['CODEX_HOME', codex], ['CLAUDE_CONFIG_DIR', claude], ['GEMINI_CLI_HOME', gemini]]) {
         process.chdir(first); process.env[key] = relative;
-        const files = adapter.configPaths(), primary = files[0], root = path.join(first, relative);
+        // macOS exposes /var temp paths but reports /private/var after chdir.
+        const files = adapter.configPaths(), primary = files[0], root = path.join(fs.realpathSync(first), relative);
         assert(primary.startsWith(root + path.sep)); assert(files.every(file => path.isAbsolute(file)));
         const initial = key === 'CODEX_HOME' ? '# customer defaults\n' : '{}\n'; write(primary, initial);
         const preview = adapter.preview(context); assert(preview.ok, preview.message);
