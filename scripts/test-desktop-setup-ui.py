@@ -394,6 +394,13 @@ window.renderAgents();"""
             expect(dialog).to_be_visible()
             passed('Redetection without an executable still previews; nested diagnostics preserve the wizard and model selection')
 
+            dialog = open_wizard(setup="window.state.platform='linux';window.state.detected['chatgpt-desktop']={...window.initialDetection,configPath:'/home/fixture/.codex/config.toml'}")
+            panel = panel_for(dialog, expand=True)
+            expect(panel).to_contain_text('/home/fixture/.codex/config.toml')
+            expect(panel.get_by_role('button', name='选择程序并预览', exact=True)).to_have_count(0)
+            expect(dialog.get_by_role('button', name='预览配置 →', exact=True)).to_be_enabled()
+            passed('Linux can preview the local programming configuration without an unavailable Windows or macOS desktop picker')
+
             dialog = open_wizard(setup="window.state.platform='darwin';window.state.detected['chatgpt-desktop']={...window.initialDetection,command:'/Applications/Long Client Name/ChatGPT.app/Contents/MacOS/ChatGPT',configPath:'/Users/Fixture/.codex/config.toml',version:undefined}")
             panel = panel_for(dialog, expand=True)
             expect(panel.get_by_text('.app 应用包', exact=False)).to_be_visible()

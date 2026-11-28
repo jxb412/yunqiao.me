@@ -170,6 +170,41 @@ try {
       Object.assign(process.env, saved);
     }
   });
+  if (process.platform === 'win32') await check('Windows workers honor mixed-case profile names and redirected desktop installations', async () => {
+    const saved = { ...process.env }, fixture = path.join(root, 'redirected paths');
+    try {
+      delete process.env.AURORA_CLIENT_HOME;
+      process.env.USERPROFILE = path.join(fixture, 'user');
+      process.env.SystemRoot = path.join(fixture, 'no host probes');
+      process.env.ProgramFiles = process.env['ProgramFiles(x86)'] = path.join(fixture, 'programs');
+      const directories = { Codex_Home: 'codex', Claude_Config_Dir: 'claude', Gemini_Cli_Home: 'gemini', localappdata: 'local' };
+      for (const [key, dir] of Object.entries(directories)) {
+        delete process.env[key];
+        process.env[key] = path.join(fixture, dir);
+      }
+      const configs = {
+        'codex-cli': path.join(fixture, 'codex', 'config.toml'),
+        'claude-code': path.join(fixture, 'claude', 'settings.json'),
+        'gemini-cli': path.join(fixture, 'gemini', '.gemini', 'settings.json'),
+        'claude-desktop': path.join(fixture, 'local', 'Claude', 'claude_desktop_config.json'),
+      };
+      for (const file of Object.values(configs)) write(file, file.endsWith('.toml') ? '' : '{}');
+      const desktop = path.join(fixture, 'local', 'Programs', 'ChatGPT', 'ChatGPT.exe');
+      write(desktop, 'fixture executable, never launch');
+      const preview = await api.detectAllAsync({ background: true });
+      const [detected, inspected] = await Promise.all([api.detectAllAsync(), api.inspectDesktopAsync()]);
+      for (const [id, file] of Object.entries(configs)) {
+        assert.equal(preview[id].configPath, file);
+        assert.equal(detected[id].configPath, file);
+        assert.equal(detected[id].configured, true);
+      }
+      assert.equal(detected['chatgpt-desktop'].desktopDetails.executable, desktop);
+      assert.equal(inspected.executable, desktop);
+    } finally {
+      for (const key of Object.keys(process.env)) delete process.env[key];
+      Object.assign(process.env, saved);
+    }
+  });
   await check('Worker reads retain the session path boundary and reject an unlisted worker operation', async () => {
     await assert.rejects(api.readSessionAsync(outside), /路径|目录/);
     await assert.rejects(api.exportSessionAsync({ summary: { path: outside } }), /路径|目录/);

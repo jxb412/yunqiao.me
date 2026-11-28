@@ -47,6 +47,10 @@ GitHub 的 `Desktop platform validation` 工作流分别使用原生 arm64 和 x
 
 ## 明确边界
 
+macOS 从 Finder 打开云桥时，也会检查 mise、asdf 的命令入口，以及 nvm 的 `current/bin` 和 `alias/default` 指定的完整版本（例如 `v22.12.0`）。若仅在终端设置了动态别名（例如 `lts/*`）或项目独有的运行环境，可从平时使用该命令的终端启动云桥，让云桥读取同一份 PATH 和配置目录变量。
+
+Linux 查找命令时优先使用 PATH 中可执行的文件，随后检查当前用户的 `~/.local/bin`。该目录下的 `claude` 对应 Claude Code。Linux 桌面应用的自动识别尚无原生验证，Windows 和 macOS 的桌面测试范围见上表。使用社区打包的桌面客户端时，请在客户端中核对其读取的配置位置和支持的参数。
+
 终端的 Apple Events 自动化授权由用户的 macOS 管理；自动化测试覆盖拒绝授权提示，不代替真实用户首次授权。正式分发的 Gatekeeper 验收仍需 Apple Developer ID 签名、公证及真实下载测试。CLI 自定义 shell 安装目录若不在 PATH 或已知位置中，需要配置对应 PATH；不会执行用户 shell 启动脚本来猜测路径。
 
 第三方客户端必须提供对应配置或调试接口；任意版本的客户端和插件不能仅凭平台匹配就视为兼容。历史跨供应商迁移也不保证上游模型支持原会话中的所有工具与附件。最新实测结果记录在 [平台验证记录](DESKTOP-PLATFORMS-VALIDATION.json)。
