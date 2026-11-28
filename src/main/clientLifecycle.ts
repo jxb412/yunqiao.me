@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
-import { getAdapter, type AgentDetection } from '../core/agents/adapters.js';
+import { getAdapter, getDetectionContext, type AgentDetection } from '../core/agents/adapters.js';
+import { inspectDesktopAsync } from '../core/readOnlyJobs.js';
 import { windowsCliExtensions } from '../core/clientPaths.js';
 import { registeredWindowsCliPath } from '../core/windowsCliPath.js';
 import { createMacClientLifecycle, MacLifecycleError } from './clientLifecycleMac.js';
@@ -304,6 +305,14 @@ export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
   platform: process.platform,
   home: () => path.resolve(process.env.AURORA_CLIENT_HOME || os.homedir()),
   async detect(agentId) {
+    if (process.platform === 'win32' && agentId === 'chatgpt-desktop') {
+      // Store registration and resources can take seconds; keep the confirmation window responsive.
+      const desktop = await inspectDesktopAsync(getDetectionContext().exePath);
+      const paths = getAdapter(agentId)!.configPaths();
+      return { installed: desktop.installed, configured: paths.some(file => fs.existsSync(file)), command: desktop.executable,
+        configPath: paths[0], version: desktop.packageVersion || desktop.version, productName: desktop.productName,
+        supportsCodexConfig: desktop.supportsCodexConfig, evidence: desktop.evidence, detectionError: desktop.detectionError, desktopDetails: desktop };
+    }
     const adapter = getAdapter(agentId);
     return adapter?.detect(adapter.category === 'cli' ? await registeredWindowsCliPath() : '') || { installed: false, configured: false };
   },
@@ -446,13 +455,32 @@ export function createClientLifecycle(runtime: ClientLifecycleRuntime) {
         }
         if (!runtime.validateTarget(target)) return result(false, 'failed', '客户端程序在退出期间已变化，请重新检测后再打开');
         await runtime.startDesktop(target);
-        const deadline = runtime.now() + 10000;
+        const verifyStoreWindow = runtime.platform === 'win32' && !!target.aumid && agentId === 'chatgpt-desktop';
+        const deadline = runtime.now() + (verifyStoreWindow ? 45000 : 10000);
+        let sawProcess = false;
+        let windowOwners = new Set<string>();
         while (true) {
           const started = await runtime.listProcesses(target);
           if (started.uncertain) return result(false, 'failed', '已发出启动请求，但无法确认客户端进程，请检查客户端窗口');
-          if (started.processes.length) return result(true, initial.processes.length ? 'restarted' : 'started', initial.processes.length ? '客户端进程已结束并重新启动' : '客户端已启动');
-          if (runtime.now() >= deadline) return result(false, 'failed', `已发出启动请求，但未检测到客户端运行，请从${runtime.platform === 'darwin' ? 'Finder' : '开始菜单'}手动打开并检查安装`);
-          await runtime.delay(300);
+          const operation = initial.processes.length ? 'restarted' : 'started';
+          if (verifyStoreWindow) {
+            // Store activation can return before a process exists. Electron helpers share
+            // the executable, so verify a window owner across consecutive observations.
+            const visible = started.processes.filter(process => process.hasWindow).map(process => `${process.pid}:${process.started}`);
+            if (visible.some(owner => windowOwners.has(owner))) return result(true, operation, '已确认 ChatGPT 桌面主窗口已打开。');
+            windowOwners = new Set(visible);
+            sawProcess ||= started.processes.length > 0;
+            if (runtime.now() >= deadline) {
+              if (visible.length) return result(false, 'failed', '刚检测到 ChatGPT 主窗口，尚未确认窗口持续打开。请先查看任务栏。');
+              if (started.processes.length) return result(false, 'failed', 'ChatGPT 进程在后台运行，尚未发现主窗口。请查看任务栏和系统托盘。');
+              if (sawProcess) return result(false, 'failed', 'ChatGPT 进程启动后已退出。请在 Microsoft Store 的“库”中打开 ChatGPT，查看系统提示。');
+              return result(false, 'failed', '已向 Windows 请求启动 ChatGPT，在等待时间内未观察到客户端进程。请在 Microsoft Store 的“库”中打开 ChatGPT，检查启动提示。');
+            }
+          } else {
+            if (started.processes.length) return result(true, operation, initial.processes.length ? '客户端进程已结束并重新启动' : '客户端已启动');
+            if (runtime.now() >= deadline) return result(false, 'failed', `已发出启动请求，但未检测到客户端运行，请从${runtime.platform === 'darwin' ? 'Finder' : '开始菜单'}手动打开并检查安装`);
+          }
+          await runtime.delay(verifyStoreWindow ? 1000 : 300);
         }
       } catch (error) { return result(false, 'failed', error instanceof LifecycleError || error instanceof MacLifecycleError ? error.message : '客户端操作未完成，请检查安装或手动退出后重新打开'); }
     })();

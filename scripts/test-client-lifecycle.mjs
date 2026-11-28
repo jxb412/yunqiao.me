@@ -14,6 +14,23 @@ try {
   const bundle = path.join(temporary, 'lifecycle.cjs');
   await build({ entryPoints: ['src/main/clientLifecycle.ts'], outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const api = createRequire(import.meta.url)(bundle);
+  if (process.platform === 'win32') await check('The restart preflight inspects ChatGPT off the main thread', async () => {
+    const workerFile = path.join(temporary, 'read-only-worker.cjs');
+    const executable = path.join(temporary, 'selected', 'ChatGPT.exe');
+    fs.writeFileSync(workerFile, `
+      const { parentPort, workerData } = require('node:worker_threads');
+      if (workerData.job !== 'desktop.detect') throw Error('Unexpected job');
+      parentPort.postMessage({ ok: true, value: {
+        installed: true, executable: ${JSON.stringify(executable)}, packageVersion: '1.2.3.4', supportsCodexConfig: false, evidence: []
+      } });
+    `);
+    let yielded = false;
+    setImmediate(() => { yielded = true; });
+    const detected = await api.nativeClientLifecycleRuntime.detect('chatgpt-desktop');
+    assert.equal(detected.command, executable);
+    assert.equal(detected.version, '1.2.3.4');
+    assert.equal(yielded, true);
+  });
   const processEntry = (patch = {}) => ({ pid: 987651, executable: 'C:\\Apps\\Claude\\Claude.exe', started: '638989000000000000', ownerSid: 'S-1-5-21-fixture', sessionId: 2, hasWindow: true, ...patch });
   function fixture(overrides = {}) {
     let now = 0;
@@ -142,6 +159,35 @@ try {
     const f = fixture(); f.runtime.resolveTarget = async () => ({ ...f.target, aumid: 'Claude_fixture!App' });
     assert.equal((await f.restartClient({ agentId: 'claude-desktop' })).ok, true); assert.equal(f.state.starts[0].aumid, 'Claude_fixture!App');
     const never = fixture({ startDesktop: async () => {} }); const result = await never.restartClient({ agentId: 'claude-desktop' }); assert.equal(result.ok, false); assert.match(result.message, /未检测到客户端运行/); assert(never.state.delayCount <= 34);
+  });
+  await check('Store ChatGPT waits for its desktop window after a slow activation or windowless helper', async () => {
+    for (const earlyHelper of [false, true]) {
+      const f = fixture();
+      f.runtime.resolveTarget = async () => ({ ...f.target, agentId: 'chatgpt-desktop', aumid: 'OpenAI.Codex_fixture!App' });
+      f.runtime.listProcesses = async () => {
+        const showWindow = f.runtime.now() >= 19380;
+        const helper = earlyHelper && f.runtime.now() >= 900;
+        const processes = f.state.starts.length && (helper || showWindow) ? [processEntry({ hasWindow: showWindow })] : [];
+        return { processes, uncertain: false };
+      };
+      const result = await f.restartClient({ agentId: 'chatgpt-desktop' });
+      assert.equal(result.operation, 'started'); assert.match(result.message, /主窗口/);
+      assert(f.runtime.now() >= 20380); assert.equal(f.state.starts.length, 1);
+    }
+  });
+  await check('Failed Store ChatGPT activation distinguishes a remaining background process, early exit and no process', async () => {
+    for (const outcome of ['background', 'exit', 'transient-window', 'no-process']) {
+      const f = fixture();
+      f.runtime.resolveTarget = async () => ({ ...f.target, agentId: 'chatgpt-desktop', aumid: 'OpenAI.Codex_fixture!App' });
+      f.runtime.listProcesses = async () => {
+        const transient = ['exit', 'transient-window'].includes(outcome) && f.runtime.now() >= 900 && f.runtime.now() < 1440;
+        const show = f.state.starts.length && (outcome === 'background' || transient);
+        return { processes: show ? [processEntry({ hasWindow: outcome === 'transient-window' })] : [], uncertain: false };
+      };
+      const result = await f.restartClient({ agentId: 'chatgpt-desktop' });
+      assert.equal(result.ok, false); assert.equal(f.state.starts.length, 1); assert.equal(f.state.closes.length, 0);
+      assert.match(result.message, { background: /后台运行/, exit: /已退出/, 'transient-window': /已退出/, 'no-process': /未观察到/ }[outcome]);
+    }
   });
   await check('CLI actions only open a new terminal in the home directory', async () => {
     const f = fixture({ listProcesses: async () => { throw new Error('must not enumerate CLI processes'); }, closeProcess: async () => { throw new Error('must not close CLI'); } });
