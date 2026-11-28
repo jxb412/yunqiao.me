@@ -35,12 +35,12 @@ export function quotePosixArgument(value: string): string {
   if (/[\u0000-\u001f\u007f]/.test(value)) throw new MacLifecycleError('客户端路径包含不可用字符');
   return shellLiteral(value, 'darwin');
 }
-const TERMINAL_CONFIG_VARIABLES = new Set(['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GEMINI_CLI_HOME', 'HOME']);
+const TERMINAL_CONFIG_VARIABLES = new Set(['CODEX_HOME', 'CODEX_SQLITE_HOME', 'CLAUDE_CONFIG_DIR', 'GEMINI_CLI_HOME', 'HOME']);
 export function macTerminalCommand(executable: string, workingDirectory: string, configuration: Record<string, string | undefined> = {}, runtimeBin?: string): string {
   if (!safePath(executable) || !safePath(workingDirectory)) throw new MacLifecycleError('终端启动需要完整的客户端路径和工作目录');
   const variables: string[] = [], unset: string[] = [];
   for (const [key, value] of Object.entries(configuration)) {
-    if (!TERMINAL_CONFIG_VARIABLES.has(key) || (value === undefined ? key !== 'CLAUDE_CONFIG_DIR' : !safePath(value))) throw new MacLifecycleError('终端配置目录无效，请检查客户端配置路径');
+    if (!TERMINAL_CONFIG_VARIABLES.has(key) || (value === undefined ? !['CLAUDE_CONFIG_DIR', 'CODEX_SQLITE_HOME'].includes(key) : !safePath(value))) throw new MacLifecycleError('终端配置目录无效，请检查客户端配置路径');
     if (value === undefined) unset.push(`-u ${quotePosixArgument(key)}`);
     else variables.push(quotePosixArgument(`${key}=${value}`));
   }
@@ -51,7 +51,7 @@ export function macTerminalCommand(executable: string, workingDirectory: string,
 
 export const nativeMacLifecycleHost: MacLifecycleHost = {
   home: () => os.homedir(), isolatedHome: () => process.env.AURORA_CLIENT_HOME,
-  configurationEnvironment: () => ({ CODEX_HOME: process.env.CODEX_HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, GEMINI_CLI_HOME: process.env.GEMINI_CLI_HOME }),
+  configurationEnvironment: () => ({ CODEX_HOME: process.env.CODEX_HOME, CODEX_SQLITE_HOME: process.env.CODEX_SQLITE_HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, GEMINI_CLI_HOME: process.env.GEMINI_CLI_HOME }),
   ownExecutable: () => process.execPath, uid: () => process.getuid?.() ?? -1, pid: () => process.pid,
   terminalPath: () => ['/System/Applications/Utilities/Terminal.app', '/Applications/Utilities/Terminal.app'].find(file => fs.existsSync(file)),
   resolveApplication: candidate => resolveMacApplication(candidate),
@@ -230,13 +230,17 @@ export function createMacClientLifecycle(host: MacLifecycleHost = nativeMacLifec
     // Terminal.app can already have a different environment from the app that
     // wrote the configuration. Bind only native directory overrides supported
     // by the adapters; never put API credentials or unrelated variables in shell history.
-    if (target.agentId === 'codex-cli') configuration.CODEX_HOME = isolated ? path.join(isolated, '.codex') : environment.CODEX_HOME || path.join(host.home(), '.codex');
-    if (target.agentId === 'gemini-cli') configuration.GEMINI_CLI_HOME = isolated || environment.GEMINI_CLI_HOME || host.home();
+    if (target.agentId === 'codex-cli') {
+      configuration.CODEX_HOME = isolated ? path.join(isolated, '.codex') : path.resolve(environment.CODEX_HOME || path.join(host.home(), '.codex'));
+      // Without an explicit override Codex keeps its SQLite files in CODEX_HOME.
+      configuration.CODEX_SQLITE_HOME = !isolated && environment.CODEX_SQLITE_HOME ? path.resolve(environment.CODEX_SQLITE_HOME) : undefined;
+    }
+    if (target.agentId === 'gemini-cli') configuration.GEMINI_CLI_HOME = isolated || path.resolve(environment.GEMINI_CLI_HOME || host.home());
     if (target.agentId === 'claude-code') {
       // An explicit ~/.claude puts .claude.json inside that folder too.
       // An unset override locates it directly under HOME.
       configuration.HOME = isolated || host.home();
-      configuration.CLAUDE_CONFIG_DIR = isolated ? undefined : environment.CLAUDE_CONFIG_DIR || undefined;
+      configuration.CLAUDE_CONFIG_DIR = !isolated && environment.CLAUDE_CONFIG_DIR ? path.resolve(environment.CLAUDE_CONFIG_DIR) : undefined;
     }
     // A bin installed by npm can use /usr/bin/env node even when Terminal has a minimal PATH.
     const bin = path.dirname(target.executable);

@@ -167,6 +167,7 @@ function restoredContent(entry: BackupEntry, current: string): string | null {
 }
 function loadManifest(file: string, agentId: string, allowed: string[]): BackupManifest {
   const root = backupRoot(allowed);
+  if (!path.isAbsolute(file) && !fs.existsSync(file)) throw new Error('旧版备份使用相对路径，当前工作目录找不到原备份。请从原工作目录启动云桥后再恢复。');
   checkBackupFile(root, file);
   let manifest: BackupManifest;
   try { manifest = JSON.parse(readText(file)); } catch { throw new Error(`无法读取有效的配置备份，请检查备份文件：${file}`); }

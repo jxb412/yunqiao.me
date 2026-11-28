@@ -58,8 +58,11 @@ export interface AgentAdapter {
 }
 
 // Isolated client profile for portable deployments and integration tests.
-function home(...parts: string[]): string { return path.join(process.env.AURORA_CLIENT_HOME || os.homedir(), ...parts); }
-function envDir(name: string, fallback: string): string { return process.env.AURORA_CLIENT_HOME ? fallback : process.env[name] || fallback; }
+function home(...parts: string[]): string { return path.resolve(process.env.AURORA_CLIENT_HOME || os.homedir(), ...parts); }
+function envDir(name: string, fallback: string): string {
+  const value = !process.env.AURORA_CLIENT_HOME && process.env[name];
+  return value ? path.resolve(value) : fallback;
+}
 function pathContext(): ClientPathContext { return { platform: process.platform, home: home(), environment: process.env, isolated: !!process.env.AURORA_CLIENT_HOME }; }
 function cliPath(command: string, registeredWindowsPath?: string): string | undefined {
   for (const candidate of cliCandidates(command, pathContext(), registeredWindowsPath)) {
@@ -164,6 +167,10 @@ function makeAdapter(spec: AdapterSpec): AgentAdapter {
         if (ctx.permissionMode === 'full-access') base.warnings.push('已选择完全访问：客户端可执行命令和修改文件，操作前不再逐项请求批准。组织策略、工作区信任与客户端首次确认仍由客户端执行。');
         if (spec.support === 'manual') return { ...base, ok: true, message: spec.supportNote, manual: { ...connectionParameters(ctx, this.protocol), apiKey: '••••••••' } };
         const files = spec.plan!(ctx);
+        const directoryVariable = spec.id === 'claude-code' ? 'CLAUDE_CONFIG_DIR' : spec.id === 'gemini-cli' ? 'GEMINI_CLI_HOME'
+          : spec.id === 'codex-cli' || spec.id === 'chatgpt-desktop' ? 'CODEX_HOME' : undefined;
+        const configured = directoryVariable && !process.env.AURORA_CLIENT_HOME && process.env[directoryVariable];
+        if (configured && !path.isAbsolute(configured)) base.warnings.push(`${directoryVariable} 是相对路径，本次按云桥工作目录解析为 ${path.resolve(configured)}。从其他终端自行启动客户端时，请使用同一绝对路径。`);
         return { ...base, warnings: [...base.warnings, ...(spec.previewWarnings?.(ctx, files) || [])], ok: true, message: '将先备份现有配置，再应用以下变更。预览中的密钥已隐藏。', revision: planRevision(files), files: files.map(file => {
           const previewText = spec.id === 'gemini-cli' && path.basename(file.path) === 'settings.json' ? previewGeminiSettings : redactConfig;
           return { ...file, before: previewText(file.before), after: previewText(file.after) };

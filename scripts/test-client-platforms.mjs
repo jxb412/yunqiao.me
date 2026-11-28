@@ -14,7 +14,12 @@ const api = createRequire(import.meta.url)(bundle);
 let passed = 0;
 const check = (label, fn) => { fn(); passed++; console.log(`PASS ${label}`); };
 const original = Object.fromEntries(['AURORA_CLIENT_HOME', 'PATH', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'LOCALAPPDATA', 'APPDATA'].map(key => [key, process.env[key]]));
-const write = file => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, 'fixture'); };
+const write = (file, content = 'fixture') => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, content); };
+function writeMacApp(bundlePath) {
+  const executable = path.join(bundlePath, 'Contents', 'MacOS', 'Fixture Client');
+  write(executable, '#!/bin/sh\nexit 0\n'); fs.chmodSync(executable, 0o700);
+  write(path.join(bundlePath, 'Contents', 'Info.plist'), '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Fixture Client</string><key>CFBundleIdentifier</key><string>io.yunqiao.client-path-fixture</string></dict></plist>');
+}
 
 try {
   for (const platform of ['win32', 'darwin']) {
@@ -164,7 +169,11 @@ try {
     assert.equal(cli.category, 'cli');
     assert.equal(desktop.detect().installed, false);
     const file = process.platform === 'win32' ? path.join(scratch, 'AppData', 'Local', 'Programs', 'ZCode', 'ZCode.exe') : path.join(scratch, 'Applications', 'ZCode.app');
-    if (process.platform === 'win32') write(file); else fs.mkdirSync(file, { recursive: true });
+    if (process.platform === 'win32') write(file);
+    else {
+      fs.mkdirSync(file, { recursive: true }); assert.equal(desktop.detect().installed, false);
+      writeMacApp(file);
+    }
     assert.equal(desktop.detect().command, file);
     assert.equal(cli.detect().installed, false);
     const shim = path.join(scratch, 'bin', process.platform === 'win32' ? 'zcode.cmd' : 'zcode');
@@ -175,7 +184,7 @@ try {
   for (const name of process.platform === 'win32' ? ['CodeBuddy CN', 'CodeBuddy'] : ['CodeBuddy']) check(`native ${process.platform} ${name} installation is detected`, () => {
     const candidate = process.platform === 'darwin' ? path.join(scratch, 'Applications', name + '.app')
       : process.platform === 'win32' ? path.join(scratch, 'AppData', 'Local', 'Programs', name, name + '.exe') : path.join(scratch, '.local', 'bin', name.toLowerCase());
-    if (process.platform === 'darwin') fs.mkdirSync(candidate, { recursive: true }); else write(candidate);
+    if (process.platform === 'darwin') writeMacApp(candidate); else write(candidate);
     assert.equal(api.getAdapter('workbuddy').detect().command, candidate);
   });
   console.log(`\nClient platform paths: ${passed} checks passed. Path parameterization covers Windows/macOS; filesystem and shell checks ran on ${process.platform}.`);

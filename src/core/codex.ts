@@ -16,7 +16,7 @@ import { defaultAutoCompactTokenLimit } from './modelContext.js';
  */
 
 export function codexHome(): string {
-  return process.env.AURORA_CLIENT_HOME ? path.join(process.env.AURORA_CLIENT_HOME, '.codex') : process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  return process.env.AURORA_CLIENT_HOME ? path.resolve(process.env.AURORA_CLIENT_HOME, '.codex') : path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
 }
 
 export function codexConfigPath(): string {

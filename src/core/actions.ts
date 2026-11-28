@@ -808,6 +808,10 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
       }
       const current = store.listAgents()[adapter.id];
       if (!current?.backupPath) return adapter.disconnect();
+      if (!path.isAbsolute(current.backupPath) && !fs.existsSync(current.backupPath))
+        return { ok: false, message: '旧版备份使用相对路径，当前工作目录找不到原备份。请从原工作目录启动云桥后再恢复。' };
+      if (current.configPath && adapter.id !== 'claude-desktop' && !adapter.configPaths().some(file => path.relative(current.configPath!, file) === ''))
+        return { ok: false, message: `客户端当前读取的配置目录已变化。请将客户端配置目录切回 ${path.dirname(current.configPath)} 后再恢复。` };
       if (sharedCodex) {
         try {
           const reviewedConnectionRevision = clientConnectionRevision(deps);

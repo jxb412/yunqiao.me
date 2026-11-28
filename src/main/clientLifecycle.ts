@@ -88,23 +88,18 @@ function detached(executable: string, args: string[], cwd?: string): Promise<voi
 // PowerShell can exit successfully before executing its command when stdio is
 // ignored. Let Windows create the console, then require the new shell itself to
 // acknowledge usable terminal handles; the helper's spawn event proves neither.
-const openTerminalScript = `
-$terminal = Start-Process -FilePath $inputData.shell -ArgumentList @('-NoLogo', '-NoProfile', '-NoExit', '-EncodedCommand', [string]$inputData.command) -WorkingDirectory $inputData.workingDirectory -WindowStyle Normal -PassThru
-@{ pid = $terminal.Id } | ConvertTo-Json -Compress
-`;
 const terminalReadyScript = `
 $ErrorActionPreference = 'Stop'
 try {
   if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { throw 'Terminal handles are redirected' }
   Set-Location -LiteralPath $inputData.workingDirectory
-  if ($inputData.isolatedHome -and $inputData.agentId -eq 'codex-cli') {
-    $env:CODEX_HOME = [IO.Path]::Combine($inputData.isolatedHome, '.codex')
-    $env:CODEX_SQLITE_HOME = $env:CODEX_HOME
-  } elseif ($inputData.isolatedHome -and $inputData.agentId -eq 'gemini-cli') {
-    $env:GEMINI_CLI_HOME = $inputData.isolatedHome
-  } elseif ($inputData.isolatedHome -and $inputData.agentId -eq 'claude-code') {
-    $env:USERPROFILE = $inputData.isolatedHome
+  if ($inputData.profile.CODEX_HOME) { $env:CODEX_HOME = $inputData.profile.CODEX_HOME }
+  if ($inputData.profile.CODEX_SQLITE_HOME) { $env:CODEX_SQLITE_HOME = $inputData.profile.CODEX_SQLITE_HOME }
+  if ($inputData.profile.GEMINI_CLI_HOME) { $env:GEMINI_CLI_HOME = $inputData.profile.GEMINI_CLI_HOME }
+  if ($inputData.profile.CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR = $inputData.profile.CLAUDE_CONFIG_DIR }
+  if ($inputData.isolatedHome -and $inputData.agentId -eq 'claude-code') {
     $env:HOME = $inputData.isolatedHome
+    $env:USERPROFILE = $inputData.isolatedHome
     Remove-Item Env:CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue
   }
   if (!(Test-Path -LiteralPath $inputData.executable -PathType Leaf)) { throw 'Client executable is unavailable' }
@@ -134,9 +129,28 @@ async function openWindowsTerminal(target: ClientTarget, workingDirectory: strin
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'yunqiao-terminal-'));
   const reply = path.join(directory, 'ready.json'), nonce = randomBytes(24).toString('hex');
   try {
-    const source = input({ executable: target.executable, workingDirectory, reply, nonce, agentId: target.agentId, isolatedHome: process.env.AURORA_CLIENT_HOME }) + terminalReadyScript;
+    // Resolve overrides before the new terminal changes to its own working directory.
+    const isolatedHome = process.env.AURORA_CLIENT_HOME ? path.resolve(process.env.AURORA_CLIENT_HOME) : undefined;
+    const profile: Record<string, string> = {};
+    const keys = target.agentId === 'codex-cli' ? ['CODEX_HOME', 'CODEX_SQLITE_HOME'] : target.agentId === 'claude-code' ? ['CLAUDE_CONFIG_DIR'] : target.agentId === 'gemini-cli' ? ['GEMINI_CLI_HOME'] : [];
+    for (const key of keys) {
+      if (isolatedHome && key === 'CLAUDE_CONFIG_DIR') continue;
+      const value = isolatedHome ? (key === 'GEMINI_CLI_HOME' ? isolatedHome : path.join(isolatedHome, '.codex')) : process.env[key];
+      if (value) profile[key] = path.resolve(value);
+    }
+    // Encode the interactive command in the helper, so long Unicode profile
+    // paths do not pass through multiple layers of base64 on one command line.
+    const startup = input({ executable: target.executable, workingDirectory, reply, nonce, agentId: target.agentId, isolatedHome, profile }) + terminalReadyScript;
+    const launch = `
+$startup = @'
+${startup}
+'@
+$command = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($startup))
+$terminal = Start-Process -FilePath $inputData.shell -ArgumentList @('-NoLogo','-NoProfile','-NoExit','-EncodedCommand',$command) -WorkingDirectory $inputData.workingDirectory -WindowStyle Normal -PassThru
+@{ pid = $terminal.Id } | ConvertTo-Json -Compress
+`;
     let started: { pid?: number };
-    try { started = await script(openTerminalScript, { shell: powershell(), command: encoded(source), workingDirectory }); }
+    try { started = await script(launch, { shell: powershell(), workingDirectory }); }
     catch { throw new LifecycleError('Windows 未能打开交互终端，请从开始菜单打开终端后重试'); }
     if (!Number.isInteger(started?.pid) || started.pid! <= 0) throw new LifecycleError('Windows 未确认新终端进程，请检查终端窗口后重试');
     const deadline = Date.now() + 20000;
@@ -288,7 +302,7 @@ $process.Kill()
 const macLifecycle = createMacClientLifecycle();
 export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
   platform: process.platform,
-  home: () => process.env.AURORA_CLIENT_HOME || os.homedir(),
+  home: () => path.resolve(process.env.AURORA_CLIENT_HOME || os.homedir()),
   async detect(agentId) {
     const adapter = getAdapter(agentId);
     return adapter?.detect(adapter.category === 'cli' ? await registeredWindowsCliPath() : '') || { installed: false, configured: false };

@@ -16,6 +16,8 @@ ChatGPT 桌面入口通过 `config.toml` 配置支持 Codex 的桌面版本所�
 
 向导显示本次实际使用的配置路径。Claude 桌面版另用系统对应的应用数据目录与 `Claude-3p/configLibrary`，不套用 Claude Code 路径；多目录有冲突时先确认位置。
 
+如果 `CODEX_HOME`、`CLAUDE_CONFIG_DIR` 或 `GEMINI_CLI_HOME` 是相对路径，云桥按自己的启动工作目录计算绝对位置，并在预览中显示。保存在新备份清单中的配置与原件路径都是绝对路径。从另一个终端启动原客户端，或从其他目录再次启动云桥时，请将该变量设为预览中的绝对目录。手动输入变量值时，只有经过 shell 展开的 `~` 才代表主目录；变量中保留的字面 `~` 会作为普通文件夹名称。旧备份若记录了相对路径，需要从原工作目录或使用原配置环境恢复。[Codex 目录解析](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/utils/home-dir/src/lib.rs#L26) · [Gemini 目录解析](https://github.com/google-gemini/gemini-cli/blob/v0.71.1/packages/core/src/utils/paths.ts#L22)
+
 Claude 桌面版的模型菜单按供应商的实际目录生成。云桥会保留兼容的 Claude 型号和带有真实型号的供应商路由，去掉重复项，并把所选默认模型排在首位。向导会说明有多少项未识别为 Claude 型号。升级前已接入的用户，请在“客户端接入”打开 Claude 桌面版的“更换配置”，同步模型、选择默认项、保存并重启 Claude。旧会话中的 Sonnet、Opus 和 Haiku 网关别名仍按原连接转发。[Claude Desktop 官方模型配置](https://claude.com/docs/third-party/claude-desktop/models)
 
 ## 配置流程

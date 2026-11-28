@@ -111,6 +111,29 @@ class TerminalFixture {
     assert(report(native)?.pid); process.kill(report(native).pid, 0);
     assert(Date.now() - fs.statSync(path.join(native.dir, 'heartbeat')).mtimeMs < 2500);
   });
+  await check('Changing the terminal working directory preserves the resolved Codex, Claude and Gemini overrides', async () => {
+    const keys = ['CODEX_HOME', 'CODEX_SQLITE_HOME', 'CLAUDE_CONFIG_DIR', 'GEMINI_CLI_HOME'];
+    const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(temporary);
+      delete process.env.AURORA_CLIENT_HOME;
+      for (const key of keys) process.env[key] = path.join('用户资料', key);
+      for (const [agentId, name, index, key] of [['codex-cli', 'codex', 2, 'CODEX_HOME'], ['claude-code', 'claude', 1, 'CLAUDE_CONFIG_DIR'], ['gemini-cli', 'gemini', 4, 'GEMINI_CLI_HOME']]) {
+        const f = fixture('relative ' + name, false, name);
+        const target = await api.nativeClientLifecycleRuntime.resolveTarget(agentId, { installed: true, configured: true, command: f.command });
+        await api.nativeClientLifecycleRuntime.openTerminal(target, f.dir);
+        await waitFor(() => report(f), 'Private CLI did not report its environment');
+        const values = fs.readFileSync(path.join(f.dir, 'profile.txt'), 'utf8').trimEnd().split(/\r?\n/);
+        assert.equal(values[index], path.resolve(process.env[key]));
+        if (agentId === 'codex-cli') assert.equal(values[3], path.resolve(process.env.CODEX_SQLITE_HOME));
+      }
+    } finally {
+      process.chdir(originalCwd);
+      process.env.AURORA_CLIENT_HOME = temporary;
+      for (const key of keys) { if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key]; }
+    }
+  });
   await check('Changed targets and invalid working directories fail before opening a terminal', async () => {
     const target = await api.nativeClientLifecycleRuntime.resolveTarget('claude-code', { installed: true, configured: true, command: shim.command });
     await assert.rejects(() => api.nativeClientLifecycleRuntime.openTerminal(target, 'relative-path'), /工作目录无效/);

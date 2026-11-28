@@ -26,6 +26,36 @@ try {
   const context = { provider, model: 'model-one', mode: 'gateway', gatewayUrl: 'http://127.0.0.1:3425', token: 'gateway-secret-0123456789' };
   const codex = api.getAdapter('codex-cli'), claude = api.getAdapter('claude-code'), desktop = api.getAdapter('claude-desktop'), gemini = api.getAdapter('gemini-cli');
   const codexFile = codex.configPaths()[0];
+  check('Relative profile settings pin the absolute preview and backup, restore in the original profile and never cross into another working directory', () => {
+    const cwd = process.cwd(), first = path.join(isolated, 'parent A'), second = path.join(isolated, 'parent B');
+    fs.mkdirSync(first); fs.mkdirSync(second);
+    const original = { ...process.env }, relative = path.join('~', '用户 profiles');
+    try {
+      delete process.env.AURORA_CLIENT_HOME;
+      process.env.HOME = process.env.USERPROFILE = isolated;
+      for (const [key, adapter] of [['CODEX_HOME', codex], ['CLAUDE_CONFIG_DIR', claude], ['GEMINI_CLI_HOME', gemini]]) {
+        process.chdir(first); process.env[key] = relative;
+        const files = adapter.configPaths(), primary = files[0], root = path.join(first, relative);
+        assert(primary.startsWith(root + path.sep)); assert(files.every(file => path.isAbsolute(file)));
+        const initial = key === 'CODEX_HOME' ? '# customer defaults\n' : '{}\n'; write(primary, initial);
+        const preview = adapter.preview(context); assert(preview.ok, preview.message);
+        assert(preview.warnings.some(warning => warning.includes(key) && warning.includes(root)));
+        const saved = adapter.connect({ ...context, expectedRevision: preview.revision }); assert(saved.ok, saved.message);
+        assert(path.isAbsolute(saved.backup));
+        assert(JSON.parse(read(saved.backup)).files.every(file => path.isAbsolute(file.path) && (!file.backup || path.isAbsolute(file.backup))));
+        process.chdir(second);
+        const alternate = adapter.configPaths()[0]; write(alternate, initial);
+        assert(!adapter.disconnect(saved.backup).ok); assert.equal(read(alternate), initial);
+        process.env[key] = root;
+        const result = adapter.disconnect(saved.backup); assert(result.ok, result.message); assert.equal(read(primary), initial);
+      }
+    } finally {
+      process.chdir(cwd);
+      for (const key of ['AURORA_CLIENT_HOME', 'HOME', 'USERPROFILE', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GEMINI_CLI_HOME']) {
+        if (original[key] === undefined) delete process.env[key]; else process.env[key] = original[key];
+      }
+    }
+  });
   check('Copied environment snippets preserve typographic quotes and spaces in the model ID', () => {
     const model = "x‘quoted’ '中文' model";
     const windows = process.platform === 'win32', script = api.exportEnvScript({ ...context, model }, 'anthropic', process.platform);

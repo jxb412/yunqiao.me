@@ -136,7 +136,7 @@ try {
   await check('Terminal receives literal paths and the isolated native configuration directory', async () => {
     const f = fixture(); const command = path.join(f.home, 'codex'); fs.writeFileSync(command, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
     const target = await f.driver.resolveTarget('codex-cli', { kind: 'cli', name: 'Codex', binaries: ['codex'] }, { installed: true, configured: false, command });
-    await f.driver.openTerminal(target, f.home); const request = JSON.parse(f.state.calls[0].args.at(-1)); assert.equal(request.terminal, '/System/Applications/Utilities/Terminal.app'); assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(command), f.home, { CODEX_HOME: path.join(f.home, '.codex') }));
+    await f.driver.openTerminal(target, f.home); const request = JSON.parse(f.state.calls[0].args.at(-1)); assert.equal(request.terminal, '/System/Applications/Utilities/Terminal.app'); assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(command), f.home, { CODEX_HOME: path.join(f.home, '.codex'), CODEX_SQLITE_HOME: undefined }));
     assert(request.command.includes("'\"'\"'")); assert(!request.command.includes('kill')); assert(!request.command.includes('--resume'));
     assert.equal(api.macTerminalCommand('/tmp/a;$(touch bad)/codex', '/tmp/a b'), "cd -- '/tmp/a b' && '/tmp/a;$(touch bad)/codex'");
     assert.throws(() => api.macTerminalCommand('/tmp/codex\nwhoami', f.home));
@@ -180,13 +180,14 @@ try {
       f.host.configurationEnvironment = () => ({ GEMINI_CLI_HOME: '/unrelated/gemini', [key]: custom, OPENAI_API_KEY: 'fixture-secret-api-key', ANTHROPIC_AUTH_TOKEN: 'fixture-secret-auth' });
       await f.driver.openTerminal(target, f.home);
       let request = JSON.parse(f.state.calls.at(-1).args.at(-1));
-      assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(command), f.home, { ...(agentId === 'claude-code' ? { HOME: f.home } : {}), [key]: custom }));
+      const otherDirectories = agentId === 'claude-code' ? { HOME: f.home } : agentId === 'codex-cli' ? { CODEX_SQLITE_HOME: undefined } : {};
+      assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(command), f.home, { ...otherDirectories, [key]: custom }));
       if (agentId === 'claude-code') checkNativeShell(request.command, [f.home, custom, '/stale/gemini']);
       if (agentId === 'gemini-cli') checkNativeShell(request.command, ['/stale/home', '/stale/claude', custom]);
       assert(!request.command.includes('fixture-secret')); assert(!request.command.includes('/unrelated/gemini'));
       f.host.configurationEnvironment = () => ({}); await f.driver.openTerminal(target, f.home);
       request = JSON.parse(f.state.calls.at(-1).args.at(-1));
-      assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(command), f.home, agentId === 'claude-code' ? { HOME: f.home, CLAUDE_CONFIG_DIR: undefined } : { [key]: path.join(f.home, folder) }));
+      assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(command), f.home, { ...otherDirectories, [key]: agentId === 'claude-code' ? undefined : path.join(f.home, folder) }));
       if (agentId === 'claude-code') {
         assert(request.command.includes("-u 'CLAUDE_CONFIG_DIR'"));
         checkNativeShell(request.command, [f.home, 'unset', '/stale/gemini']);
@@ -218,12 +219,41 @@ try {
         assert.equal(customPaths.status, 0, customPaths.stderr);
         assert.deepEqual(JSON.parse(customPaths.stdout), [path.join(custom, 'settings.json'), path.join(custom, '.claude.json')]);
       }
-      f.host.configurationEnvironment = () => ({ [key]: 'relative-private-path' }); const count = f.state.calls.length;
+      const relative = path.join('relative 配置', "name ' $literal");
+      f.host.configurationEnvironment = () => ({ [key]: relative });
+      await f.driver.openTerminal(target, f.home);
+      const relativeRequest = JSON.parse(f.state.calls.at(-1).args.at(-1));
+      assert.equal(relativeRequest.command, api.macTerminalCommand(command, f.home, { ...otherDirectories, [key]: path.resolve(relative) }));
+      if (agentId === 'claude-code') checkNativeShell(relativeRequest.command, [f.home, path.resolve(relative), '/stale/gemini']);
+      if (agentId === 'gemini-cli') checkNativeShell(relativeRequest.command, ['/stale/home', '/stale/claude', path.resolve(relative)]);
+      f.host.configurationEnvironment = () => ({ [key]: 'private\ninvalid' }); const count = f.state.calls.length;
       await assert.rejects(() => f.driver.openTerminal(target, f.home), error => /配置目录无效/.test(error.message) && !error.message.includes('private'));
       assert.equal(f.state.calls.length, count);
     }
     assert.equal(api.macTerminalCommand('/tmp/codex', '/tmp/a b', { CODEX_HOME: "/tmp/config ' quoted;$(id)" }), "cd -- '/tmp/a b' && /usr/bin/env 'CODEX_HOME=/tmp/config '\"'\"' quoted;$(id)' '/tmp/codex'");
     for (const configuration of [{ OPENAI_API_KEY: '/must-not-export' }, { CODEX_HOME: '/tmp/line\nbreak' }, { CLAUDE_CONFIG_DIR: 'relative' }]) assert.throws(() => api.macTerminalCommand('/tmp/codex', '/tmp', configuration));
+  });
+  await check('Codex Terminal resolves relative roots before changing project and clears stale SQLite overrides', async () => {
+    const f = fixture({ isolatedHome: () => undefined });
+    const executable = path.join(f.home, 'codex');
+    fs.writeFileSync(executable, '#!/bin/sh\nprintf "%s\\n" "$CODEX_HOME" "${CODEX_SQLITE_HOME-unset}"\n', { mode: 0o700 });
+    const target = await f.driver.resolveTarget('codex-cli', { kind: 'cli', name: 'Codex', binaries: ['codex'] }, { installed: true, configured: false, command: executable });
+    const relativeConfig = path.join('relative profile', '编程'), relativeDb = path.join('data $库', 'db'), absoluteDb = path.join(f.home, 'shared db');
+    for (const [environment, isolated, config, sqlite] of [
+      [{ CODEX_HOME: relativeConfig, CODEX_SQLITE_HOME: relativeDb }, undefined, path.resolve(relativeConfig), path.resolve(relativeDb)],
+      [{ CODEX_HOME: relativeConfig, CODEX_SQLITE_HOME: absoluteDb }, undefined, path.resolve(relativeConfig), absoluteDb],
+      [{ CODEX_HOME: relativeConfig }, undefined, path.resolve(relativeConfig), undefined],
+      [{ CODEX_HOME: relativeConfig, CODEX_SQLITE_HOME: absoluteDb }, f.home, path.join(f.home, '.codex'), undefined],
+    ]) {
+      f.host.configurationEnvironment = () => environment; f.host.isolatedHome = () => isolated;
+      await f.driver.openTerminal(target, f.home);
+      const invocation = JSON.parse(f.state.calls.at(-1).args.at(-1)).command;
+      assert.equal(invocation, api.macTerminalCommand(executable, f.home, { CODEX_HOME: config, CODEX_SQLITE_HOME: sqlite }));
+      if (process.platform !== 'win32') {
+        const result = spawnSync('/bin/sh', ['-c', invocation], { env: { CODEX_HOME: '/stale/codex', CODEX_SQLITE_HOME: '/stale/db' }, encoding: 'utf8' });
+        assert.equal(result.status, 0, result.stderr); assert.deepEqual(result.stdout.trimEnd().split('\n'), [config, sqlite || 'unset']);
+      }
+    }
   });
   await check('Automation denial is explicit and never exposes native exception content', async () => {
     const f = fixture(); const command = path.join(f.home, 'codex'); fs.writeFileSync(command, '#!/bin/sh\n', { mode: 0o700 });
