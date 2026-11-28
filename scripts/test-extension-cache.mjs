@@ -16,6 +16,7 @@ const reads = new Map();
 const readFailures = new Map();
 let passed = 0, sequence = 0, processProbes = 0, workerProbes = 0, fetches = 0, evaluations = 0;
 let detections = {}, fetchResponse, processFailure = false, workerFailure = false;
+let processOutput = '', selectedWindowsOutput = '[]';
 const counts = () => ({ processProbes, workerProbes, fetches, evaluations });
 const check = async (label, work) => { await work(); passed++; console.log('PASS ' + label); };
 const fileKey = file => typeof file === 'string' || Buffer.isBuffer(file) ? path.resolve(String(file)) : '';
@@ -33,10 +34,10 @@ try {
     return original.readFileSync.call(this, file, ...args);
   };
   const execFixture = () => { processProbes++; throw new Error('Unexpected callback process probe'); };
-  execFixture[promisify.custom] = async () => {
+  execFixture[promisify.custom] = async executable => {
     processProbes++;
     if (processFailure) throw new Error('private process failure');
-    return { stdout: '', stderr: '' };
+    return { stdout: executable.toLowerCase().endsWith('powershell.exe') ? selectedWindowsOutput : processOutput, stderr: '' };
   };
   childProcess.execFile = execFixture;
   childProcess.execFileSync = () => { processProbes++; throw new Error('Unexpected synchronous process probe'); };
@@ -214,12 +215,37 @@ try {
     assert.deepEqual(counts(), before);
   });
 
+  await check('A CLI beside the installed desktop is reported separately from the selected process', async () => {
+    const store = fresh(), desktop = detections['chatgpt-desktop'].desktopDetails;
+    const saved = desktop.executable, win = process.platform === 'win32';
+    const selected = path.join(scratch, win ? 'ChatGPT.exe' : 'ChatGPT');
+    const other = win ? '"codex.exe","42"' : '/user/tools/codex';
+    try {
+      desktop.executable = selected;
+      processOutput = other;
+      const cli = await api.listExtensions(store, { refreshClient: true });
+      assert.equal(cli.client.installed, true); assert.equal(cli.client.running, false);
+      assert.equal(cli.client.processState, 'other-client'); assert.match(cli.client.message, /其他 ChatGPT \/ Codex 进程/);
+      assert.equal(cli.client.processError, undefined);
+      if (win || process.platform === 'darwin') {
+        processOutput += '\n' + (win ? '"ChatGPT.exe","43"' : selected);
+        selectedWindowsOutput = JSON.stringify([selected]);
+        const live = await api.listExtensions(store);
+        assert.equal(live.client.processState, 'selected-desktop'); assert.equal(live.client.running, true);
+      }
+      processOutput = '';
+      const idle = await api.listExtensions(store);
+      assert.equal(idle.client.processState, 'none'); assert.equal(idle.client.running, false);
+    } finally { desktop.executable = saved; processOutput = ''; selectedWindowsOutput = '[]'; }
+  });
+
   await check('Plugin observation retains the installed client and inventory when process enumeration fails', async () => {
     processFailure = true;
     try {
       const result = await api.listExtensions(listedStore);
       assert(result.items.length > 0); assert.equal(result.runtime.connected, false);
       assert.equal(result.client.version, '1.2.3'); assert.equal(result.client.installed, true);
+      assert.equal(result.client.processState, 'unknown');
       assert.equal(result.client.detecting, false); assert.match(result.client.processError, /进程/);
       assert(!JSON.stringify(result.client).includes('private process failure'));
       await assert.rejects(api.desktopInfo(), /无法确认/);

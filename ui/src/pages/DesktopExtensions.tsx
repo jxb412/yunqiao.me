@@ -63,7 +63,7 @@ export default function DesktopExtensions() {
   }
   useEffect(() => { alive.current = true; void store.refresh(); return () => { alive.current = false; }; }, [store]);
   useEffect(() => setVisibleCount(60), [source, query]);
-  useEffect(() => setAcknowledgeVersion(false), [state?.client?.version]);
+  useEffect(() => setAcknowledgeVersion(false), [state?.client?.version, state?.client?.packageVersion]);
   async function action(name: string, payload: any = {}, id = name) {
     if (!desktop || operation.current || !alive.current) return;
     operation.current = id;
@@ -75,7 +75,14 @@ export default function DesktopExtensions() {
       if (name === 'extension.connect') { setConnectionError(''); setRecoveryError(''); setConnectionNotice(''); }
       await load(false, false);
       if (alive.current) toast.push(r.message || '操作已保存，请查看插件状态', 'ok'); return alive.current ? r : null;
-    } catch (e: any) { if (!alive.current) return null; const message = e.message || String(e); await load(false, false); if (!alive.current) return null; if (name === 'extension.connect') setConnectionError(message); else setError(message); return null; }
+    } catch (e: any) {
+      if (!alive.current) return null;
+      const message = e.message || String(e);
+      if (name === 'extension.connect') setConnectionError(message); else setError(message);
+      // The snapshot store refreshes after each mutation. Show its error as soon
+      // as the operation returns, even if the following process scan is slow.
+      return null;
+    }
     finally { operation.current = ''; if (alive.current) setBusy(''); }
   }
   async function refreshMarkets(target?: MarketSource) {
@@ -104,17 +111,21 @@ export default function DesktopExtensions() {
   const detectionLabel = listError && !loading && !snapshot.mutating ? '连接状态待确认' : '正在检测连接';
   const connected = !detecting && !!state?.runtime?.connected;
   const client = state?.client;
+  const recheckProcess = !detecting && !connected && client?.installed && client.debugPortOpen === false &&
+    (client.running || client.processState === 'other-client' || client.processState === 'unknown' || !!client.processError);
   const installationUnknown = !!client?.detectionError;
-  const installationLabel = connected ? '已连接桌面' : client?.installed ? '已发现客户端'
+  const installationLabel = connected ? '已连接桌面' : recheckProcess && client?.running ? '桌面客户端正在运行' : client?.installed ? '已发现客户端'
     : detecting ? detectionLabel : installationUnknown ? '安装状态待确认' : '未检测到桌面程序';
   const clientVersion = client?.packageVersion || client?.version;
-  const clientMessage = detecting ? (listError ? '连接状态暂时无法确认，可继续浏览插件并刷新重试。' : '正在后台确认客户端与插件状态，可继续浏览或切换页面。')
+  const clientMessage = busy === 'extension.connect' ? '正在等待桌面插件的连接结果，可继续浏览插件。'
+    : detecting ? (listError ? '连接状态暂时无法确认，可继续浏览插件并刷新重试。' : '正在后台确认客户端与插件状态，可继续浏览或切换页面。')
     : client?.detectionError || client?.processError || client?.message || (connected ? '桌面客户端已连接。'
       : client?.installed ? '已识别本机桌面程序。' : '可重新检测或在连接设置中指定已安装的程序。');
   const unlock = state?.items.find(item => item.id === 'builtin:plugin-market-unlock');
   const errors = detecting ? [] : state?.runtime?.errors || [];
   const runtimeConnectionError = errors.find(item => typeof item !== 'string' && item.id === 'runtime');
-  const connectionProblem = connectionError || (runtimeConnectionError ? runtimeConnectionError.message || runtimeConnectionError.error || '桌面增强连接异常' : '')
+  const extensionErrors = errors.filter(item => typeof item === 'string' || item.id !== 'runtime');
+  const connectionProblem = recheckProcess ? '' : connectionError || (runtimeConnectionError ? runtimeConnectionError.message || runtimeConnectionError.error || '桌面增强连接异常' : '')
     || (!detecting && !connected && state && (!state.client.installed || state.client.compatible === false) ? state.client.message || '尚未找到可连接的桌面客户端，请选择已安装的程序。' : '');
   const needsVersionConfirmation = !!state?.client?.versionChanged && !acknowledgeVersion;
   async function chooseProgram() {
@@ -170,31 +181,35 @@ export default function DesktopExtensions() {
   return <>
     {!desktop ? <div className="notice"><Ico name="puzzle" size={20} /><div><b>请在电脑上管理桌面插件</b><p>桌面插件会在 ChatGPT 桌面版运行，安装、启用与连接需要电脑端操作。</p></div></div> : <>
       {unlock && <section className="extension-banner market-unlock-feature" aria-label="插件市场解锁快捷入口">
-        <div className="grow"><div className="row wrap"><h3>插件市场解锁</h3><span className={`chip ${!detecting && unlock.status === 'active' ? 'ok' : ''}`}>{detecting ? detectionLabel : STATUS[unlock.status] || unlock.status}</span></div><p>{detecting ? '插件目录已就绪，正在确认桌面连接与兼容性。可先浏览和搜索插件。' : unlock.status === 'active' ? '桌面插件入口已生效，可以浏览市场并安装需要的插件。' : unlock.status === 'unsupported' ? unlock.reason || '此客户端版本暂不兼容，请查看下方兼容提示。' : unlock.enabled ? '开关已开启。连接桌面客户端后才会生效；请保存工作并退出已运行的客户端，再点击启动并连接。' : '启用后连接桌面客户端，开放插件入口并浏览公开市场与完整索引。'}</p><p>插件需要的服务账号由对应服务授权。</p></div>
-        <div className="connection-buttons"><Btn variant="primary" disabled={blocked || detecting || unlock.status === 'unsupported' || (!connected && !!state?.client?.versionChanged && !acknowledgeVersion)} onClick={() => { if (unlock.status === 'active') { setQuery(''); setSource('public'); } else void connectUnlock(); }}>{detecting ? detectionLabel : unlock.status === 'active' ? '浏览插件市场' : connected ? '启用插件市场' : unlock.enabled ? '启动并连接' : '启用并连接'}</Btn></div>
+        <div className="grow"><div className="row wrap"><h3>插件市场解锁</h3><span className={`chip ${!detecting && unlock.status === 'active' ? 'ok' : ''}`}>{detecting ? detectionLabel : STATUS[unlock.status] || unlock.status}</span></div><p>{detecting ? '插件目录已就绪，正在确认桌面连接与兼容性。可先浏览和搜索插件。' : unlock.status === 'active' ? '桌面插件入口已生效，可以浏览市场并安装需要的插件。' : unlock.status === 'unsupported' ? unlock.reason || '此客户端版本暂不兼容，请查看下方兼容提示。' : recheckProcess ? '桌面插件连接尚未就绪，请查看下方的客户端状态。' : unlock.enabled ? '开关已开启，连接桌面客户端后才会生效。' : '启用后连接桌面客户端，开放插件入口并浏览公开市场与完整索引。'}</p><p>插件需要的服务账号由对应服务授权。</p></div>
+        {!recheckProcess && <div className="connection-buttons"><Btn variant="primary" disabled={blocked || detecting || unlock.status === 'unsupported' || (!connected && !!state?.client?.versionChanged && !acknowledgeVersion)} onClick={() => { if (unlock.status === 'active') { setQuery(''); setSource('public'); } else void connectUnlock(); }}>{detecting ? detectionLabel : unlock.status === 'active' ? '浏览插件市场' : connected ? '启用插件市场' : unlock.enabled ? '启动并连接' : '启用并连接'}</Btn></div>}
       </section>}
       <div className="desktop-connection">
         <div className="desktop-connection-icon"><Ico name="puzzle" size={28} /></div>
         <div className="grow"><div className="row"><h2>ChatGPT 桌面版插件</h2><span className={`chip ${connected ? 'ok' : ''}`}>{installationLabel}</span></div>
-          <p>{clientMessage}</p>
+          <p role="status">{clientMessage}</p>
+          {recheckProcess && <p className="hint">如果只需设置模型或供应商，可直接前往「客户端接入」。</p>}
           {(client?.installed || connected) && <div className="row wrap">{clientVersion && <span className="hint">客户端 {clientVersion}</span>}{client?.exePath && <span className="mono ellipsis hint" style={{ maxWidth: 440 }} title={client.exePath}>{client.exePath}</span>}</div>}
         </div>
-        <div className="connection-buttons"><Btn size="sm" disabled={blocked} onClick={() => { setError(''); setPath(state?.connection?.exePath || state?.client?.exePath || ''); setPort(state?.connection?.port || 9222); setSettingsOpen(true); }}><Ico name="gear" size={13} />连接设置</Btn><Btn variant="primary" disabled={blocked || detecting || (!connected && !!state?.client?.versionChanged && !acknowledgeVersion)} onClick={() => action(connected ? 'extension.disconnect' : 'extension.connect', { launch: true, acknowledgeVersion })}><Ico name={connected ? 'stop' : 'plug'} size={14} />{busy === 'extension.connect' ? '连接中…' : detecting ? detectionLabel : connected ? '断开连接' : '启动并连接'}</Btn></div>
+        <div className="connection-buttons"><Btn size="sm" disabled={blocked} onClick={() => { setError(''); setPath(state?.connection?.exePath || state?.client?.exePath || ''); setPort(state?.connection?.port || 9222); setSettingsOpen(true); }}><Ico name="gear" size={13} />连接设置</Btn>
+          {recheckProcess ? <Btn variant="primary" disabled={blocked} onClick={() => load()}><Ico name="refresh" size={14} />重新检测状态</Btn> :
+            <Btn variant="primary" disabled={blocked || detecting || (!connected && !!state?.client?.versionChanged && !acknowledgeVersion)} onClick={() => action(connected ? 'extension.disconnect' : 'extension.connect', { launch: true, acknowledgeVersion })}><Ico name={connected ? 'stop' : 'plug'} size={14} />{busy === 'extension.connect' ? '连接中…' : detecting ? detectionLabel : connected ? '断开连接' : '启动并连接'}</Btn>}
+        </div>
       </div>
-      {!detecting && state?.client?.versionChanged && (!connected || !!connectionProblem) && <div className="notice warning"><label className="checkbox-label"><input type="checkbox" disabled={blocked} checked={acknowledgeVersion} onChange={e => setAcknowledgeVersion(e.target.checked)} />客户端已更新到 {state.client.version}。确认重新检测插件兼容性并连接此版本。</label></div>}
+      {!detecting && !recheckProcess && state?.client?.versionChanged && (!connected || !!connectionProblem) && <div className="notice warning"><label className="checkbox-label"><input type="checkbox" disabled={blocked} checked={acknowledgeVersion} onChange={e => setAcknowledgeVersion(e.target.checked)} />客户端已更新到 {clientVersion}。确认重新检测插件兼容性并连接此版本。</label></div>}
       {(connectionProblem || recoveryError || connectionNotice) && <section className="extension-connection-recovery notice warning" aria-label="桌面插件连接处理">
         <div className="grow"><b>{connectionProblem ? '桌面插件尚未连接成功' : recoveryError ? '连接设置需要处理' : '连接设置已更新'}</b>{connectionProblem && <p role="alert">{connectionProblem}</p>}
           {recoveryError && !resetConnectionOpen && <p role="alert">{recoveryError}</p>}{connectionNotice && <p role="status">{connectionNotice}</p>}
-          <p className="hint">Windows 请选择 .exe 主程序，macOS 请选择完整 .app 应用包。重连前请保存工作；如果客户端正在普通模式运行，请先完全退出。</p>
+          {!recheckProcess && <p className="hint">Windows 请选择 .exe 主程序，macOS 请选择完整 .app 应用包。重连前请保存工作。</p>}
         </div>
         <div className="extension-recovery-actions"><Btn size="sm" disabled={blocked} onClick={() => { void chooseProgram(); }}><Ico name="search" size={13} />{busy === 'agent.desktop.select' ? '选择中…' : '选择程序'}</Btn>
-          <Btn size="sm" variant="primary" disabled={blocked || detecting || needsVersionConfirmation} onClick={reconnect}><Ico name="refresh" size={13} />{busy === 'extension.connect' ? '连接中…' : '重新连接'}</Btn>
+          {!recheckProcess && <Btn size="sm" variant="primary" disabled={blocked || detecting || needsVersionConfirmation} onClick={reconnect}><Ico name="refresh" size={13} />{busy === 'extension.connect' ? '连接中…' : '重新连接'}</Btn>}
           <Btn size="sm" disabled={blocked} onClick={() => { setResetError(''); setResetConnectionOpen(true); }}>恢复默认连接设置</Btn>
         </div>
       </section>}
       {error && !editing && !settingsOpen && !detail && <div className="notice warning" role="alert">{error}<div className="grow" /><Btn size="sm" disabled={blocked} onClick={load}>重新检测</Btn></div>}
       {listError && <div className="notice warning" role="alert">插件列表刷新失败：{listError}<div className="grow" /><Btn size="sm" disabled={blocked || loading} onClick={() => load(false)}>刷新列表</Btn></div>}
-      {errors.length > 0 && <details className="notice warning" style={{ display: 'block' }}><summary>有 {errors.length} 个扩展未能生效，查看原因</summary>{errors.map((e, i) => <p key={i}>{typeof e === 'string' ? e : `${e.id || e.name || ''}：${e.message || e.error || '运行失败'}`}</p>)}</details>}
+      {extensionErrors.length > 0 && <details className="notice warning" style={{ display: 'block' }}><summary>有 {extensionErrors.length} 个扩展未能生效，查看原因</summary>{extensionErrors.map((e, i) => <p key={i}>{typeof e === 'string' ? e : `${e.id || e.name || ''}：${e.message || e.error || '运行失败'}`}</p>)}</details>}
       <div className="extension-banner"><div><div className="eyebrow">云桥桌面扩展</div><h3>为你的桌面工作空间添加更多能力</h3><p>管理内置增强、拓展包与市场插件，查看兼容状态和实际运行结果。</p></div><div className="extension-totals"><div><strong>{counts.builtin || 0}</strong><small>内置增强</small></div><div><strong>{counts.bundled || 0}</strong><small>拓展包</small></div><div><strong>{counts.installed || 0}</strong><small>已安装</small></div></div></div>
       <div className="filter-bar"><div className="segments">{Object.entries(SOURCES).map(([id, label]) => <button key={id} className={source === id ? 'selected' : ''} onClick={() => setSource(id)}>{label}{id !== 'all' && counts[id] ? ` ${counts[id]}` : ''}</button>)}</div></div>
       <div className="repair-toolbar"><div className="search-input"><Ico name="search" size={14} /><input aria-label="搜索桌面插件" value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索插件名称、功能或标签…" style={{ width: 240 }} /></div><span className="muted">{list.length} 项</span><div className="grow" /><Btn size="sm" disabled={blocked} onClick={() => refreshMarkets(source === 'full' || source === 'public' ? source : undefined)}><Ico name="cloud" size={13} />{busy === 'extension.refresh' ? '同步中…' : '同步市场索引'}</Btn><Btn size="sm" disabled={blocked || loading} onClick={load}><Ico name="refresh" size={13} />刷新状态</Btn></div>
@@ -210,7 +225,7 @@ export default function DesktopExtensions() {
         <h3>{item.name}</h3><p className="extension-description" title={packageDescription(item)}>{packageDescription(item) || '暂无插件描述'}</p>
         <div className="tag-list"><span className="chip">{SOURCES[item.source]}</span>{item.version && <span className="chip">v{item.version}</span>}{item.updateAvailable && <span className="chip accent">可更新至 {item.availableVersion || '新版本'}</span>}{item.catalogMissing && <span className="chip">目录已下架</span>}{item.missingFiles && <span className="chip warn">文件缺失</span>}{item.requiresAuth && <span className="chip">需服务授权</span>}{item.requiresRestart && <span className="chip">重启生效</span>}</div>
         {!detecting && item.reason && <p className="extension-reason">{item.reason}</p>}
-        {!detecting && item.id === 'builtin:plugin-market-unlock' && item.status === 'needs-connection' && <p className="extension-reason">已开启，尚未连接桌面；使用页面顶部的“启动并连接”完成应用。</p>}
+        {!detecting && item.id === 'builtin:plugin-market-unlock' && item.status === 'needs-connection' && <p className="extension-reason">{recheckProcess ? '等待桌面插件连接，请查看页面顶部的客户端状态。' : '已开启，尚未连接桌面；使用页面顶部的“启动并连接”完成应用。'}</p>}
         {packageLimitations(item.id) && <p className="extension-reason">{packageLimitations(item.id)}</p>}
         <div className="extension-card-actions"><button className="text-button" disabled={blocked} onClick={() => { setError(''); setDetail(item); }}>详情与来源 ↗</button><div className="grow" />{item.installed ? <>
           {(item.updateAvailable || item.missingFiles) && !item.catalogMissing && <Btn size="sm" disabled={blocked || detecting} onClick={() => action('extension.install', { id: item.id }, item.id)}>{busy === item.id ? '安装中…' : item.missingFiles ? '修复安装' : '更新'}</Btn>}

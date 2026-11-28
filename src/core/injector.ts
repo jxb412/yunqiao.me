@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { CodingDesktopDetection } from './desktopDetection.js';
-import { runningCodingClients, runningCodingClientsSync } from './clientProcesses.js';
+import { desktopProcessState, runningCodingClients, runningCodingClientsSync, type DesktopProcessState } from './clientProcesses.js';
 import { detectDesktopAsync } from './agents/detectionAsync.js';
 import { launchWindowsPackagedDesktop } from './windowsPackagedLaunch.js';
 export { detectCodingDesktop, inspectCodingDesktop, resolveMacApplication } from './desktopDetection.js';
@@ -17,21 +17,29 @@ export async function debugPortOpen(port = 9222): Promise<boolean> {
   try { return (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1200), redirect: 'error' })).ok; } catch { return false; }
 }
 export interface CodexDesktopInfo extends CodingDesktopDetection {
-  running: boolean; processError?: string; debugPortOpen: boolean; versionChanged: boolean; lastVersion?: string; message?: string;
+  running: boolean; processState?: DesktopProcessState; processError?: string; debugPortOpen: boolean; versionChanged: boolean; lastVersion?: string; message?: string;
 }
+const desktopProcessMessages = {
+  'selected-desktop': '选中的 ChatGPT 桌面程序正在运行，桌面插件尚未连接。',
+  'other-client': '检测到其他 ChatGPT / Codex 进程，可能来自编辑器扩展、命令行或另一份安装。桌面插件启动已暂停。',
+  unknown: '暂时无法确认选中桌面程序的进程状态，请重新检测状态。',
+};
 export async function desktopInfo(lastVersion?: string, exePath?: string, port = 9222, fresh = false, observation?: 'plugin-list'): Promise<CodexDesktopInfo> {
   const detected: CodingDesktopDetection = await detectDesktopAsync(exePath, fresh).catch(error => {
     if (!observation) throw error;
     return { installed: false, supportsCodexConfig: false, evidence: [], detectionError: '暂时无法确认桌面程序的位置，请重新检测。' };
   });
-  const processProbe = runningCodingClients(detected.executable ? [detected.executable] : [], observation ? 'selected-desktop' : 'all-clients').catch(error => {
+  const processProbe = runningCodingClients(detected.executable ? [detected.executable] : []).catch(error => {
     if (!observation) throw error;
     return undefined;
   });
   const [processes, open] = await Promise.all([processProbe, debugPortOpen(port)]);
-  const running = !!processes?.length;
-  return { ...detected, running, ...(processes ? {} : { processError: '暂时无法读取桌面进程状态，请重新检测。' }), debugPortOpen: open, lastVersion, versionChanged: !!(lastVersion && detected.version && lastVersion !== detected.version),
-    message: detected.detectionError || (!detected.installed ? '没有找到 ChatGPT 桌面版，可指定程序路径。' : !detected.supportsCodexConfig ? '尚未从安装资源确认编程桌面能力；连接时将检测实际页面。旧聊天客户端不支持 Codex 配置。' : running && !open ? '客户端正在运行但没有开启调试端口，请完全退出后使用启动并连接。' : undefined) };
+  const processState = processes ? await desktopProcessState(detected.executable, processes) : 'unknown';
+  const processMessage = processState === 'none' || open ? undefined : desktopProcessMessages[processState];
+  return { ...detected, processState, running: processState === 'selected-desktop',
+    ...(processState === 'unknown' && (detected.installed || !processes) ? { processError: desktopProcessMessages.unknown } : {}),
+    debugPortOpen: open, lastVersion, versionChanged: !!(lastVersion && detected.version && lastVersion !== detected.version),
+    message: detected.detectionError || (!detected.installed ? '没有找到 ChatGPT 桌面版，可指定程序路径。' : processMessage || (!detected.supportsCodexConfig ? '尚未从安装资源确认编程桌面能力；连接时将检测实际页面。旧聊天客户端不支持 Codex 配置。' : undefined)) };
 }
 
 export type BridgeHandler = (route: string, payload: any) => Promise<any>;
@@ -172,7 +180,7 @@ export function desktopDebugLaunch(detected: CodingDesktopDetection, port: numbe
 export interface DesktopConnectionRuntime {
   platform: NodeJS.Platform;
   detect: typeof detectDesktopAsync;
-  running: (paths: string[]) => Promise<unknown[]>;
+  running: typeof runningCodingClients;
   portOpen: (port: number) => Promise<boolean>;
   launchPackaged: (executable: string, port: number) => Promise<{ packaged: boolean; pid?: number }>;
   launchProcess: (command: string, args: string[]) => Promise<void>;
@@ -198,7 +206,12 @@ export async function openDesktopConnection(options: { port: number; exePath?: s
     if (!options.launch) throw new Error('调试端口未开启，请完全退出客户端后选择启动并连接');
     const d = await rt.detect(options.exePath, true);
     if (!d.executable) throw new Error(d.detectionError || '未找到桌面程序，请先指定程序路径');
-    if ((await rt.running([d.executable])).length) throw new Error('客户端正在运行且未开启调试端口，请完全退出后重试');
+    const related = await rt.running([d.executable]);
+    if (related.length) {
+      const state = await desktopProcessState(d.executable, related, rt.platform, rt.running);
+      throw new Error(state === 'selected-desktop' ? desktopProcessMessages['selected-desktop']
+        : state === 'other-client' ? desktopProcessMessages['other-client'] : desktopProcessMessages.unknown);
+    }
     const launch = desktopDebugLaunch(d, port, rt.platform);
     // Store/MSIX applications require their registered package identity. Activation
     // failures must propagate: a raw EXE fallback reproduces APPMODEL_ERROR_NO_PACKAGE.

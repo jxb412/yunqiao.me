@@ -91,6 +91,42 @@ window.renderPage=()=>{if(fixtureGeneration!==window.generation&&window.aurora)w
             expect(card).to_contain_text('进程状态暂时无法读取')
             expect(card).to_contain_text('C:/Fixture/ChatGPT.exe')
             checks.append('The card distinguishes an absent installation from an inconclusive scan and keeps the package version when process inspection fails')
+
+            for mode, running, message in [
+                ('selected-desktop', True, '所选桌面客户端正在运行。'),
+                ('other-client', False, '检测到其他 Codex 进程。'),
+                ('unknown', False, '暂时无法核对所选桌面程序的运行状态。'),
+            ]:
+                reset()
+                page.evaluate("""([processState,running,message])=>{
+                    Object.assign(window.ext.client,{processState,running,message,debugPortOpen:false});
+                    window.ext.runtime.errors=[{id:'runtime',message:'上次连接未完成'}];
+                    window.ext.items.push({id:'builtin:plugin-market-unlock',name:'插件市场解锁',source:'builtin',description:'测试',installed:true,enabled:true,status:'needs-connection'});
+                }""", [mode, running, message])
+                page.get_by_role('button', name='刷新状态', exact=True).click()
+                expect(card.get_by_role('status')).to_have_text(message)
+                expect(card).to_contain_text('客户端接入')
+                for label in ['启动并连接', '启用并连接', '重新连接']:
+                    expect(page.get_by_role('button', name=label, exact=True)).to_have_count(0)
+                expect(page.get_by_text('有 1 个扩展未能生效，查看原因', exact=True)).to_have_count(0)
+                page.evaluate("Object.assign(window.ext.client,{processState:'none',running:false,message:'已找到桌面程序'});window.ext.runtime.errors=[]")
+                before = len(calls('extension.list'))
+                card.get_by_role('button', name='重新检测状态', exact=True).click()
+                expect(card.get_by_role('button', name='启动并连接', exact=True)).to_be_enabled()
+                assert len(calls('extension.list')) > before and not calls('extension.connect')
+            checks.append('Selected desktop, other Codex processes and unknown process states offer only a read-only recheck until a new observation')
+
+            reset()
+            page.evaluate("window.hold='extension.list'")
+            card.get_by_role('button', name='启动并连接', exact=True).click()
+            page.wait_for_function("typeof window.release==='function'")
+            expect(recovery.get_by_role('alert')).to_have_text('无法连接调试端口，请先保存工作并退出客户端')
+            expect(recovery.get_by_role('button', name='重新连接', exact=True)).to_be_disabled()
+            assert len(calls('extension.connect')) == 1
+            page.evaluate("window.hold='';window.release()")
+            expect(recovery.get_by_role('button', name='重新连接', exact=True)).to_be_enabled()
+            checks.append('A failed request appears immediately while a slow read-only follow-up scan is still pending')
+
             reset()
             fail_connection()
             for name in ['选择程序', '重新连接', '恢复默认连接设置']:

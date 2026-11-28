@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { windowsPowerShellPath } from './windowsDesktopCandidates.js';
 
 const runFile = promisify(execFile);
+export type DesktopProcessState = 'selected-desktop' | 'other-client' | 'none' | 'unknown';
 type ProcessScope = 'all-clients' | 'selected-desktop';
 /** comm contains only executable names/paths; never request args or command lines. */
 export function parseCodingClientProcesses(output: string, platform: NodeJS.Platform, executables: string[] = [], scope: ProcessScope = 'all-clients'): string[] {
@@ -75,6 +76,21 @@ ConvertTo-Json -InputObject @($paths.ToArray()) -Compress`;
     return parseCodingClientProcesses(stdout, process.platform, executables, scope);
   }
   catch { throw failure(); }
+}
+
+/** Classify the existing all-client observation without treating a CLI or namesake as the selected desktop. */
+export async function desktopProcessState(
+  executable: string | undefined, related: string[], platform: NodeJS.Platform = process.platform,
+  readSelected: typeof runningCodingClients = runningCodingClients,
+): Promise<DesktopProcessState> {
+  if (!related.length) return 'none';
+  if (!executable) return 'unknown';
+  const paths = platform === 'win32' ? path.win32 : path.posix;
+  const name = paths.basename(executable).toLowerCase();
+  if (!related.some(image => image.toLowerCase() === name)) return 'other-client';
+  if (platform !== 'win32' && platform !== 'darwin') return 'unknown';
+  try { return (await readSelected([executable], 'selected-desktop')).length ? 'selected-desktop' : 'other-client'; }
+  catch { return 'unknown'; }
 }
 export function runningCodingClientsSync(executables: string[] = []): string[] {
   const { command, args } = codingProcessCommand(process.platform);

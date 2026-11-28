@@ -7,7 +7,7 @@ export interface ExtensionItem {
 }
 export interface ExtensionState {
   ok: boolean; message?: string; upstream: { repository: string; version: string; revision: string; license: string };
-  client: { installed: boolean; detecting?: boolean; detectionError?: string; processError?: string; exePath?: string; version?: string; packageVersion?: string; lastVersion?: string; versionChanged?: boolean; running: boolean; debugPortOpen?: boolean; connected?: boolean; compatible?: boolean; message?: string };
+  client: { installed: boolean; detecting?: boolean; detectionError?: string; processError?: string; processState?: 'selected-desktop' | 'other-client' | 'none' | 'unknown'; exePath?: string; version?: string; packageVersion?: string; lastVersion?: string; versionChanged?: boolean; running: boolean; debugPortOpen?: boolean; connected?: boolean; compatible?: boolean; message?: string };
   items: ExtensionItem[]; connection: { port: number; exePath?: string; lastVersion?: string };
   runtime: { connected: boolean; checking?: boolean; targetTitle?: string; targetUrl?: string; applied?: number | string[]; errors?: any[] };
 }
