@@ -63,6 +63,43 @@ try {
   const index = (source, revision = 'a', count = 1) => ({ schemaVersion: 1, repository: api.REPOSITORIES[source], revision: revision.repeat(40), updatedAt: '2026-11-16T00:00:00Z', plugins: Array.from({ length: count }, (_, number) => ({ id: `fixture-${number}`, name: `fixture-${number}`, displayName: `Fixture ${number}`, description: 'Local fixture', version: '1.0.0', author: 'Fixture', tags: ['fixture'], license: 'MIT', path: `plugins/fixture-${number}`, tree: 'f'.repeat(40), bytes: 1, skills: 0, requiresAuth: false })) });
   const writeCache = (store, source, value) => fs.writeFileSync(cacheFile(store, source), JSON.stringify(value));
 
+  await check('Native market cards read the current profile registration and respect external edits', async () => {
+    const store = fresh(), source = 'public', catalog = index(source);
+    const p = catalog.plugins[0], key = api.nativeKey(source, p.id), name = api.marketName(source, p.id);
+    const previousHome = process.env.AURORA_CLIENT_HOME;
+    try {
+      process.env.AURORA_CLIENT_HOME = path.join(scratch, 'registration A');
+      const home = api.codexHome(), config = path.join(home, 'config.toml');
+      const record = { id: p.id, name: p.name, source, version: p.version, tree: p.tree, revision: catalog.revision,
+        enabled: true, installedAt: '2026-01-01T00:00:00Z', license: 'MIT' };
+      writeCache(store, source, catalog);
+      store.writeExtra('extension-native.json', { [key]: record });
+      for (const root of [api.packageRoot(store, record), path.join(home, 'plugins', 'cache', name, p.name, p.version)]) {
+        const dir = path.join(root, '.codex-plugin');
+        fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({name: p.name, version: p.version}));
+      }
+      const market = root => `[marketplaces."${name}"]\nsource_type = "local"\nsource = ${JSON.stringify(root)}\n`;
+      const managed = market(api.marketRoot(store, source, p.id)), entry = `[plugins."${p.name}@${name}"]\n`;
+      const card = async () => (await api.listExtensions(store, { source, probeClient: false })).items.find(item => item.id === key);
+      for (const [toml, state, enabled] of [
+        [managed + entry + 'enabled = false\n', 'registered', false], [managed + entry, 'registered', true],
+        [managed, 'missing', false], [entry, 'missing', false],
+        [market(path.join(scratch, 'foreign market')) + entry, 'conflict', false],
+        ['malformed = [\n', 'unknown', false],
+      ]) {
+        fs.writeFileSync(config, toml);
+        const row = await card();
+        assert.equal(row.clientRegistration, state); assert.equal(row.enabled, enabled);
+        assert.equal(row.packagePresent, true); assert.equal(row.installed, true);
+        assert.equal(fs.readFileSync(config, 'utf8'), toml);
+      }
+      store.writeExtra('extension-native.json', { [key]: { ...record, clientHome: home } });
+      process.env.AURORA_CLIENT_HOME = path.join(scratch, 'registration B');
+      assert.equal((await card()).clientRegistration, 'conflict');
+      assert.equal(fs.existsSync(path.join(api.codexHome(), 'config.toml')), false);
+    } finally { process.env.AURORA_CLIENT_HOME = previousHome; }
+  });
+
   await check('Repeated local catalogs reuse parsed content without reading catalog files again', async () => {
     const store = fresh(), before = counts();
     for (const source of ['public', 'full']) {

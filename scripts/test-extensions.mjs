@@ -100,7 +100,32 @@ await atest('selected plugin downloads verify every git object, preserve config,
     fs.renameSync=(from,to)=>{if(path.resolve(to)===path.resolve(recordFile)){fs.appendFileSync(config,'\n# external edit during transaction\n');throw new Error('fixture record write failed');}return rename(from,to);};
     try{assert.throws(()=>m.toggleNative(store,'public','fixture',true),/手动检查/);assert.ok(fs.readFileSync(config,'utf8').includes('# external edit during transaction'));assert.equal(fs.readFileSync(recordFile,'utf8'),beforeRecords);}finally{fs.renameSync=rename;fs.writeFileSync(config,changed);}
     const packageDir=m.packageRoot(store,installed),skill=path.join(packageDir,'skills','demo','SKILL.md'),skillContent=fs.readFileSync(skill);fs.writeFileSync(skill,'tampered');await assert.rejects(()=>m.installNative(store,'public','fixture'),/缓存与目录校验不一致/);fs.writeFileSync(skill,skillContent);
-    m.toggleNative(store,'public','fixture',true);m.removeNative(store,'public','fixture');assert.ok(!m.installedPlugins(store)['public:fixture']);await m.installNative(store,'public','fixture');assert.equal(m.nativeInstallStatus(store,'public','fixture').stage,'complete');
+    const market=m.marketName('public','fixture'),authoritative=path.join(path.dirname(config),'plugins','cache',market,'fixture-plugin','1.0.0');
+    const marketFile=path.join(store.dir,'extensions','native',market,'.agents','plugins','marketplace.json');
+    assert.equal(JSON.parse(fs.readFileSync(marketFile)).plugins[0].source.path,'./packages/fixture-plugin/1.0.0');
+    const nativeSkill=path.join(authoritative,'skills','demo','SKILL.md');
+    assert.deepEqual(fs.readFileSync(nativeSkill),skillContent);
+    fs.writeFileSync(nativeSkill,'customer changed this file');
+    await assert.rejects(()=>m.installNative(store,'public','fixture'),/缓存与目录校验不一致/);
+    assert.equal(fs.readFileSync(nativeSkill,'utf8'),'customer changed this file');fs.writeFileSync(nativeSkill,skillContent);
+    const sourceProfile=process.env.AURORA_CLIENT_HOME;
+    try {
+      process.env.AURORA_CLIENT_HOME=path.join(tmp,'other user');
+      assert.throws(()=>m.removeNative(store,'public','fixture'),/另一份 CODEX_HOME/);
+      assert(fs.existsSync(recordFile));assert(!fs.existsSync(path.join(process.env.AURORA_CLIENT_HOME,'.codex','config.toml')));
+    } finally { process.env.AURORA_CLIENT_HOME=sourceProfile; }
+    const marketParent=path.dirname(path.dirname(authoritative)),preserved=marketParent+'-preserved',external=path.join(tmp,'user-owned cache');
+    fs.mkdirSync(external);fs.renameSync(marketParent,preserved);fs.symlinkSync(external,marketParent,process.platform==='win32'?'junction':'dir');
+    try {
+      await assert.rejects(()=>m.installNative(store,'public','fixture'),/重定向/);
+      assert.deepEqual(fs.readdirSync(external),[]);
+    } finally { fs.unlinkSync(marketParent);fs.renameSync(preserved,marketParent); }
+    const anotherVersion=path.join(path.dirname(authoritative),'2.0.0');fs.mkdirSync(anotherVersion);
+    try { await assert.rejects(()=>m.installNative(store,'public','fixture'),/其他版本/);assert(fs.existsSync(anotherVersion)); }
+    finally { fs.rmdirSync(anotherVersion); }
+    m.toggleNative(store,'public','fixture',true);m.removeNative(store,'public','fixture');assert.ok(!m.installedPlugins(store)['public:fixture']);
+    const removed=fs.readFileSync(config,'utf8');assert(!removed.includes(market));assert(removed.includes('[plugins."other@user"]'));
+    await m.installNative(store,'public','fixture');assert.equal(m.nativeInstallStatus(store,'public','fixture').stage,'complete');
     store.writeExtra('extension-catalog-public.json',{...index,plugins:[{...item,version:'2.0.0',tree:'a'.repeat(40)}]});let listed=(await m.listExtensions(store,{source:'public'})).items[0];assert.equal(listed.version,'1.0.0');assert.equal(listed.availableVersion,'2.0.0');assert.equal(listed.updateAvailable,true);
     store.writeExtra('extension-catalog-public.json',{...index,plugins:[]});listed=(await m.listExtensions(store,{source:'public'})).items[0];assert.equal(listed.catalogMissing,true);assert.equal(listed.installed,true);assert.equal(listed.version,'1.0.0');
     const native=(await m.nativeRequest(store,{source:'public',method:'installed-plugins'})).marketplaces[0].plugins[0];assert.equal(native.catalogMissing,true);assert.equal(native.source.type,'local');assert.equal((await m.nativeRequest(store,{source:'public',method:'read-plugin',params:{id:'fixture'}})).plugin.summary.installed,true);assert.equal((await m.runtimeFor(store).route('/plugin-market/list',{source:'public'})).plugins[0].catalogMissing,true);
@@ -109,6 +134,35 @@ await atest('selected plugin downloads verify every git object, preserve config,
     store.writeExtra('extension-catalog-public.json',index);let releaseDownload;const fixtureFetch=globalThis.fetch;globalThis.fetch=async value=>{if(new URL(value).hostname==='api.github.com')await new Promise(resolve=>{releaseDownload=resolve;});return fixtureFetch(value);};
     const pending=m.installNative(store,'public','fixture');assert.throws(()=>m.removeNative(store,'public','fixture'),/正在安装/);assert.throws(()=>m.toggleNative(store,'public','fixture',true),/正在安装/);releaseDownload();await pending;
     globalThis.fetch=async value=>{assert.ok(String(value).endsWith('/main/plugin-index.json'));return new Response(JSON.stringify({...index,updatedAt:'fixture-refreshed'}));};const refreshed=await m.runtimeFor(store).route('/plugin-market/list',{source:'public',refresh:true});assert.equal(refreshed.updatedAt,'fixture-refreshed');assert.equal(refreshed.plugins[0].installedVersion,'1.0.0');assert.equal(refreshed.plugins[0].updateAvailable,false);
+    m.toggleNative(store,'public','fixture',true);
+    const pluginSection=new RegExp('(\\[plugins\\."fixture-plugin@'+market+'"\\]\\s*)enabled = true');
+    const enabledText=fs.readFileSync(config,'utf8');assert(pluginSection.test(enabledText));
+    fs.writeFileSync(config,enabledText.replace(pluginSection,'$1enabled = false'));
+    assert.equal(m.installedPlugins(store)['public:fixture'].enabled,true);
+    const oldEntries=[...entries];fileMap['.codex-plugin/plugin.json']=Buffer.from(JSON.stringify({name:'fixture-plugin',version:'2.0.0'}));
+    entries.length=0;const newHash=tree();
+    store.writeExtra('extension-catalog-public.json',{...index,plugins:[{...item,tree:newHash,version:'2.0.0'}]});
+    globalThis.fetch=async value=>{
+      const u=new URL(value);
+      if(u.hostname==='api.github.com'){
+        const old=u.pathname.endsWith(rootHash);
+        return new Response(JSON.stringify({sha:old?rootHash:newHash,tree:old?oldEntries:entries,truncated:false}));
+      }
+      return new Response(fileMap[decodeURIComponent(u.pathname.split('/plugins/fixture/')[1])]);
+    };
+    const newer=path.join(path.dirname(authoritative),'2.0.0');
+    fs.writeFileSync(nativeSkill,'user-edited old version');
+    await assert.rejects(()=>m.installNative(store,'public','fixture'),/缓存与目录校验不一致/);
+    assert(!fs.existsSync(newer));assert.equal(fs.readFileSync(nativeSkill,'utf8'),'user-edited old version');fs.writeFileSync(nativeSkill,skillContent);
+    fs.renameSync=(from,to)=>{if(path.resolve(to)===path.resolve(recordFile))throw new Error('fixture record write failed');return rename(from,to);};
+    try { await assert.rejects(()=>m.installNative(store,'public','fixture'));assert(fs.existsSync(nativeSkill));assert(!fs.existsSync(newer)); }
+    finally { fs.renameSync=rename; }
+    const upgraded=await m.installNative(store,'public','fixture');
+    assert.equal(upgraded.version,'2.0.0');assert.equal(upgraded.enabled,false);
+    assert.deepEqual(fs.readdirSync(path.dirname(authoritative)),['2.0.0']);
+    assert.deepEqual(fs.readFileSync(path.join(newer,'skills','demo','SKILL.md')),skillContent);
+    m.removeNative(store,'public','fixture');
+    assert(!fs.readFileSync(config,'utf8').includes(market));assert.deepEqual(fs.readFileSync(path.join(packageDir,'skills','demo','SKILL.md')),skillContent);
   }finally{globalThis.fetch=originalFetch;fs.unlinkSync(path.join(store.dir,'extension-catalog-public.json'));}
 });
 test('work view changes only owned preference and restores while preserving later edits',()=>{const file=path.join(process.env.AURORA_CLIENT_HOME,'.codex','config.toml');fs.writeFileSync(file,'model_provider = "aurora"\n[model_providers.aurora]\nrequires_openai_auth = false\nbase_url = "https://example.test/v1"\n[desktop]\nconversationDetailMode = "STEPS_PROSE"\nother = true\n');m.setWorkViewDisabled(store,true);assert.ok(fs.readFileSync(file,'utf8').includes('STEPS_COMMANDS'));fs.appendFileSync(file,'\n[user]\nkeep = true\n');m.setWorkViewDisabled(store,false);const restored=fs.readFileSync(file,'utf8');assert.ok(restored.includes('STEPS_PROSE'));assert.ok(restored.includes('[user]\nkeep = true'));});

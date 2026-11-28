@@ -3,7 +3,8 @@ import path from 'node:path';
 import type { AuroraStore } from '../store/index.js';
 import { desktopInfo, inspectCodingDesktop, validateDebugPort, type CodexDesktopInfo } from '../injector.js';
 import { BUILTINS, BUNDLED, effectiveEntry, loadState, saveState, manifest, validateConfig, validatePackageConfig } from './catalog.js';
-import { installedPlugins, installNative, loadIndex, nativeKey, packagePresent, refreshMarkets, removeNative, resourceRoot, toggleNative, type MarketSource } from './market.js';
+import { installedPlugins, installNative, loadIndex, nativeKey, packagePresent, refreshMarkets, removeNative, resourceRoot, toggleNative, type MarketSource, type NativeInstall } from './market.js';
+import { readNativeRegistrations } from './nativeRegistration.js';
 import { runtimeFor } from './runtime.js';
 import { setWorkViewDisabled } from './workView.js';
 import { desktopModelCatalog } from './models.js';
@@ -29,10 +30,24 @@ export async function listExtensions(store:AuroraStore,payload:any={}):Promise<a
   const status=(id:string,installed:boolean,enabled:boolean,unsupported?:string)=>id==='builtin:reasoning-collapse'||id==='builtin:disable-work-view'?'installed':unsupported?'unsupported':errors.has(id)||(enabled&&errors.has('runtime'))?'error':missingConfig.has(id)?'installed':applied.has(id)?'active':enabled?'needs-connection':installed?'installed':'available';
   let items:any[]=[...BUILTINS.map(b=>{const id=`builtin:${b.id}`,e=effectiveEntry(state,id);return{...b,id,version:'2.6.9',source:'builtin',license:'AGPL-3.0-only',...e,status:status(id,true,e.enabled,b.unsupported),reason:b.unsupported||errors.get(id)||(e.enabled?errors.get('runtime'):undefined)||missingConfig.get(id)||(b.id==='reasoning-collapse'?'开关已保存；仅处理经云桥网关的 ChatGPT/Codex Responses 请求':b.id==='disable-work-view'?'设置写入客户端配置，重启客户端生效':undefined),configSchema:b.configSchema};}),...BUNDLED.map(name=>{const m=manifest(name),id=`bundled:${name}`,e=effectiveEntry(state,id);return{id,name:m.name,description:m.description,version:m.version,source:'bundled',license:name==='agent-pet'?'AGPL-3.0-only；鲸鱼素材另见 PROVENANCE.md':'AGPL-3.0-only',...e,status:status(id,e.installed,e.enabled),reason:errors.get(id)||(e.enabled?errors.get('runtime'):undefined),configSchema:m.config||{},upstreamId:name};})];
   const installed=installedPlugins(store),catalogs:any={};
+  const registration = Object.keys(installed).length ? readNativeRegistrations(store) : undefined;
+  function nativeState(saved?: NativeInstall) {
+    if (!saved || !registration) return { installed: false, enabled: false, packagePresent: false, missingFiles: false, status: 'available' };
+    const { clientRegistration, enabled } = registration(saved);
+    const present = packagePresent(store, saved);
+    const reason = clientRegistration === 'unknown' ? '当前 Codex 配置无法核对，请检查 config.toml 后刷新。'
+      : clientRegistration === 'conflict' ? '安装记录与当前 Codex 目录或市场来源不一致，请核对正在使用的配置。'
+      : clientRegistration === 'missing' ? '当前 Codex 配置缺少此插件或市场的登记。'
+      : !present ? '插件包未通过本地缓存检查，请核对安装文件。'
+      : enabled ? '当前 Codex 配置已启用此插件，重启客户端后加载。' : undefined;
+    const status = clientRegistration === 'missing' ? 'registration-missing'
+      : clientRegistration !== 'registered' ? 'registration-unverified' : present ? 'installed' : 'error';
+    return { installed: true, enabled, packagePresent: present, missingFiles: !present, clientRegistration, status, reason };
+  }
   for(const source of ['public','full'] as const){const index=loadIndex(store,source);catalogs[source]={count:index.plugins.length,revision:index.revision,updatedAt:index.updatedAt,repository:index.repository};
-    items.push(...index.plugins.map(p=>{const id=nativeKey(source,p.id),saved=installed[id],present=!!saved&&packagePresent(store,saved);return{id,name:p.displayName||p.name,description:p.description,version:saved?.version||p.version,availableVersion:p.version,updateAvailable:!!saved&&saved.tree!==p.tree,source,license:saved?.license||p.license||'未声明许可',installed:!!saved,packagePresent:present,missingFiles:!!saved&&!present,catalogMissing:false,enabled:!!saved?.enabled,status:saved&&!present?'error':present?'installed':'available',reason:!present&&saved?'本地插件文件已丢失，请修复安装或移除注册':saved?.enabled?'已写入客户端插件配置；重启客户端后按原生规则加载':p.requiresAuth?'此插件需要登录对应服务，安装不会自动授权':undefined,requiresRestart:true,requiresAuth:p.requiresAuth,tags:p.tags,author:p.author,skills:p.skills,bytes:p.bytes,revision:saved?.revision||index.revision};}));
+    items.push(...index.plugins.map(p=>{const id=nativeKey(source,p.id),saved=installed[id],local=nativeState(saved);return{id,name:p.displayName||p.name,description:p.description,version:saved?.version||p.version,availableVersion:p.version,updateAvailable:!!saved&&saved.tree!==p.tree,source,license:saved?.license||p.license||'未声明许可',...local,catalogMissing:false,reason:local.reason||(p.requiresAuth?'此插件需要登录对应服务，安装不会自动授权':undefined),requiresRestart:true,requiresAuth:p.requiresAuth,tags:p.tags,author:p.author,skills:p.skills,bytes:p.bytes,revision:saved?.revision||index.revision};}));
     const knownIds=new Set(index.plugins.map(p=>p.id));
-    for(const saved of Object.values(installed).filter(p=>p.source===source&&!knownIds.has(p.id))){const present=packagePresent(store,saved);items.push({id:nativeKey(source,saved.id),name:saved.name,description:'此插件已从当前目录下架，保留本地安装管理',version:saved.version,availableVersion:null,updateAvailable:false,source,license:saved.license,installed:true,packagePresent:present,missingFiles:!present,catalogMissing:true,enabled:saved.enabled,status:present?'installed':'error',reason:present?'目录已下架；仍可管理本地启停和移除注册':'目录已下架且本地文件丢失；可停用或移除注册',requiresRestart:true,revision:saved.revision});}
+    for(const saved of Object.values(installed).filter(p=>p.source===source&&!knownIds.has(p.id))){items.push({id:nativeKey(source,saved.id),name:saved.name,description:'此插件已从当前目录下架，保留本地安装管理',version:saved.version,availableVersion:null,updateAvailable:false,source,license:saved.license,...nativeState(saved),catalogMissing:true,requiresRestart:true,revision:saved.revision});}
   }
   if(payload.source)items=items.filter(i=>i.source===payload.source);
   if(payload.query){const q=String(payload.query).toLowerCase();items=items.filter(i=>`${i.name} ${i.description} ${(i.tags||[]).join(' ')}`.toLowerCase().includes(q));}

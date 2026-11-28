@@ -4,6 +4,7 @@ export interface ExtensionItem {
   installed: boolean; enabled: boolean; status: string; reason?: string;
   configSchema?: any; config?: any; requiresRestart?: boolean; requiresAuth?: boolean; tags?: string[];
   availableVersion?: string; updateAvailable?: boolean; catalogMissing?: boolean; missingFiles?: boolean; packagePresent?: boolean;
+  clientRegistration?: 'registered' | 'missing' | 'unknown' | 'conflict';
 }
 export interface ExtensionState {
   ok: boolean; message?: string; upstream: { repository: string; version: string; revision: string; license: string };
