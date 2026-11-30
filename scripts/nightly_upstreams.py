@@ -4,13 +4,18 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -21,6 +26,7 @@ EXCERPT_SIZE = 420
 PAGE_INFO = 'pageInfo { hasNextPage endCursor }'
 DISCUSSION_FIELDS = 'id number title url bodyText createdAt updatedAt author { login }'
 COMMENT_FIELDS = 'id url bodyText createdAt updatedAt author { login }'
+RETRYABLE_HTTP = {408, 500, 502, 503, 504}
 
 
 def utc(value):
@@ -53,6 +59,27 @@ def event_time(since, until, *dates):
     return max(eligible, default=None)
 
 
+def retryable_read_error(exc):
+    if isinstance(exc, HTTPError):
+        return exc.code in RETRYABLE_HTTP
+    if isinstance(exc, URLError):
+        exc = exc.reason
+    if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError, ConnectionError, IncompleteRead, ssl.SSLEOFError)):
+        return True
+    if isinstance(exc, socket.gaierror):
+        return exc.errno == socket.EAI_AGAIN
+    if not isinstance(exc, RuntimeError):  # gh writes Go network errors to stderr.
+        return False
+    error = str(exc).lower()
+    status = re.search(r'\bhttp (\d{3})\b', error)
+    if status:
+        return int(status[1]) in RETRYABLE_HTTP
+    return any(marker in error for marker in (
+        'tls handshake timeout', 'i/o timeout', 'context deadline exceeded', 'connection timed out',
+        'connection reset by peer', 'connection refused', 'forcibly closed', 'temporary failure in name resolution',
+    )) or error.rstrip().endswith(' eof')
+
+
 class GitHub:
     def __init__(self):
         gh = shutil.which('gh')
@@ -62,7 +89,8 @@ class GitHub:
         self.gh = None
         if gh:
             try:
-                check = subprocess.run([gh, 'auth', 'status', '--hostname', 'github.com'],
+                # Check for a configured credential locally, without an extra network dependency.
+                check = subprocess.run([gh, 'auth', 'token', '--hostname', 'github.com'],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=25)
             except (OSError, subprocess.SubprocessError):
                 return
@@ -70,20 +98,26 @@ class GitHub:
                 self.gh = gh
 
     def api(self, path, payload=None):
+        for attempt in range(3):
+            try:
+                return self._request(path, payload)
+            except (OSError, subprocess.TimeoutExpired, IncompleteRead, RuntimeError) as exc:
+                if attempt == 2 or not retryable_read_error(exc):
+                    raise
+                time.sleep(2 ** (attempt + 1))
+
+    def _request(self, path, payload):
         if self.gh:
             args = [self.gh, 'api', '--hostname', 'github.com', path]
             data = None
             if payload is not None:
                 args.extend(['--input', '-'])
                 data = json.dumps(payload).encode('utf-8')
-            for attempt in range(2):
-                response = subprocess.run(args, input=data, capture_output=True, timeout=70)
-                if response.returncode == 0:
-                    return json.loads(response.stdout)
+            response = subprocess.run(args, input=data, capture_output=True, timeout=70)
+            if response.returncode:
                 error = response.stderr.decode('utf-8', 'replace')
-                if attempt or not any(code in error for code in ('HTTP 502', 'HTTP 503', 'HTTP 504')):
-                    raise RuntimeError(excerpt(error or 'GitHub CLI request failed', 260))
-                time.sleep(2)
+                raise RuntimeError(error.strip() or 'GitHub CLI request failed')
+            return json.loads(response.stdout)
         if payload is not None:
             raise RuntimeError('GitHub GraphQL requires an authenticated gh session on github.com')
         req = Request('https://api.github.com/' + path, headers={
@@ -247,7 +281,7 @@ def sample(rows, url):
         for item in rows:
             if item:
                 records[item['id']] = item
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except (OSError, IncompleteRead, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         result.update(status='error', error=excerpt(str(exc), 300))
     ordered = sorted(records.values(), key=lambda item: (parse(item['time']), item['id']), reverse=True)
     count = len(ordered)
@@ -279,7 +313,7 @@ def collect_repo(github, repo, since, until):
         result.update(default_branch=metadata['default_branch'], has_discussions=metadata['has_discussions'])
         branch = github.api(f'repos/{repo}/branches/' + quote(result['default_branch'], safe=''))
         result['observed_head_sha'] = branch['commit']['sha']
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except (OSError, IncompleteRead, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         result['metadata_error'] = excerpt(str(exc), 300)
     sources['releases'] = sample(releases(github, repo, since, until), urls['releases'])
     head_sha = result['observed_head_sha']

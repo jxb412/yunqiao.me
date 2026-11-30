@@ -140,20 +140,56 @@ def verify_run(run, sha):
             'Build provenance mismatch')
 
 
-def wait_build(sha, state, timeout):
+class BuildNeedsReview(Exception):
+    def __init__(self, run, reason):
+        self.run_id = int(run['id'])
+        self.attempt = int(run['run_attempt'])
+        self.reason = reason
+
+
+def retry_failed_build(state, run):
+    """Request at most one rerun of failed jobs, including across process restarts."""
+    retry_file = state / 'build-retry.json'
+    run_id = int(run['id'])
+    attempt = int(run['run_attempt'])
+    if attempt != 1 or run['conclusion'] not in ('failure', 'timed_out', 'cancelled'):
+        raise BuildNeedsReview(run, 'main_build_unsuccessful')
+    if retry_file.exists():
+        saved = json.loads(retry_file.read_bytes())
+        # Leave time for GitHub to expose the new attempt. An interrupted POST
+        # might have succeeded, so never blindly repeat it on the next night.
+        if (saved['id'] != run_id or saved['attempt'] != attempt
+                or time.time() - saved['requested_at'] >= 300):
+            raise BuildNeedsReview(run, 'main_build_rerun_unconfirmed')
+        return
+    replace_file(retry_file, json_bytes({'id': run_id, 'attempt': attempt, 'requested_at': time.time()}))
+    gh('api', '--method', 'POST', f'{API}/actions/runs/{run_id}/rerun-failed-jobs')
+
+
+def wait_build(sha, state, timeout, progress):
     pin = state / 'run.json'
+    retry = state / 'build-retry.json'
     deadline = time.monotonic() + timeout
     while True:
         if pin.exists():
             selected = json.loads(pin.read_bytes())
             run = api(f"actions/runs/{int(selected['id'])}/attempts/{int(selected['attempt'])}")
+        elif retry.exists():
+            selected = json.loads(retry.read_bytes())
+            run = api(f"actions/runs/{int(selected['id'])}")
+            require(run['id'] == selected['id'], 'Rerun identity mismatch')
         else:
             runs = api('actions/workflows/build.yml/runs?event=push&branch=main&head_sha=' + sha)['workflow_runs']
             run = next((r for r in runs if r['conclusion'] == 'success'), runs[0] if runs else None)
         if run:
             verify_run(run, sha)
-            if run['status'] == 'completed':
-                require(run['conclusion'] == 'success', f"Build {run['id']} concluded {run['conclusion']}")
+            run_id = int(run['id'])
+            progress.update(build=run_id, attempt=int(run['run_attempt']), url=f'{GITHUB}/actions/runs/{run_id}')
+            if run['status'] == 'completed' and run['conclusion'] != 'success':
+                if pin.exists():
+                    raise BuildNeedsReview(run, 'pinned_build_unsuccessful')
+                retry_failed_build(state, run)
+            elif run['status'] == 'completed':
                 attempt = run['run_attempt']
                 jobs = api(f"actions/runs/{run['id']}/jobs?filter=all&per_page=100")['jobs']
                 windows = {}
@@ -463,7 +499,10 @@ def local_lock(state):
         yield
 
 
-def publish(sha, version, state_dir, timeout):
+def publish(sha, version, state_dir, timeout, progress=None):
+    if progress is None:
+        progress = {}
+    progress['stage'] = 'official_version_check'
     version_tuple(version)
     require(re.fullmatch(r'[0-9a-f]{40}', sha) and timeout >= 0, 'Invalid commit or timeout')
     newer = newer_public_version(version)
@@ -472,36 +511,44 @@ def publish(sha, version, state_dir, timeout):
     state = state_dir.resolve() / 'releases' / (version + '-' + sha)
     state.mkdir(parents=True, exist_ok=True)
     with local_lock(state):
-        return publish_locked(sha, version, state, timeout)
+        return publish_locked(sha, version, state, timeout, progress)
 
 
-def publish_locked(sha, version, state, timeout):
+def publish_locked(sha, version, state, timeout, progress):
+    progress['stage'] = 'release_inputs'
     pkg = remote_text('package.json', sha)
     require(json.loads(pkg)['version'] == version, 'Version does not match package.json at the requested commit')
     package = state / 'package.json'
     replace_file(package, pkg.encode('utf-8'))
     notes = remote_text(f'docs/RELEASE-{version}.md', sha)
     require(notes.strip(), 'Empty release notes at commit')
-    run, windows = wait_build(sha, state, timeout)
+    progress['stage'] = 'main_build'
+    run, windows = wait_build(sha, state, timeout, progress)
+    progress.update(stage='artifact_verification', build=run, url=f'{GITHUB}/actions/runs/{run}')
     payload = collect(state, run, windows, sha, version)
     _, records = mirror.prepare_files(payload, package)
     summary = re.sub(r'^# [^\n]+\n+', '', notes).split('\n[下载 ', 1)[0].strip()
     update_payload, sizes = update.prepare_release(payload, summary, package)
+    progress['stage'] = 'official_mirror_preflight'
     root = web_root()
     with connect() as client, official_lock(client, root):
         newer = newer_public_version(version)
         if newer:
             return {'status': 'superseded', 'version': version, 'newer': newer}
         published_targets(update_payload)
+        progress['stage'] = 'github_assets'
         release = stage_github(state, payload, notes, records, sha, version)
+        progress['stage'] = 'official_mirror_upload'
         mirror_release(client, root, payload, records, sha, version)
         update.verify_public_files(update_payload, sizes)
+        progress['stage'] = 'github_publication'
         if release['draft']:
             require(not newer_public_version(version), 'Another publisher has published a newer release')
             require(tag_commit('v' + version) == sha, 'Tag changed before publication')
             gh('api', '--method', 'PATCH', f"{API}/releases/{release['id']}", '-F', 'draft=false',
                '-f', 'make_latest=true')
         public_github(sha, version, records)
+        progress['stage'] = 'official_update_metadata'
         if not published_targets(update_payload):
             program = update.publication_program(update_payload, sizes, root)
             result = json.loads(execute(client, 'runuser -u www -- /www/server/php/82/bin/php -r ' + shlex.quote(program)))
@@ -509,6 +556,28 @@ def publish_locked(sha, version, state, timeout):
         require(published_targets(update_payload), 'Official update APIs have not published the verified release')
     return {'status': 'published', 'version': version, 'sha': sha, 'build': run,
             'url': f'{GITHUB}/releases/tag/v{version}'}
+
+
+def publication_failure(error, progress):
+    # Transport errors and subprocess output can contain private URLs or
+    # settings. Reports contain only controller-defined categories and IDs.
+    if isinstance(error, BuildNeedsReview):
+        return dict(progress, status='needs_review', reason=error.reason, build=error.run_id,
+                    attempt=error.attempt, url=f'{GITHUB}/actions/runs/{error.run_id}')
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        reason = 'timeout'
+    elif isinstance(error, OSError):
+        reason = 'connection_or_io_error'
+    elif isinstance(error, (ValueError, KeyError, zipfile.BadZipFile)):
+        reason = 'validation_failed'
+    else:
+        reason = 'operation_failed'
+    result = dict(progress, status='failed', reason=reason)
+    if isinstance(error, RuntimeError):
+        code = re.fullmatch(r'gh [A-Za-z]+ failed \(exit \d+, HTTP (\d{3})\)', str(error))
+        if code:
+            result.update(reason='github_http_error', http_status=int(code[1]))
+    return result
 
 
 def main():
@@ -526,9 +595,15 @@ def main():
     if args.command == 'prepare':
         prepare(args.worktree, args.notes_file)
     else:
-        with redirect_stdout(sys.stderr):
-            result = publish(args.sha, args.version, args.state_dir, args.timeout)
+        progress = {}
+        try:
+            with redirect_stdout(sys.stderr):
+                result = publish(args.sha, args.version, args.state_dir, args.timeout, progress)
+        except Exception as error:
+            result = publication_failure(error, progress)
         print(json.dumps(result, ensure_ascii=False))
+        if result['status'] in ('failed', 'needs_review'):
+            sys.exit(2)
 
 
 if __name__ == '__main__':

@@ -143,6 +143,33 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(Path(self.command.call_args.args[0][1]).name, 'nightly_merge.py')
         self.env.assert_not_called()
 
+    def test_exhausted_release_ci_archives_state_and_unblocks_following_research(self):
+        state = dict(self.pending(), phase='release')
+        runner.write_json(self.pending_path, state)
+        failure = dict(status='needs_review', stage='main_build', reason='main_build_unsuccessful',
+                       build=7, attempt=2, url='https://github.com/jxb412/yunqiao.me/actions/runs/7')
+        self.command.return_value = json.dumps(failure)
+        self.assertEqual(runner.run(self.root, preview=False), 2)
+        self.assertFalse(self.pending_path.exists())
+        self.assertEqual(self.report()['release'], failure)
+        archive = runner.read_json(self.root / 'needs-review' / (SHA + '.json'))
+        self.assertEqual(archive, dict(pending=state, release=failure))
+        self.assertEqual(runner.read_json(self.cursor_path), {'until': state['until']})
+        self.assertTrue(self.checkout_dir.exists())
+        self.collect.return_value = evidence(0)
+        self.assertEqual(runner.run(self.root, preview=False), 0)
+        self.assertEqual(self.collect.call_args.args[0].isoformat(), state['until'])
+
+    def test_recoverable_release_error_keeps_pending_and_reports_stage(self):
+        state = dict(self.pending(), phase='release')
+        runner.write_json(self.pending_path, state)
+        diagnostic = dict(status='failed', stage='official_mirror_upload', reason='timeout')
+        self.command.return_value = json.dumps(diagnostic)
+        self.assertEqual(runner.run(self.root, preview=False), 1)
+        self.assertEqual(self.report()['release'], diagnostic)
+        self.assertEqual(runner.read_json(self.pending_path), state)
+        self.assertEqual(runner.read_json(self.cursor_path), self.initial_cursor)
+
     def test_running_ci_keeps_candidate_and_cursor_for_next_poll(self):
         state = self.pending()
         self.command.return_value = json.dumps({'results': [
