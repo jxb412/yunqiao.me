@@ -78,8 +78,9 @@ export const manualChatClients = new Map(Object.entries<ChatRecipe>({
   'cline-cli': {
     title: 'Cline CLI · 交互式供应商配置',
     steps: [
-      '在终端运行下方命令，进入 Cline CLI 的交互式认证设置，选择 OpenAI Compatible。',
-      '按向导提示填写 Base URL 和完整模型 ID，在 API Key 输入提示中粘贴令牌。',
+      '在终端运行下方命令。首次进入欢迎页时选择 Bring your own provider，然后搜索并选择 OpenAI Compatible。',
+      '把 Base URL 中预填的 OpenAI 地址替换为下方基础地址。用 Tab 切换字段，跳过 Azure API Version，在 API Key 输入提示中粘贴令牌，按 Enter 保存。',
+      '在 Set model ID 页面把预填模型替换为下方完整模型 ID，保留供应商前缀，按 Enter 确认。',
       '完成设置后运行 cline，确认当前供应商和模型，发送一条消息验证。',
     ],
     command: { label: '交互式配置命令', content: 'cline auth' },

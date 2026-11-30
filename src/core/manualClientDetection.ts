@@ -160,8 +160,10 @@ export function detectAdditionalClient(id: string, ctx: ClientPathContext, macOp
     for (const binary of desktop.binaries) {
       const command = path.join(folder, binary + '.exe');
       if (!regular(command)) continue;
+      let real: string;
       try {
-        const real = fs.realpathSync.native(command), expected = path.join(fs.realpathSync.native(root), desktop.name, binary + '.exe');
+        real = fs.realpathSync.native(command);
+        const expected = path.join(fs.realpathSync.native(root), desktop.name, binary + '.exe');
         if (real.toLowerCase() !== expected.toLowerCase()) continue;
       } catch { continue; }
       if (id === 'qoder-desktop') {
@@ -172,7 +174,6 @@ export function detectAdditionalClient(id: string, ctx: ClientPathContext, macOp
         if (product?.name !== 'Trae CN' || product?.region !== 'CN') continue;
       } else if (id === 'copilot-app' && !regular(path.join(folder, 'copilot-sdk', 'index.js'))) continue;
       else if (id === 'cherry-studio' && !regular(path.join(folder, 'resources', 'app.asar'))) continue;
-      const real = fs.realpathSync.native(command);
       return { installed: true, configured: false, command: real, evidence: [real] };
     }
   }
