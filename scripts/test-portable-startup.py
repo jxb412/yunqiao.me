@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
 import tempfile
@@ -31,6 +31,32 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('packaged_helpers', ROOT / 'scripts/test-packaged.py')
 HELPERS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HELPERS)
+
+
+def windows_path_identity(path):
+    """Compare filesystem paths without changing the path used for Windows I/O."""
+    name = str(PureWindowsPath(path))
+    prefix = '\\\\?\\'
+    if name.lower().startswith(prefix + 'unc\\'):
+        name = '\\\\' + name[8:]
+    elif name.startswith(prefix) and name[5:7] == ':\\':
+        name = name[4:]
+    return PureWindowsPath(name)
+
+
+def check_extraction_path_aliases():
+    for ordinary, extended in [
+        (r'C:\Temp With Spaces', r'\\?\c:\TEMP WITH SPACES'),
+        (r'\\server\Share Name\Temp', r'\\?\uNc\SERVER\SHARE NAME\TEMP'),
+    ]:
+        root = PureWindowsPath(ordinary)
+        alias = PureWindowsPath(extended)
+        seen = {windows_path_identity(directory / launch / 'app')
+                for directory, launch in [(root, 'first'), (root, 'second'), (alias, 'FIRST')]}
+        assert len(seen) == 2 and windows_path_identity(alias / 'SECOND' / 'app') in seen
+        assert all(key.is_relative_to(windows_path_identity(root)) for key in seen)
+    assert windows_path_identity(r'C:\Temp\app') != windows_path_identity(r'D:\Temp\app')
+    assert windows_path_identity(r'\\server\a\Temp\app') != windows_path_identity(r'\\server\b\Temp\app')
 
 
 class StartupInfo(ctypes.Structure):
@@ -169,7 +195,7 @@ class CleanupReadLock:
     """Hold only the verified fixture image, allowing reads/writes but not deletion."""
     def __init__(self, executable, temporary):
         executable = executable.resolve()
-        assert executable.is_file() and executable.is_relative_to(temporary.resolve())
+        assert executable.is_file() and windows_path_identity(executable).is_relative_to(windows_path_identity(temporary.resolve()))
         self.kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         self.kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
                                            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
@@ -265,7 +291,8 @@ class ExtractionWatcher:
                         executable = candidate / self.executable_name
                         if candidate.is_dir() and (candidate.name == 'app' or executable.is_file()):
                             with self.lock:
-                                record = self.seen.setdefault(str(candidate.resolve()), {'firstSeen': time.monotonic(), 'executableSeen': False})
+                                key = windows_path_identity(candidate.resolve())
+                                record = self.seen.setdefault(key, {'observedPath': str(candidate), 'firstSeen': time.monotonic(), 'executableSeen': False})
                                 record['executableSeen'] |= executable.is_file()
                     except OSError:
                         pass  # A losing portable launcher can remove its directory during enumeration.
@@ -301,6 +328,7 @@ def main():
     parser.add_argument('--timeout', type=float, default=150, help='Concurrent extraction/startup deadline in seconds')
     args = parser.parse_args()
     assert sys.platform == 'win32', 'This acceptance test requires native Windows'
+    check_extraction_path_aliases()
     executable, launcher = args.exe.resolve(), args.launcher.resolve()
     assert executable.is_file() and launcher.is_file(), 'Finish packaging both supplied artifacts first'
     asar = executable.parent / 'resources/app.asar'
@@ -385,12 +413,13 @@ def main():
             page.get_by_role('heading', name='连接你的 AI 客户端.', exact=True).wait_for(timeout=30000)
             report['firstVisibleSeconds'] = round(time.monotonic() - started, 3)
             state = invoke(page, 'state.get')
-            assert state['version'] == args.version and Path(state['dataDir']).resolve() == data.resolve(), state
+            assert state['version'] == args.version and windows_path_identity(Path(state['dataDir']).resolve()) == windows_path_identity(data.resolve()), state
             assert state['providers'] == [] and state['gateway']['running'] is False, state
             packaged = invoke(page, 'app.isDev')
             runtime_asar = Path(packaged['root']).resolve()
             runtime_dir = runtime_asar.parent.parent
-            assert packaged['dev'] is False and runtime_dir.is_relative_to(temporary), packaged
+            runtime_key = windows_path_identity(runtime_dir)
+            assert packaged['dev'] is False and runtime_key.is_relative_to(windows_path_identity(temporary.resolve())), packaged
             assert HELPERS.sha256(runtime_asar) == asar_hash, 'The portable runtime differs from the reference package'
             report['runtimeDirectory'] = str(runtime_dir)
             report['checks'].append('Real portable app launches from a TEMP path containing spaces and renders the verified ASAR')
@@ -407,8 +436,8 @@ def main():
             seen = watcher.records()
             assert len(seen) == 2, f'Concurrent launches must have two distinct extraction directories: {seen}'
             assert all(record['executableSeen'] for record in seen.values()), f'Both extracted executables must be observed: {seen}'
-            assert str(runtime_dir) in seen, 'Live runtime is missing from extraction observations'
-            other = next(Path(directory) for directory in seen if Path(directory) != runtime_dir)
+            assert runtime_key in seen, 'Live runtime is missing from extraction observations'
+            other = next(Path(record['observedPath']) for key, record in seen.items() if key != runtime_key)
             assert not other.exists(), f'Exited launcher left its extraction directory: {other}'
             assert runtime_dir.is_dir() and HELPERS.sha256(runtime_asar) == asar_hash, 'Exiting the duplicate damaged the live runtime'
             report['checks'].append('Concurrent launchers use distinct extraction directories; duplicate exits with code 0 and removes only its own files')
@@ -481,7 +510,7 @@ def main():
         watcher.stop.set()
         if watcher.thread.is_alive():
             watcher.thread.join(timeout=5)
-        report['extractionDirectories'] = watcher.records()
+        report['extractionDirectories'] = {str(key): record for key, record in watcher.records().items()}
         report['rendererErrors'] = errors
         if job:
             job.close()
