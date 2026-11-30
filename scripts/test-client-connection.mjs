@@ -111,6 +111,28 @@ try {
     }
     assert.equal(store.getProvider(decoy.id).apiKeys[0].key, 'MOCK-WRONG-PROVIDER');
   });
+  await check('the six client families reach the chosen upstream using their Chat Completions gateways', async () => {
+    const catalog = await fetch(deps.gatewayUrl() + '/v1/models', { headers: { Authorization: 'Bearer ' + secrets[1] } });
+    assert.equal(catalog.status, 200);
+    const idsInPicker = (await catalog.json()).data.map(entry => entry.id);
+    for (const expected of ['ok', providers['openai-chat'].id + '/ok', decoy.id + '/ok']) {
+      assert.equal(idsInPicker.filter(id => id === expected).length, 1, 'Missing or duplicated picker choice ' + expected);
+    }
+    const ids = ['copilot-app', 'copilot-cli', 'vscode-copilot', 'trae-cn', 'jetbrains-ai', 'qoder-desktop', 'cherry-studio', 'cline'];
+    for (const agentId of ids) {
+      const before = requests.length;
+      const result = await call({ target: 'local', agentId, providerId: providers['openai-chat'].id });
+      assert.equal(result.ok, true, `${agentId}: ${result.message}`);
+      assert.equal(result.protocol, 'openai-chat');
+      assert.equal(requests.length, before + 1);
+      const request = requests.at(-1);
+      assert.equal(request.path, '/v1/chat/completions');
+      assert.equal(request.model, 'ok');
+      assert.equal(request.headers.authorization, `Bearer ${secrets[0]}`);
+      assertPrivate(result);
+    }
+  });
+
   await check('local native Gemini requests safely encode qualified and namespaced model IDs', async () => {
     for (const model of ['org/model:1', '通义千问-最新版', 'claude-opus-4.6 [1m]']) {
       for (const target of ['upstream', 'local']) {

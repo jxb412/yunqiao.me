@@ -274,6 +274,8 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
         </details>}
         {preview.warnings?.map((w: string, i: number) => <div className="notice warning" key={i}>{w}</div>)}
         {agent.supportNote && <p className="muted">{agent.supportNote}</p>}
+        {!state.detected[agent.id]?.installed && agent.downloads?.current?.startsWith('https://') &&
+          <a href={agent.downloads.current} target="_blank" rel="noreferrer">官方安装入口 ↗</a>}
         {preview.files?.map((f: any) => <details className="config-preview" key={f.path} open><summary>{f.existed ? '修改' : '新建'} · {f.path}</summary><div className="preview-columns"><div><label>当前配置</label><pre>{f.before || '此文件尚不存在'}</pre></div><div><label>应用后</label><pre>{f.after}</pre></div></div></details>)}
         {support === 'manual' && <ManualClientGuide agent={agent} preview={preview} selection={payload} platform={state.platform} modelContextWindow={provider?.models.find(m => m.id === chosenModel)?.contextWindow} />}
         {support === 'automatic' && <div className="notice"><Ico name="shield" size={17} /><span>应用前自动备份原配置。{preview.requiresRestart ? '完成后请重启客户端。' : '配置生效方式以客户端为准。'}</span></div>}

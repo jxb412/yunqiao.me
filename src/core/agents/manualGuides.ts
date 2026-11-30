@@ -1,6 +1,8 @@
 /** Copy-only recipes. These never inspect or write a client's configuration. */
+import { manualChatClients } from './manualChatClients.js';
+
 export const MANUAL_TOKEN_PLACEHOLDER = 'YOUR_YUNQIAO_GATEWAY_TOKEN';
-export type ManualGuideVariant = 'workbuddy' | 'codebuddy-cli' | 'codebuddy-ide' | 'opencode-v1' | 'opencode-v2';
+export type ManualGuideVariant = 'workbuddy' | 'codebuddy-cli' | 'codebuddy-ide' | 'opencode-v1' | 'opencode-v2' | 'cline-extension' | 'cline-cli';
 export interface ManualGuideInput {
   agentId: string;
   protocol: string;
@@ -32,6 +34,10 @@ export function manualGuideVariants(agentId: string): Array<{ value: ManualGuide
   if (agentId === 'opencode') return [
     { value: 'opencode-v1', label: 'OpenCode V1 · provider 格式' },
     { value: 'opencode-v2', label: 'OpenCode V2 · providers 格式' },
+  ];
+  if (agentId === 'cline') return [
+    { value: 'cline-extension', label: 'Cline 编辑器扩展' },
+    { value: 'cline-cli', label: 'Cline CLI' },
   ];
   return [];
 }
@@ -70,7 +76,15 @@ export function buildManualGuide(input: ManualGuideInput, apiKey = MANUAL_TOKEN_
     fields: [{ id: 'baseUrl', label: 'API 基础地址', value: baseUrl }, { id: 'model', label: '模型 ID', value: model }, { id: 'apiKey', label: 'API Key / 访问令牌', value: apiKey }],
     steps: [], notices: ['保留模型 ID 的完整前缀，它用于将请求交给所选供应商。使用期间请保持云桥与本地网关运行。'], docs: [],
   };
-  if (input.agentId === 'workbuddy') {
+  const chatClient = manualChatClients.get(variant === 'cline-cli' ? variant : input.agentId);
+  if (chatClient) {
+    guide.title = chatClient.title;
+    guide.steps = [...chatClient.steps];
+    guide.docs = [...chatClient.docs];
+    if (chatClient.notice) guide.notices.push(chatClient.notice);
+    if (chatClient.command) guide.command = { ...chatClient.command };
+    if (chatClient.fullEndpoint) guide.fields[0] = { id: 'endpoint', label: '完整接口 URL', value: manualChatEndpoint(baseUrl) };
+  } else if (input.agentId === 'workbuddy') {
     const endpoint = manualChatEndpoint(baseUrl);
     guide.fields[0] = { id: 'endpoint', label: '完整接口 URL', value: endpoint };
     if (variant === 'workbuddy') {

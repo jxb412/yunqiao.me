@@ -202,6 +202,7 @@ export interface AgentCatalogItem {
   launchHint: string;
   support?: 'automatic' | 'manual' | 'unsupported';
   category?: 'cli' | 'desktop' | 'service';
+  manualLaunch?: boolean;
   supportNote?: string;
   docsUrl?: string;
   downloads?: { win?: string; winAlt?: string; mac?: string; linux?: string; current?: string; alt?: string; storeHint?: boolean; note?: string };

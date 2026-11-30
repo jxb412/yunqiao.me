@@ -49,6 +49,19 @@ try {
       const other = fixture({ platform }); assert.equal((await other.describeClientLifecycle({ agentId: 'claude-desktop' })).supported, false); assert.equal((await other.restartClient({ agentId: 'claude-desktop' })).operation, 'unsupported'); assert.equal(other.state.resolved, 0);
     }
   });
+  await check('Editor integrations always stay in their existing IDE; the standalone Copilot CLI uses a new terminal', async () => {
+    for (const platform of ['win32', 'darwin']) {
+      const f = fixture({ platform });
+      for (const agentId of ['vscode-copilot', 'jetbrains-ai', 'cline']) {
+        const status = await f.describeClientLifecycle({ agentId });
+        assert.equal(status.installed, true); assert.equal(status.supported, false);
+        assert.equal((await f.restartClient({ agentId })).operation, 'unsupported');
+      }
+      assert.equal(f.state.resolved, 0); assert.equal(f.state.starts.length, 0); assert.equal(f.state.closes.length, 0);
+      assert.equal((await f.restartClient({ agentId: 'copilot-cli' })).operation, 'opened-terminal');
+      assert.equal(f.state.terminals.length, 1);
+    }
+  });
   await check('Missing clients and changed executable identities stop before process operations', async () => {
     const missing = fixture({ resolveTarget: async () => null }); assert.equal((await missing.describeClientLifecycle({ agentId: 'claude-desktop' })).installed, false); assert.equal((await missing.restartClient({ agentId: 'claude-desktop' })).ok, false); assert.equal(missing.state.starts.length, 0);
     const changed = fixture({ validateTarget: () => false }); assert.match((await changed.restartClient({ agentId: 'claude-desktop' })).message, /程序已变化/); assert.equal(changed.state.closes.length, 0);
