@@ -212,8 +212,20 @@ def run(root, preview):
             write_json(pending_path, pending)
         result = command([sys.executable, str(SCRIPTS / 'nightly_release.py'), 'publish', '--sha',
                           pending['sha'], '--version', pending['version'], '--state-dir', str(root)],
-                         path, env=release_env(root), timeout=4 * 3600)
+                         path, env=release_env(root), timeout=4 * 3600, allow_pending=True)
         outcome = json.loads(result.splitlines()[-1])
+        if outcome.get('status') == 'failed':
+            record('failed', release=outcome)
+            return 1
+        if outcome.get('status') == 'needs_review':
+            # Preserve enough state to resume this exact publication manually.
+            # An exhausted CI rerun must not hold up future upstream reviews.
+            review_file = root / 'needs-review' / (pending['sha'] + '.json')
+            write_json(review_file, dict(pending=pending, release=outcome))
+            record('needs_review', release=outcome)
+            write_json(root / 'cursor.json', {'until': pending['until']})
+            pending_path.unlink()
+            return 2
         if outcome.get('status') not in ('published', 'superseded'):
             raise ValueError('Unrecognized publication result')
         record(outcome['status'], release=outcome)

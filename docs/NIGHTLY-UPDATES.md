@@ -5,7 +5,8 @@ Windows 任务计划程序中的 `YunQiao-Nightly-Upstream` 每天北京时间 2
 1. 读取 cc-switch、CodexPlusPlus 和 magpie 的正式发布、默认分支提交、Issues 和评论。启用 Discussions 的仓库还会读取主题、评论及回复。每类记录保留数量、链接和最多五条跨时段样本。
 2. 将有来源的反馈与云桥公开源码对照，在独立检出目录提出模型、协议或界面等受支持范围内的小改进。没有合适的改动就只生成报告。源码选择和修改基于可核对的上游链接，模型调用按本机模型服务的计费方式结算。
 3. 有改动时创建夜间分支和 PR，并准备下一个补丁版本。Windows、Apple Silicon 和 Intel Mac 的 PR 检查全部通过，同一提交才可进入 `main`。检查失败的候选保留 PR 和原因。
-4. 等待该提交在 `main` 上正式构建，核对各平台安装包的来源、文件大小及 SHA256，再发布到 GitHub 和官网。下载页通过已有的五分钟定时任务跟随正式更新接口。中途未完成的发布会在后续运行重试。
+4. 等待该提交在 `main` 上正式构建，核对各平台安装包的来源、文件大小及 SHA256，再发布到 GitHub 和官网。下载页通过已有的五分钟定时任务跟随正式更新接口。
+5. 正式构建首次失败、超时或取消时，任务会请求 GitHub 重跑该次构建的失败作业一次。若重跑仍失败，报告记录 `needs_review`、构建链接和尝试次数，本地 `needs-review` 目录保留该提交的发布记录。后续晚间任务继续检查新的上游反馈。遇到可恢复的发布故障时，报告记录失败阶段，任务保留 `pending.json` 供下次续跑。
 
 本机的研究报告在 `%LOCALAPPDATA%\YunQiaoNightly\reports`，各平台构建和测试结果可在 GitHub Actions 查看。发布进行中时，其进度记录在同目录下的 `pending.json`。官网发布凭据使用 Windows 当前用户加密保存在项目外。[软件下载页](https://www.yunqiao.me/downloads) · [GitHub Actions](https://github.com/jxb412/yunqiao.me/actions)
 

@@ -88,6 +88,62 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'provenance mismatch'):
                 release.collect(self.path, 7, windows, SHA, VERSION)
 
+    def build_run(self, attempt=1, conclusion='failure'):
+        return dict(id=7, run_attempt=attempt, head_branch='main', event='push', head_sha=SHA,
+                    path=release.WORKFLOW, head_repository={'full_name': release.REPO},
+                    status='completed', conclusion=conclusion)
+
+    def test_exact_failed_push_reruns_once_and_reuses_other_successful_jobs(self):
+        failed = self.build_run()
+        jobs = [dict(name=job, run_attempt=1, status='completed',
+                     conclusion='failure' if job == 'Windows' else 'success',
+                     started_at='01', completed_at='02') for job, _, _ in release.PLATFORMS.values()]
+        jobs.append(dict(name='Windows', run_attempt=2, status='completed', conclusion='success',
+                         started_at='03', completed_at='04'))
+        progress = {}
+        calls = [{'workflow_runs': [failed]}, failed, self.build_run(2, 'success'), {'jobs': jobs}]
+        with patch.object(release, 'api', side_effect=calls), patch.object(release, 'gh') as gh, \
+             patch.object(release.time, 'sleep'):
+            run, windows = release.wait_build(SHA, self.path, 120, progress)
+        self.assertEqual(run, 7)
+        self.assertEqual(progress['attempt'], 2)
+        self.assertEqual(windows['yunqiao-windows'], ('03', '04'))
+        self.assertEqual(windows['yunqiao-macos-arm64'], ('01', '02'))
+        gh.assert_called_once_with('api', '--method', 'POST', release.API + '/actions/runs/7/rerun-failed-jobs')
+
+    def test_persistently_failed_build_is_held_for_review_without_another_rerun(self):
+        failed = self.build_run(2)
+        with patch.object(release, 'api', return_value={'workflow_runs': [failed]}), patch.object(release, 'gh') as gh:
+            with self.assertRaises(release.BuildNeedsReview) as raised:
+                release.wait_build(SHA, self.path, 0, {})
+        gh.assert_not_called()
+        outcome = release.publication_failure(raised.exception, {'stage': 'main_build'})
+        self.assertEqual(outcome, dict(status='needs_review', reason='main_build_unsuccessful', build=7,
+                                       attempt=2, stage='main_build', url=release.GITHUB + '/actions/runs/7'))
+
+    def test_interrupted_rerun_request_preserves_deduplication_after_restart(self):
+        failed = self.build_run()
+        with patch.object(release.time, 'time', return_value=100), patch.object(release, 'gh', side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                release.retry_failed_build(self.path, failed)
+        with patch.object(release.time, 'time', return_value=500), patch.object(release, 'api', return_value=failed), \
+             patch.object(release, 'gh') as gh:
+            with self.assertRaises(release.BuildNeedsReview) as raised:
+                release.wait_build(SHA, self.path, 0, {})
+        self.assertEqual(raised.exception.reason, 'main_build_rerun_unconfirmed')
+        gh.assert_not_called()
+
+    def test_unrelated_workflow_is_never_rerun_and_raw_errors_are_not_reported(self):
+        other = dict(self.build_run(), head_branch='feature')
+        with patch.object(release, 'api', return_value={'workflow_runs': [other]}), patch.object(release, 'gh') as gh:
+            with self.assertRaisesRegex(ValueError, 'provenance mismatch'):
+                release.wait_build(SHA, self.path, 0, {})
+        gh.assert_not_called()
+        report = release.publication_failure(OSError('private remote setting'), {'stage': 'official_mirror_upload'})
+        self.assertEqual(report, dict(status='failed', stage='official_mirror_upload', reason='connection_or_io_error'))
+        report = release.publication_failure(RuntimeError('gh api failed (exit 1, HTTP 403)'), {'stage': 'main_build'})
+        self.assertEqual(report['http_status'], 403)
+
     def test_draft_recovery_only_deletes_empty_starter(self):
         record = {'file': 'package', 'sha256': 'b' * 64, 'bytes': 4}
         asset = {'id': 77, 'name': 'package', 'state': 'starter', 'size': 0}
