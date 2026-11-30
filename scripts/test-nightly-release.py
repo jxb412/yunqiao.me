@@ -3,10 +3,14 @@ from contextlib import redirect_stdout
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 import zipfile
@@ -153,7 +157,7 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release, 'tag_commit', return_value=SHA), patch.object(release, 'find_release', return_value=draft), \
              patch.object(release, 'api', side_effect=[{**draft, 'assets': []}, {**draft, 'assets': [ready]}]), \
              patch.object(release, 'gh') as gh:
-            release.stage_github(self.path, self.path, 'note', [record], SHA, VERSION)
+            release.stage_github(self.path, self.path, 'note', [record], SHA, VERSION, MagicMock())
             self.assertEqual(gh.call_args_list[0].args[-1], release.API + '/releases/assets/77')
             self.assertEqual(gh.call_args_list[1].args[:2], ('release', 'upload'))
         for details in [{'draft': False}, {'body': 'unrelated'},
@@ -161,7 +165,7 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(details=details), patch.object(release, 'tag_commit', return_value=SHA), \
                  patch.object(release, 'find_release', return_value={**draft, **details}), patch.object(release, 'gh') as gh:
                 with self.assertRaises(ValueError):
-                    release.stage_github(self.path, self.path, 'note', [record], SHA, VERSION)
+                    release.stage_github(self.path, self.path, 'note', [record], SHA, VERSION, MagicMock())
                 gh.assert_not_called()
 
     def test_downgrade_skips_mutation(self):
@@ -174,8 +178,89 @@ class ReleaseTests(unittest.TestCase):
         manifest = {'version': VERSION, 'commit': 'b' * 40}
         with patch.object(release, 'existing_manifest', return_value=manifest), patch.object(release.mirror, 'upload_files') as upload:
             with self.assertRaisesRegex(ValueError, 'different build'):
-                release.mirror_release(MagicMock(), '/site', self.path, [], SHA, VERSION)
+                release.mirror_release(MagicMock(), '/site', self.path, [], SHA, VERSION, MagicMock())
             upload.assert_not_called()
+
+    def lock_client(self, replies):
+        client = MagicMock()
+        stdin, stdout, stderr = MagicMock(), MagicMock(), MagicMock()
+        stdout.channel.closed = False
+        stdout.readline.side_effect = replies
+        client.exec_command.return_value = (stdin, stdout, stderr)
+        return client, stdout.channel
+
+    def test_official_lock_heartbeats_during_idle_and_acknowledges_unlock(self):
+        heartbeat = threading.Event()
+        replies = iter(['locked\n', 'held\n'])
+        client, channel = self.lock_client(None)
+        def reply():
+            if channel.sendall.call_args and channel.sendall.call_args.args[0] == b'X':
+                return 'released\n'
+            value = next(replies, 'held\n')
+            if value == 'held\n':
+                heartbeat.set()
+            return value
+        client.exec_command.return_value[1].readline.side_effect = reply
+        with patch.object(release, 'LOCK_HEARTBEAT', 0.01), release.official_lock(client, '/site'):
+            self.assertTrue(heartbeat.wait(2))
+        self.assertEqual(channel.sendall.call_args.args, (b'X',))
+        channel.shutdown_write.assert_called_once()
+        channel.close.assert_called_once()
+        client.close.assert_not_called()
+
+    def test_remote_lock_contention_or_channel_loss_stops_publication(self):
+        client, channel = self.lock_client(['busy\n'])
+        with self.assertRaises(release.PublicationLockBusy), release.official_lock(client, '/site'):
+            self.fail('Concurrent publisher entered the critical section')
+        channel.sendall.assert_not_called()
+        client, channel = self.lock_client(['locked\n', TimeoutError('unavailable')])
+        with self.assertRaises(release.PublicationLockLost), release.official_lock(client, '/site') as confirm:
+            confirm()
+            self.fail('Publisher continued after losing the remote lock')
+        client.close.assert_called_once()
+        self.assertEqual(channel.sendall.call_count, 1)
+
+    def test_github_upload_must_hold_current_lease(self):
+        draft = dict(id=22, tag_name='v' + VERSION, prerelease=False, draft=True, assets=[],
+                     target_commitish=SHA, body=f'<!-- yunqiao-nightly-release {SHA} -->')
+        with patch.object(release, 'find_release', return_value=draft), patch.object(release, 'tag_commit', return_value=SHA), \
+             patch.object(release, 'gh') as gh:
+            with self.assertRaises(release.PublicationLockLost):
+                release.stage_github(self.path, self.path, 'note', [{'file': 'package'}], SHA, VERSION,
+                                     MagicMock(side_effect=release.PublicationLockLost))
+        gh.assert_not_called()
+
+    @unittest.skipIf(os.name != 'posix', 'The official SSH host uses a POSIX directory flock')
+    def test_server_releases_kernel_lock_on_disconnect_timeout_and_explicit_release(self):
+        import fcntl
+        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        for mode in ('eof', 'idle', 'release'):
+            with self.subTest(mode=mode):
+                p = subprocess.Popen([sys.executable, '-u', '-c', release.LOCK_SERVER, str(self.path), '0.5'],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                try:
+                    self.assertEqual(p.stdout.readline().strip(), 'locked')
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    p.stdin.write('P')
+                    p.stdin.flush()
+                    self.assertEqual(p.stdout.readline().strip(), 'held')
+                    if mode == 'eof':
+                        p.stdin.close()
+                    if mode == 'release':
+                        p.stdin.write('X')
+                        p.stdin.flush()
+                    self.assertEqual(p.wait(timeout=3), 0)
+                    self.assertEqual(p.stdout.read().strip(), 'released')
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                    p.stdin.close()
+                    p.stdout.close()
 
     def test_new_mirror_package_never_replaces_concurrent_upload(self):
         client = MagicMock()

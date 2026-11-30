@@ -2,7 +2,7 @@
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
@@ -353,7 +354,7 @@ def check_assets(release, records, allow_missing=False):
     return missing
 
 
-def stage_github(state, payload, notes, records, sha, version):
+def stage_github(state, payload, notes, records, sha, version, confirm_lock):
     tag = 'v' + version
     marker = f'<!-- yunqiao-nightly-release {sha} -->'
     release = find_release(tag)
@@ -363,11 +364,13 @@ def stage_github(state, payload, notes, records, sha, version):
     target = tag_commit(tag)
     require(target is None or target == sha, 'Tag already belongs to a different commit')
     if target is None:
+        confirm_lock()
         gh('api', '--method', 'POST', API + '/git/refs', '-f', f'ref=refs/tags/{tag}', '-f', f'sha={sha}')
     require(tag_commit(tag) == sha, 'Tag verification failed')
     if release is None:
         body = state / 'github-notes.md'
         replace_file(body, (notes.rstrip() + '\n\n' + marker + '\n').encode('utf-8'))
+        confirm_lock()
         gh('release', 'create', tag, '--repo', REPO, '--verify-tag', '--draft', '--target', sha,
            '--title', f'云桥 AI {version}', '--notes-file', str(body))
         release = find_release(tag)
@@ -380,11 +383,13 @@ def stage_github(state, payload, notes, records, sha, version):
         starters = [a for a in release['assets'] if a['name'] in names and a.get('state') == 'starter' and a['size'] == 0]
         for asset in starters:
             # GitHub can leave this empty placeholder after a failed asset upload.
+            confirm_lock()
             gh('api', '--method', 'DELETE', f"{API}/releases/assets/{int(asset['id'])}")
         if starters:
             release = api(f"releases/{release['id']}")
     missing = check_assets(release, records, allow_missing=release['draft'])
     for name in missing:
+        confirm_lock()
         gh('release', 'upload', tag, str(payload / name), '--repo', REPO, timeout=1200)
     release = api(f"releases/{release['id']}")
     check_assets(release, records)
@@ -409,19 +414,94 @@ def find_release(tag):
     return release
 
 
+# A single process owns the same directory flock as earlier publishers. A
+# renewable deadline also covers TCP black holes where sshd never delivers EOF.
+LOCK_SERVER = """import fcntl, os, select, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print('busy', flush=True)
+    sys.exit(1)
+print('locked', flush=True)
+while select.select([0], [], [], float(sys.argv[2]))[0]:
+    request = os.read(0, 1)
+    if request != b'P':
+        break
+    print('held', flush=True)
+os.close(fd)
+print('released', flush=True)
+"""
+LOCK_HEARTBEAT = 10
+LOCK_IO_TIMEOUT = 15
+LOCK_EXPIRY = 90
+
+
+class PublicationLockBusy(RuntimeError):
+    pass
+
+
+class PublicationLockLost(RuntimeError):
+    pass
+
+
 @contextmanager
 def official_lock(client, root):
-    # Keep the remote kernel lock for the SSH connection lifetime, including cross-host publishers.
-    lock_path = root + '/releases'
-    command = 'flock -xn -- ' + shlex.quote(lock_path) + " sh -c 'echo locked; cat >/dev/null'"
-    stdin, stdout, stderr = client.exec_command(command, timeout=30)
+    command = shlex.join(['exec', 'python3', '-u', '-c', LOCK_SERVER, root + '/releases', str(LOCK_EXPIRY)])
+    stdin, stdout, stderr = client.exec_command(command, timeout=LOCK_IO_TIMEOUT)
+    channel = stdout.channel
+    stop, lost, io_lock = threading.Event(), threading.Event(), threading.Lock()
+
+    def confirm():
+        with io_lock:
+            try:
+                if lost.is_set() or channel.closed:
+                    raise PublicationLockLost()
+                channel.sendall(b'P')
+                if stdout.readline().strip() != 'held':
+                    raise PublicationLockLost()
+            except Exception:
+                lost.set()
+                with suppress(Exception):
+                    channel.close()
+                with suppress(Exception):
+                    client.close()
+                raise PublicationLockLost('Official publication lock was lost') from None
+
+    def heartbeat():
+        while not stop.wait(LOCK_HEARTBEAT):
+            try:
+                confirm()
+            except PublicationLockLost:
+                return
+
+    worker = None
+    acquired = False
     try:
-        require(stdout.readline().strip() == 'locked', 'Another official release is publishing')
-        yield
+        response = stdout.readline().strip()
+        if response == 'busy':
+            raise PublicationLockBusy('Another official release is publishing')
+        require(response == 'locked', 'Could not acquire official publication lock')
+        acquired = True
+        worker = threading.Thread(target=heartbeat, daemon=True)
+        worker.start()
+        yield confirm
+        confirm()
     finally:
-        stdin.close()
-        stdout.channel.close()
-        stderr.close()
+        stop.set()
+        if worker is not None:
+            worker.join(2 * LOCK_IO_TIMEOUT + 1)
+        try:
+            if acquired and not lost.is_set() and not channel.closed:
+                channel.sendall(b'X')
+                channel.shutdown_write()
+                # Acknowledge only after closing the descriptor on the server.
+                if stdout.readline().strip() != 'released':
+                    raise PublicationLockLost('Official publication lock release was unconfirmed')
+        finally:
+            for stream in (channel, stdin, stdout, stderr):
+                with suppress(Exception):
+                    stream.close()
 
 
 def existing_manifest(client, directory):
@@ -435,7 +515,7 @@ def existing_manifest(client, directory):
     return json.loads(raw)
 
 
-def mirror_release(client, root, payload, records, sha, version):
+def mirror_release(client, root, payload, records, sha, version, confirm_lock):
     dest = root + '/releases'
     manifest = existing_manifest(client, dest)
     if manifest is not None:
@@ -447,8 +527,8 @@ def mirror_release(client, root, payload, records, sha, version):
     packages = [r for r in records if r['file'].startswith('YunQiaoAI-')]
     shared = [r for r in records if r not in packages]
     # Only the two shared latest-version indexes are replaced; all versioned packages are immutable.
-    mirror.upload_files(client, payload, packages, dest)
-    mirror.upload_files(client, payload, shared, dest, replace_existing=True)
+    mirror.upload_files(client, payload, packages, dest, confirm_lock=confirm_lock)
+    mirror.upload_files(client, payload, shared, dest, replace_existing=True, confirm_lock=confirm_lock)
     for record in records:
         name = record['file']
         url = update.RELEASE_URL + name
@@ -531,26 +611,30 @@ def publish_locked(sha, version, state, timeout, progress):
     update_payload, sizes = update.prepare_release(payload, summary, package)
     progress['stage'] = 'official_mirror_preflight'
     root = web_root()
-    with connect() as client, official_lock(client, root):
+    with connect() as client, official_lock(client, root) as confirm_lock:
         newer = newer_public_version(version)
         if newer:
             return {'status': 'superseded', 'version': version, 'newer': newer}
         published_targets(update_payload)
         progress['stage'] = 'github_assets'
-        release = stage_github(state, payload, notes, records, sha, version)
+        confirm_lock()
+        release = stage_github(state, payload, notes, records, sha, version, confirm_lock)
         progress['stage'] = 'official_mirror_upload'
-        mirror_release(client, root, payload, records, sha, version)
+        confirm_lock()
+        mirror_release(client, root, payload, records, sha, version, confirm_lock)
         update.verify_public_files(update_payload, sizes)
         progress['stage'] = 'github_publication'
         if release['draft']:
             require(not newer_public_version(version), 'Another publisher has published a newer release')
             require(tag_commit('v' + version) == sha, 'Tag changed before publication')
+            confirm_lock()
             gh('api', '--method', 'PATCH', f"{API}/releases/{release['id']}", '-F', 'draft=false',
                '-f', 'make_latest=true')
         public_github(sha, version, records)
         progress['stage'] = 'official_update_metadata'
         if not published_targets(update_payload):
             program = update.publication_program(update_payload, sizes, root)
+            confirm_lock()
             result = json.loads(execute(client, 'runuser -u www -- /www/server/php/82/bin/php -r ' + shlex.quote(program)))
             require(result.get('ok') and result['version'] == version, 'Official metadata publication failed')
         require(published_targets(update_payload), 'Official update APIs have not published the verified release')
@@ -564,7 +648,11 @@ def publication_failure(error, progress):
     if isinstance(error, BuildNeedsReview):
         return dict(progress, status='needs_review', reason=error.reason, build=error.run_id,
                     attempt=error.attempt, url=f'{GITHUB}/actions/runs/{error.run_id}')
-    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+    if isinstance(error, PublicationLockBusy):
+        reason = 'publication_lock_busy'
+    elif isinstance(error, PublicationLockLost):
+        reason = 'publication_lock_lost'
+    elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         reason = 'timeout'
     elif isinstance(error, OSError):
         reason = 'connection_or_io_error'

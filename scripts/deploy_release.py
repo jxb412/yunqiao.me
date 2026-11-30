@@ -91,7 +91,7 @@ def same_file(observed, expected):
     return observed is not None and all(observed[key] == expected[key] for key in ('bytes', 'sha256'))
 
 
-def upload_files(client, release_dir, records, destination, replace_existing=False):
+def upload_files(client, release_dir, records, destination, replace_existing=False, confirm_lock=None):
     # Preflight every destination before uploading anything, including shared metadata files.
     observations = {}
     for record in records:
@@ -132,6 +132,8 @@ def upload_files(client, release_dir, records, destination, replace_existing=Fal
                     raise RuntimeError('Previous package backup verification failed: ' + name)
                 sftp.chmod(previous, 0o600)
             sftp.chmod(staged, 0o644)
+            if confirm_lock is not None:
+                confirm_lock()
             if observed is None:
                 sftp.rename(staged, target)  # Standard SFTP rename rejects a concurrently created target.
             else:
