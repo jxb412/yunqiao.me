@@ -27,6 +27,53 @@ check('ZCode desktop exposes its native Chat Completions fields and retains the 
   assert.equal(g.document, undefined);
   assert.equal(g.command, undefined);
 });
+check('Chat recipes match each client’s settings, URL semantics and model selection', () => {
+  const recipes = [
+    ['copilot-app', 'baseUrl', 'Model providers', 'Add provider', 'docs.github.com'],
+    ['vscode-copilot', 'endpoint', 'Custom Endpoint', 'chatLanguageModels.json', 'code.visualstudio.com'],
+    ['trae-cn', 'endpoint', '完整 URL', 'OpenAI Chat Completions', 'docs.trae.cn'],
+    ['jetbrains-ai', 'baseUrl', 'Providers & API keys', 'Test Connection', 'www.jetbrains.com'],
+    ['qoder-desktop', 'baseUrl', 'Validate and add model', 'Chat Completions API', 'docs.qoder.com'],
+    ['cherry-studio', 'baseUrl', '添加服务商', '获取模型列表', 'cherryai.com.cn'],
+    ['cline', 'baseUrl', 'OpenAI Compatible', 'API Provider', 'docs.cline.bot'],
+  ];
+  const baseUrl = 'http://127.0.0.1:3425/proxy/v1';
+  const model = 'fixture-provider/namespace/model-v2';
+  const parameters = { baseUrl: baseUrl + '/', model, apiKey: 'fixture-preview-value' };
+  for (const [id, field, setting, action, host] of recipes) {
+    for (const platform of ['win32', 'darwin']) {
+      const g = make(id, { parameters, platform });
+      assert.equal(g.protocolLabel, 'OpenAI Chat Completions');
+      assert.deepEqual(g.fields.map(f => [f.id, f.value]), [
+        [field, field === 'endpoint' ? baseUrl + '/chat/completions' : baseUrl], ['model', model], ['apiKey', placeholder],
+      ]);
+      for (const text of [setting, action, '发送一条消息验证']) assert(g.steps.join(' ').includes(text), `${id}: ${text}`);
+      assert(g.docs.some(doc => new URL(doc.url).hostname === host));
+      assert.equal(g.document, undefined);
+      assert.equal(g.command, undefined);
+      assert(!JSON.stringify(g).includes(parameters.apiKey));
+      const copied = make(id, { parameters, platform }, 'fixture-clipboard-token');
+      assert(manualGuideParameters(copied).includes('fixture-clipboard-token'));
+      assert(!JSON.stringify([copied.steps, copied.notices]).includes('fixture-clipboard-token'));
+    }
+    assert.throws(() => make(id, { protocol: 'openai-responses' }), /Chat Completions/);
+  }
+});
+check('Cline CLI uses a separate interactive recipe and never puts a credential in a shell command', () => {
+  assert.deepEqual(manualGuideVariants('cline').map(v => v.value), ['cline-extension', 'cline-cli']);
+  assert.equal(make('cline').title, make('cline', { variant: 'cline-extension' }).title);
+  const extra = { variant: 'cline-cli', parameters: { ...base.parameters, apiKey: 'fixture-preview-value' } };
+  for (const token of [undefined, 'fixture-clipboard-token']) {
+    const g = make('cline', extra, token);
+    assert.equal(g.command.content, 'cline auth');
+    assert.deepEqual(g.fields.map(f => f.value), [base.parameters.baseUrl, base.parameters.model, token ?? placeholder]);
+    assert(g.steps.some(step => step.includes('API Key 输入提示')));
+    assert(g.steps.some(step => step.includes('发送一条消息验证')));
+    assert(g.docs.some(doc => doc.url === 'https://docs.cline.bot/cli/cli-reference'));
+    assert(!JSON.stringify(g).includes(extra.parameters.apiKey));
+  }
+  assert.throws(() => make('copilot-app', { variant: 'cline-cli' }), /版本不匹配/);
+});
 check('CodeBuddy variants preserve exact model routing, paths, and optional capabilities', () => {
   for (const variant of ['codebuddy-cli', 'codebuddy-ide']) {
     const g = make('workbuddy', { variant }), config = JSON.parse(g.document.content);

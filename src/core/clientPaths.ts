@@ -7,7 +7,7 @@ export interface ClientPathContext {
   isolated?: boolean;
 }
 
-function environmentValue(ctx: ClientPathContext, name: string): string | undefined {
+export function environmentValue(ctx: ClientPathContext, name: string): string | undefined {
   if (ctx.environment[name] !== undefined || ctx.platform !== 'win32') return ctx.environment[name];
   // Windows worker_threads receive a case-sensitive copy of process.env.
   // Preserve the OS lookup semantics for common names such as Path.

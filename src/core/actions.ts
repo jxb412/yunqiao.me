@@ -137,6 +137,14 @@ async function saveSettingsAndRestart(deps: ActionDeps, payload: any) {
 const store = (q: string) => 'ms-windows-store://search/?query=' + encodeURIComponent(q);
 
 const AGENT_DOWNLOADS: Record<string, { win?: string; winAlt?: string; mac?: string; linux?: string; note?: string }> = {
+  'copilot-app': { win: 'https://github.com/github/app', mac: 'https://github.com/github/app' },
+  'copilot-cli': { win: 'https://github.com/github/copilot-cli', mac: 'https://github.com/github/copilot-cli' },
+  'vscode-copilot': { win: 'https://marketplace.visualstudio.com/items?itemName=GitHub.copilot-chat', mac: 'https://marketplace.visualstudio.com/items?itemName=GitHub.copilot-chat' },
+  'trae-cn': { win: 'https://www.trae.cn/ide/download', mac: 'https://www.trae.cn/ide/download' },
+  'jetbrains-ai': { win: 'https://plugins.jetbrains.com/plugin/22282-jetbrains-ai-assistant', mac: 'https://plugins.jetbrains.com/plugin/22282-jetbrains-ai-assistant' },
+  'qoder-desktop': { win: 'https://docs.qoder.com/qoder/install-windows', mac: 'https://docs.qoder.com/qoder/install-macos' },
+  'cherry-studio': { win: 'https://github.com/CherryHQ/cherry-studio/releases/latest', mac: 'https://github.com/CherryHQ/cherry-studio/releases/latest' },
+  'cline': { win: 'https://marketplace.visualstudio.com/items?itemName=saoudrizwan.claude-dev', mac: 'https://marketplace.visualstudio.com/items?itemName=saoudrizwan.claude-dev' },
   'claude-code': { win: store('Node.js LTS'), winAlt: 'https://docs.claude.com/en/docs/claude-code/setup', mac: 'https://docs.claude.com/en/docs/claude-code/setup', linux: 'https://docs.claude.com/en/docs/claude-code/setup', note: '需要 Node.js 18+，装完运行 claude 登录' },
   'claude-desktop': { win: store('Claude'), winAlt: 'https://claude.ai/download', mac: 'https://claude.ai/download', note: '官方桌面客户端' },
   'codex-cli': { win: store('Windows Terminal'), winAlt: 'https://github.com/openai/codex/releases', mac: 'https://github.com/openai/codex/releases', linux: 'https://github.com/openai/codex/releases', note: 'Codex CLI 与桌面版同源' },
@@ -158,7 +166,7 @@ function downloadsFor(id: string) {
     ...d,
     current: isWin ? d.win : process.platform === 'darwin' ? d.mac : d.linux,
     alt: isWin ? d.winAlt : undefined,
-    storeHint: isWin,
+    storeHint: isWin && !!d.win?.startsWith('ms-windows-store:'),
   };
 }
 function extractErr(text: string): string {
@@ -454,6 +462,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
           needsInstall: a.needsInstall,
           support: a.support,
           category: a.category,
+          manualLaunch: a.manualLaunch,
           supportNote: a.supportNote,
           docsUrl: a.docsUrl,
           configPath: a.configPaths()[0],

@@ -21,9 +21,9 @@ export function readText(file: string): string {
   if (stat.size > 4 * 1024 * 1024) throw new Error(`配置文件超过 4 MB，请手动检查：${file}`);
   return fs.readFileSync(file, 'utf8');
 }
-export function jsonObject(file: string): Record<string, any> {
-  const text = readText(file);
-  if (!text && !fs.existsSync(file)) return {};
+export function jsonObject(file: string, snapshot?: Pick<PlannedFile, 'before' | 'existed'>): Record<string, any> {
+  const text = snapshot?.before ?? readText(file);
+  if (!text && !(snapshot?.existed ?? fs.existsSync(file))) return {};
   try {
     const value = JSON.parse(text.replace(/^\uFEFF/, ''));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
@@ -467,12 +467,13 @@ export function patchEnv(src: string, values: Record<string, string>): string {
 export function redactConfig(text: string): string {
     const visit = (v: any, key = ''): any => {
       if (typeof v === 'string' && /key|token|secret|password|authorization|credential/i.test(key)) return v ? '••••••••' : '';
+      if (key.toLowerCase() === 'headers' && v && typeof v === 'object') return Object.fromEntries(Object.keys(v).map(name => [name, '••••••••']));
       if (Array.isArray(v)) return v.map(x => visit(x, key));
       if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, visit(x, k)]));
       return v;
     };
   try {
-    return JSON.stringify(visit(JSON.parse(text)), null, 2);
+    return JSON.stringify(visit(JSON.parse(text.replace(/^\uFEFF/, ''))), null, 2);
   } catch {
     try { return stringifyToml(visit(parseToml(text))); } catch { /* Legacy env snippets use the line fallback below. */ }
     return text.replace(/^(\s*[\w-]*(?:key|token|secret|password|authorization|credential)[\w-]*\s*=).*$/gim, '$1 "••••••••"');

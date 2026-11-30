@@ -242,7 +242,7 @@ export class GatewayServer {
 
     if (path === '/v1/models' && req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'application/json', ...CORS });
-      res.end(JSON.stringify(this.modelList()));
+      res.end(JSON.stringify(this.modelList(true)));
       return;
     }
 
@@ -473,22 +473,26 @@ export class GatewayServer {
     return null;
   }
 
-  private modelList(): any {
+  private modelList(includeProviderRoutes = false): any {
     const seen = new Set<string>();
     const data: any[] = [];
     for (const p of this.deps.store.listProviders()) {
       if (!p.enabled) continue;
       for (const m of p.models) {
-        if (seen.has(m.id)) continue;
-        seen.add(m.id);
-        data.push({
+        const entry = {
           id: m.id,
           object: 'model',
           created: Math.floor(Date.now() / 1000),
           owned_by: p.name,
           context_window: m.contextWindow,
           pricing: { input: m.inputPrice, output: m.outputPrice },
-        });
+        };
+        // Some clients can only select IDs returned by their provider's model picker.
+        for (const id of includeProviderRoutes ? [m.id, `${p.id}/${m.id}`] : [m.id]) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          data.push({ ...entry, id });
+        }
       }
     }
     for (const g of this.deps.store.listGroups()) {

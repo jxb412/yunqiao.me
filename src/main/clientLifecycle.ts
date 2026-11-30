@@ -4,6 +4,8 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { getAdapter, type AgentDetection } from '../core/agents/adapters.js';
+import { additionalDesktops, isEditorExtension } from '../core/manualClientDetection.js';
+import { copilotCliPaths } from '../core/agents/copilotCli.js';
 import { createMacClientLifecycle, MacLifecycleError } from './clientLifecycleMac.js';
 
 export type ClientKind = 'desktop' | 'cli' | 'service';
@@ -29,6 +31,11 @@ const clients: Record<string, { kind: ClientKind; name: string; binaries: string
   'claude-code': { kind: 'cli', name: 'Claude Code', binaries: ['claude'] },
   'codex-cli': { kind: 'cli', name: 'Codex CLI', binaries: ['codex'] },
   'gemini-cli': { kind: 'cli', name: 'Gemini CLI', binaries: ['gemini'] },
+  'copilot-cli': { kind: 'cli', name: 'GitHub Copilot CLI', binaries: ['copilot'] },
+  ...Object.fromEntries(Object.entries(additionalDesktops).map(([id, { name, binaries }]) => [id, { kind: 'desktop', name, binaries }])),
+  'vscode-copilot': { kind: 'desktop', name: 'VS Code GitHub Copilot', binaries: [] },
+  'jetbrains-ai': { kind: 'desktop', name: 'JetBrains AI Assistant', binaries: [] },
+  cline: { kind: 'desktop', name: 'Cline', binaries: [] },
   'qwen-code': { kind: 'cli', name: 'Qwen Code', binaries: ['qwen'] },
   'kimi-code': { kind: 'cli', name: 'Kimi Code', binaries: ['kimi'] },
   opencode: { kind: 'cli', name: 'OpenCode', binaries: ['opencode'] },
@@ -95,6 +102,7 @@ $ErrorActionPreference = 'Stop'
 try {
   if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { throw 'Terminal handles are redirected' }
   Set-Location -LiteralPath $inputData.workingDirectory
+  if ($inputData.copilotHome) { $env:COPILOT_HOME = $inputData.copilotHome; $env:COPILOT_PROVIDERS_CONFIG = $inputData.copilotProviders }
   if (!(Test-Path -LiteralPath $inputData.executable -PathType Leaf)) { throw 'Client executable is unavailable' }
   $reply = @{ nonce = $inputData.nonce; pid = $PID; ready = $true } | ConvertTo-Json -Compress
   [IO.File]::WriteAllText($inputData.reply, $reply, (New-Object Text.UTF8Encoding($false)))
@@ -113,7 +121,9 @@ async function openWindowsTerminal(target: ClientTarget, workingDirectory: strin
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'yunqiao-terminal-'));
   const reply = path.join(directory, 'ready.json'), nonce = randomBytes(24).toString('hex');
   try {
-    const source = input({ executable: target.executable, workingDirectory, reply, nonce }) + terminalReadyScript;
+    const isolated = process.env.AURORA_CLIENT_HOME;
+    const paths = target.agentId === 'copilot-cli' ? copilotCliPaths(isolated || os.homedir(), isolated ? {} : process.env) : undefined;
+    const source = input({ executable: target.executable, workingDirectory, reply, nonce, ...(paths ? { copilotHome: path.dirname(paths[1]), copilotProviders: paths[0] } : {}) }) + terminalReadyScript;
     let started: { pid?: number };
     try { started = await script(openTerminalScript, { shell: powershell(), command: encoded(source), workingDirectory }); }
     catch { throw new LifecycleError('Windows 未能打开交互终端，请从开始菜单打开终端后重试'); }
@@ -271,12 +281,14 @@ export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
   detect: agentId => getAdapter(agentId)?.detect() || { installed: false, configured: false },
   async resolveTarget(agentId, detected) {
     const definition = clients[agentId];
-    if (process.platform === 'darwin') return macLifecycle.resolveTarget(agentId, definition, detected);
+    const additional = Object.hasOwn(additionalDesktops, agentId);
+    if (isEditorExtension(agentId) || (additional && !detected.command)) return null;
+    if (process.platform === 'darwin') return macLifecycle.resolveTarget(agentId, additional ? { ...definition, binaries: [additionalDesktops[agentId].name], bundleId: additionalDesktops[agentId].bundleId } : definition, detected);
     let executable = detected.command, aumid: string | undefined;
     if (executable && (typeof executable !== 'string' || !path.win32.isAbsolute(executable) || /[\x00-\x1f]/.test(executable))) throw new LifecycleError('未找到可验证的客户端程序路径');
     const detectedFilename = executable ? path.basename(executable).toLowerCase() : '';
     if (executable && path.extname(executable).toLowerCase() === '.exe' && !definition.binaries.some(name => name.toLowerCase() + '.exe' === detectedFilename)) throw new LifecycleError('检测到的启动目标与此客户端不匹配，请检查安装路径');
-    if (definition.kind === 'desktop') {
+    if (definition.kind === 'desktop' && !additional) {
       const isolated = process.env.AURORA_CLIENT_HOME;
       const roots = (isolated ? [path.join(isolated, 'AppData', 'Local')] : [process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), process.env.ProgramFiles, process.env['ProgramFiles(x86)']]).filter(Boolean) as string[];
       const fallbacks = roots.flatMap(root => definition.binaries.flatMap(name => [path.join(root, name, `${name}.exe`), path.join(root, 'Programs', name, `${name}.exe`)]));
@@ -297,6 +309,7 @@ export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
     if (!definition.binaries.some(name => name.toLowerCase() === basename) || !(definition.kind === 'desktop' ? ['.exe'] : ['.exe', '.cmd', '.bat']).includes(extension)) throw new LifecycleError('检测到的启动目标与此客户端不匹配，请检查安装路径');
     if (aumid && !/^[A-Za-z0-9_.-]+![A-Za-z0-9_.-]+$/.test(aumid)) throw new LifecycleError('商店客户端的启动标识无效，请从开始菜单手动打开');
     const real = canonical(executable);
+    if (additional && normalized(real) !== normalized(executable)) throw new LifecycleError('桌面程序路径已变化，请重新检测后再打开');
     const realExtension = path.extname(real).toLowerCase(), realBasename = path.basename(real).slice(0, -realExtension.length).toLowerCase();
     if (!definition.binaries.some(name => name.toLowerCase() === realBasename) || !(definition.kind === 'desktop' ? ['.exe'] : ['.exe', '.cmd', '.bat']).includes(realExtension)) throw new LifecycleError('客户端链接的实际目标与此客户端不匹配，请检查安装路径');
     if (normalized(real) === normalized(canonical(process.execPath))) throw new LifecycleError('此路径是云桥自身程序，不能作为外部客户端重新启动');
@@ -351,6 +364,7 @@ export function createClientLifecycle(runtime: ClientLifecycleRuntime) {
   const flights = new Map<string, Promise<ClientLifecycleResult>>();
   async function describeClientLifecycle(payload: unknown): Promise<ClientLifecycleInfo> {
     const agentId = selected(payload), definition = clients[agentId], base = { ok: true as const, agentId, kind: definition.kind };
+    if (isEditorExtension(agentId)) return { ...base, installed: runtime.detect(agentId).installed, supported: false, message: '请在当前编辑器中打开扩展并选择模型。' };
     if (definition.kind === 'service') return { ...base, installed: false, supported: false, message: '这是模型 API 服务，无需重新启动本机程序' };
     if (!['win32', 'darwin'].includes(runtime.platform)) return { ...base, installed: runtime.detect(agentId).installed, supported: false, message: '此系统暂不支持自动重启，请保存工作后手动退出并打开客户端' };
     const detected = runtime.detect(agentId);
@@ -364,6 +378,7 @@ export function createClientLifecycle(runtime: ClientLifecycleRuntime) {
     if (existing) return existing;
     const run = (async (): Promise<ClientLifecycleResult> => {
       const result = (ok: boolean, operation: ClientLifecycleResult['operation'], message: string): ClientLifecycleResult => ({ ok, agentId, kind: definition.kind, operation, message });
+      if (isEditorExtension(agentId)) return result(false, 'unsupported', '请在当前编辑器中打开扩展并选择模型。');
       if (!['win32', 'darwin'].includes(runtime.platform) || definition.kind === 'service') return result(false, 'unsupported', definition.kind === 'service' ? '模型 API 服务无需重启本机程序' : '此系统暂不支持自动重启，请手动退出并打开客户端');
       try {
         const target = await runtime.resolveTarget(agentId, runtime.detect(agentId));

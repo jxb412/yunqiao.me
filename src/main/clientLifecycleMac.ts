@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { resolveMacApplication, type MacApplication } from '../core/desktopDetection.js';
+import { copilotCliPaths } from '../core/agents/copilotCli.js';
 import type { AgentDetection } from '../core/agents/adapters.js';
 import type { ClientKind, ClientProcess, ClientTarget } from './clientLifecycle.js';
 
@@ -18,7 +19,7 @@ export interface MacLifecycleHost {
   resolveApplication(candidate: string): MacApplication | null;
   run(executable: string, args: string[]): Promise<string>;
 }
-export interface MacClientDefinition { kind: ClientKind; name: string; binaries: string[] }
+export interface MacClientDefinition { kind: ClientKind; name: string; binaries: string[]; bundleId?: string }
 const inside = (root: string, candidate: string) => { const relative = path.relative(root, candidate); return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative)); };
 const safePath = (value: string) => path.isAbsolute(value) && !/[\u0000-\u001f\u007f]/.test(value);
 const ownRealpath = (file: string) => fs.realpathSync.native(file);
@@ -34,7 +35,7 @@ export function quotePosixArgument(value: string): string {
   if (/[\u0000-\u001f\u007f]/.test(value)) throw new MacLifecycleError('客户端路径包含不可用字符');
   return "'" + value.replace(/'/g, "'\"'\"'") + "'";
 }
-const TERMINAL_CONFIG_VARIABLES = new Set(['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'HOME']);
+const TERMINAL_CONFIG_VARIABLES = new Set(['CODEX_HOME', 'COPILOT_HOME', 'COPILOT_PROVIDERS_CONFIG', 'CLAUDE_CONFIG_DIR', 'HOME']);
 export function macTerminalCommand(executable: string, workingDirectory: string, configuration: Record<string, string | undefined> = {}): string {
   if (!safePath(executable) || !safePath(workingDirectory)) throw new MacLifecycleError('终端启动需要完整的客户端路径和工作目录');
   const variables: string[] = [], unset: string[] = [];
@@ -49,7 +50,7 @@ export function macTerminalCommand(executable: string, workingDirectory: string,
 
 export const nativeMacLifecycleHost: MacLifecycleHost = {
   home: () => os.homedir(), isolatedHome: () => process.env.AURORA_CLIENT_HOME,
-  configurationEnvironment: () => ({ CODEX_HOME: process.env.CODEX_HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR }),
+  configurationEnvironment: () => ({ CODEX_HOME: process.env.CODEX_HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, COPILOT_HOME: process.env.COPILOT_HOME, COPILOT_PROVIDERS_CONFIG: process.env.COPILOT_PROVIDERS_CONFIG }),
   ownExecutable: () => process.execPath, uid: () => process.getuid?.() ?? -1, pid: () => process.pid,
   terminalPath: () => ['/System/Applications/Utilities/Terminal.app', '/Applications/Utilities/Terminal.app'].find(file => fs.existsSync(file)),
   resolveApplication: candidate => resolveMacApplication(candidate),
@@ -183,6 +184,7 @@ export function createMacClientLifecycle(host: MacLifecycleHost = nativeMacLifec
       if (!application) continue;
       const bundleName = path.basename(application.bundlePath).replace(/\.app$/i, '');
       if (!definition.binaries.some(name => name.toLowerCase() === bundleName.toLowerCase())) throw new MacLifecycleError('检测到的应用包与此客户端不匹配，请选择正确的客户端');
+      if (definition.bundleId && application.bundleId !== definition.bundleId) throw new MacLifecycleError('应用包的 CFBundleIdentifier 与所选产品不匹配，请核对安装版本');
       if (!application.bundleId || !/^[A-Za-z0-9][A-Za-z0-9.-]{2,254}$/.test(application.bundleId)) throw new MacLifecycleError('应用包缺少有效的 CFBundleIdentifier，不能安全重启');
       if (application.executable === ownExecutable()) throw new MacLifecycleError('此应用包是云桥自身，不能作为外部客户端重新启动');
       if (isolated && !inside(ownRealpath(isolated), application.bundlePath)) throw new MacLifecycleError('客户端应用包指向隔离目录之外，已停止操作');
@@ -225,6 +227,11 @@ export function createMacClientLifecycle(host: MacLifecycleHost = nativeMacLifec
     // wrote the configuration. Bind only native directory overrides supported
     // by the adapters; never put API credentials or unrelated variables in shell history.
     if (target.agentId === 'codex-cli') configuration.CODEX_HOME = isolated ? path.join(isolated, '.codex') : environment.CODEX_HOME || path.join(host.home(), '.codex');
+    if (target.agentId === 'copilot-cli') {
+      const [registry, settings] = copilotCliPaths(isolated || host.home(), isolated ? {} : environment);
+      configuration.COPILOT_HOME = path.dirname(settings);
+      configuration.COPILOT_PROVIDERS_CONFIG = registry;
+    }
     if (target.agentId === 'claude-code') {
       const nativeHome = isolated || host.home(), selected = !isolated && environment.CLAUDE_CONFIG_DIR;
       // Setting CLAUDE_CONFIG_DIR changes the native global-file layout. The

@@ -27,7 +27,7 @@ export default function ClientRestart({ agent, onActiveChange, primary = false }
   useEffect(() => { onActiveChange?.(active); }, [active, onActiveChange]);
   useEffect(() => () => { onActiveChange?.(false); }, [onActiveChange]);
 
-  if (!window.aurora || !['desktop', 'cli'].includes(agent.category || '')) return null;
+  if (!window.aurora || agent.manualLaunch || !['desktop', 'cli'].includes(agent.category || '')) return null;
 
   async function check() {
     if (working.current) return;

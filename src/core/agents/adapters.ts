@@ -7,10 +7,12 @@ import { nowIso } from '../util.js';
 import { defaultAutoCompactTokenLimit, isValidContextWindow } from '../modelContext.js';
 import { detectCodingDesktop, clearDesktopDetectionCache, type CodingDesktopDetection } from '../desktopDetection.js';
 import { cliCandidates, desktopCandidates, type ClientPathContext } from '../clientPaths.js';
+import { detectAdditionalClient, isEditorExtension } from '../manualClientDetection.js';
 import { CLAUDE_DESKTOP_PROFILE, claudeDesktopConfigFiles, claudeDesktopRestorePaths, resolveClaudeDesktopConfig } from '../claudeDesktopPaths.js';
 import { readOfficialCodexIdentity, codexCoexistBaseUrl, CODEX_COEXIST_BASE_PATH } from '../gateway/coexist.js';
 import { codexHistoryBasePath } from '../gateway/historyRoute.js';
 import { nativeDirectParameters } from './directConnection.js';
+import { copilotCliPaths, copilotCliPlan } from './copilotCli.js';
 import { claudeDesktopModels, isClaudeDesktopModel } from './claudeDesktopModels.js';
 import { discoverHistoryProviderIds, detachManagedHistoryProviders, withHistoryProviderAliases, clearManagedHistoryTarget } from './historyProviders.js';
 import { isGatewayCatalogPath, readManagedGatewayModelCatalog } from './catalogStorage.js';
@@ -42,6 +44,7 @@ export interface ConnectPreview { ok: boolean; message: string; files: PlannedFi
 export interface AgentDetection { installed: boolean; configured: boolean; command?: string; configPath?: string; version?: string; productName?: string; supportsCodexConfig?: boolean; evidence?: string[]; detectionError?: string; detecting?: boolean; desktopDetails?: CodingDesktopDetection }
 export interface AgentAdapter {
   id: AgentId; name: string; vendor: string; description: string; needsInstall: boolean; protocol: string; hotSwitch: boolean;
+  manualLaunch?: boolean;
   support: 'automatic' | 'manual' | 'unsupported'; category: 'cli' | 'desktop' | 'service'; supportNote: string; docsUrl: string;
   configPaths(): string[];
   restorePaths?(backupPath?: string): string[];
@@ -133,9 +136,14 @@ type AdapterSpec = Pick<AgentAdapter, 'id' | 'name' | 'vendor' | 'description' |
 };
 function makeAdapter(spec: AdapterSpec): AgentAdapter {
   const adapter: AgentAdapter = {
-    ...spec, needsInstall: spec.category !== 'service', hotSwitch: false,
+    ...spec, needsInstall: spec.category !== 'service', hotSwitch: false, manualLaunch: isEditorExtension(spec.id),
     configPaths: spec.paths || (() => []), launchHint: () => spec.hint || `完全退出并重新启动 ${spec.name}`,
     detect() {
+      const additional = detectAdditionalClient(spec.id, pathContext());
+      if (additional) {
+        const paths = this.configPaths();
+        return { ...additional, configured: paths.some(file => fs.existsSync(file)), configPath: paths[0] };
+      }
       const command = spec.command ? cliPath(spec.command) : spec.desktop ? desktopPath(spec.desktop) : undefined;
       return { installed: !!command, configured: this.configPaths().some(p => fs.existsSync(p)), command, configPath: this.configPaths()[0] };
     },
@@ -382,6 +390,20 @@ claudeDesktop.detect = () => {
     evidence: [selected.reason, ...selected.candidates.filter(candidate => candidate.existing).map(candidate => candidate.root)],
     ...(selected.status !== 'resolved' ? { detectionError: selected.reason } : {}) };
 };
+function copilotPaths(): [string, string] {
+  return copilotCliPaths(home(), process.env.AURORA_CLIENT_HOME ? {} : process.env);
+}
+const copilotCli = makeAdapter({
+  id: 'copilot-cli', name: 'GitHub Copilot CLI', vendor: 'GitHub', category: 'cli', support: 'automatic', protocol: 'openai-chat',
+  description: '在 GitHub 的终端编程助手中使用自选模型。', supportNote: '在 providers.json 添加云桥提供者，在用户级 settings.json 选为默认模型。',
+  docsUrl: 'https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-llm-models', command: 'copilot',
+  paths: copilotPaths, hint: '重新启动 copilot 并新建会话，可在 /model 中核对所选模型',
+  warnings: ['供应商或网关的密钥会保存在 Copilot CLI 的 providers.json 中。模型需支持流式输出和工具调用。仓库设置、启动参数或恢复的旧会话可以覆盖用户默认模型。'],
+  plan(ctx) {
+    const model = ctx.provider.models.find(model => model.id === ctx.model)!;
+    return copilotCliPlan(copilotPaths(), connectionParameters(ctx, 'openai-chat'), model, ctx.previousBackup);
+  },
+});
 const geminiCli = makeAdapter({
   id: 'gemini-cli', name: 'Gemini CLI', vendor: 'Google', category: 'cli', support: 'automatic', protocol: 'gemini', description: 'Google 终端助手，通过 Gemini 原生 API 或网关使用模型。',
   supportNote: '写入官方支持的用户级 .gemini/.env 与 API Key 身份设置。', docsUrl: 'https://geminicli.com/docs/reference/configuration/', command: 'gemini', paths: () => [home('.gemini', 'settings.json'), home('.gemini', '.env')],
@@ -393,6 +415,41 @@ const geminiCli = makeAdapter({
   },
 });
 const manualSpecs: AdapterSpec[] = [
+  {
+    id: 'copilot-app', name: 'GitHub Copilot App', vendor: 'GitHub', category: 'desktop', protocol: 'openai-chat', support: 'manual',
+    description: 'GitHub 独立桌面客户端，在模型供应商设置中选择云桥模型。', supportNote: '在 Model providers 中添加 OpenAI 兼容端点；密钥由 Copilot App 保存。',
+    docsUrl: 'https://docs.github.com/en/copilot/how-tos/github-copilot-app/add-llm-models',
+  },
+  {
+    id: 'vscode-copilot', name: 'VS Code · GitHub Copilot', vendor: 'Microsoft / GitHub', category: 'desktop', protocol: 'openai-chat', support: 'manual',
+    description: '在 VS Code 聊天的模型选择器中使用自定义模型。', supportNote: '使用 Custom Endpoint 配置聊天模型，组织策略可能限制添加入口。',
+    docsUrl: 'https://code.visualstudio.com/docs/agent-customization/language-models',
+  },
+  {
+    id: 'trae-cn', name: 'TRAE 国内版', vendor: '字节跳动', category: 'desktop', protocol: 'openai-chat', support: 'manual',
+    description: '在 TRAE 桌面端的 IDE 或 Agent 窗口添加自定义模型。', supportNote: '在模型设置中选择 OpenAI Chat Completions，并验证模型连接。',
+    docsUrl: 'https://docs.trae.cn/ide_custom-models',
+  },
+  {
+    id: 'jetbrains-ai', name: 'JetBrains AI Assistant', vendor: 'JetBrains', category: 'desktop', protocol: 'openai-chat', support: 'manual',
+    description: '在 IntelliJ IDEA、PyCharm 等 IDE 的 AI Assistant 中使用云桥。', supportNote: '配置兼容端点后在 AI Chat 选择模型；其他功能按需单独分配模型。',
+    docsUrl: 'https://www.jetbrains.com/help/ai-assistant/use-custom-models.html',
+  },
+  {
+    id: 'qoder-desktop', name: 'Qoder 桌面 Agent', vendor: 'Qoder', category: 'desktop', protocol: 'openai-chat', support: 'manual',
+    description: '在独立桌面 Agent 的模型供应商设置中添加模型。', supportNote: '选择 OpenAI Compatible 和 Chat Completions API。在 Qoder 桌面 Agent 中操作，Qoder IDE 和 CLI 的设置入口不同。',
+    docsUrl: 'https://docs.qoder.com/qoder/custom-models',
+  },
+  {
+    id: 'cherry-studio', name: 'Cherry Studio', vendor: 'Cherry Studio', category: 'desktop', protocol: 'openai-chat', support: 'manual',
+    description: '在桌面聊天客户端中添加云桥供应商和对话模型。', supportNote: '在模型服务设置里添加 OpenAI 兼容供应商，再选择模型进行对话。',
+    docsUrl: 'https://cherryai.com.cn/docs/zh-cn/pre-basic/providers/',
+  },
+  {
+    id: 'cline', name: 'Cline', vendor: 'Cline', category: 'desktop', protocol: 'openai-chat', support: 'manual',
+    description: '在 VS Code 的 Cline 扩展或 Cline CLI 中使用云桥模型。', supportNote: '通过 Cline 的 OpenAI Compatible 入口配置模型。',
+    docsUrl: 'https://docs.cline.bot/provider-config/openai-compatible',
+  },
   { id: 'workbuddy', name: 'WorkBuddy / CodeBuddy', vendor: '腾讯', category: 'desktop', protocol: 'openai-chat', support: 'manual', desktop: ['WorkBuddy', 'CodeBuddy', 'CodeBuddy CN'], description: '腾讯 AI 工作助手，提供适配供应商的连接参数。', supportNote: '不同版本的自定义模型入口和协议支持有差异。请在客户端支持的自定义模型页面填写参数，云桥不写入未经验证的配置字段。', docsUrl: 'https://www.codebuddy.ai/' },
   { id: 'deepseek', name: 'DeepSeek API / 兼容客户端', vendor: '深度求索', category: 'service', protocol: 'openai-chat', support: 'manual', description: '为支持 OpenAI 兼容接口的客户端生成 DeepSeek 等模型的连接参数。', supportNote: 'DeepSeek 是模型服务。可把参数填入支持自定义接口的应用；不会替换 DeepSeek 官方网页或 App 的模型。', docsUrl: 'https://api-docs.deepseek.com/' },
   { id: 'qwen-code', name: 'Qwen Code', vendor: '阿里云', category: 'cli', protocol: 'openai-chat', support: 'manual', command: 'qwen', description: '通义千问终端编程助手，提供 OpenAI 兼容接入参数。', supportNote: '按下方指南合并 settings.json 中的模型、认证和令牌设置，重新启动后选择对应模型。', docsUrl: 'https://qwenlm.github.io/qwen-code-docs/' },
@@ -402,7 +459,7 @@ const manualSpecs: AdapterSpec[] = [
   { id: 'zcode', name: 'ZCode CLI', vendor: 'Z.ai', category: 'cli', protocol: 'openai-chat', support: 'manual', command: 'zcode', description: '为 ZCode 命令行客户端提供标准 API 连接参数。', supportNote: '该客户端版本和配置格式尚未验证，云桥只生成参数，不自动改写配置。', docsUrl: 'https://zcode.z.ai/cn/docs' },
   { id: 'antigravity', name: 'Antigravity', vendor: 'Google', category: 'desktop', protocol: 'gemini', support: 'unsupported', desktop: 'Antigravity', description: 'Google 编程产品。', supportNote: '尚未验证其第三方网关配置机制，不能把 Gemini CLI 环境变量当作该产品支持的配置。', docsUrl: 'https://antigravity.google/' },
 ];
-export const AGENT_ADAPTERS: AgentAdapter[] = [claudeCode, claudeDesktop, codexCli, codexDesktop, geminiCli, ...manualSpecs.map(makeAdapter)];
+export const AGENT_ADAPTERS: AgentAdapter[] = [claudeCode, claudeDesktop, codexCli, codexDesktop, geminiCli, copilotCli, ...manualSpecs.map(makeAdapter)];
 export function getAdapter(id: string): AgentAdapter | undefined { return AGENT_ADAPTERS.find(a => a.id === (id === 'codex-desktop' ? 'chatgpt-desktop' : id)); }
 let detectCache: { at: number; data: Record<string, AgentDetection> } | null = null;
 let detectionRevision = 0;

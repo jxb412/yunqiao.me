@@ -9,7 +9,7 @@ import { build } from 'esbuild';
 const workspace = path.resolve(import.meta.dirname, '..');
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-client-platforms-')));
 const bundle = path.join(scratch, 'platforms.cjs');
-await build({ stdin: { contents: `export * from './src/core/clientPaths.ts'; export { getAdapter, exportEnvScript } from './src/core/agents/adapters.ts';`, resolveDir: workspace, loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+await build({ stdin: { contents: `export * from './src/core/clientPaths.ts'; export * from './src/core/manualClientDetection.ts'; export { getAdapter, exportEnvScript } from './src/core/agents/adapters.ts';`, resolveDir: workspace, loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
 const api = createRequire(import.meta.url)(bundle);
 let passed = 0;
 const check = (label, fn) => { fn(); passed++; console.log(`PASS ${label}`); };
@@ -17,6 +17,71 @@ const original = Object.fromEntries(['AURORA_CLIENT_HOME', 'PATH', 'CODEX_HOME',
 const write = file => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, 'fixture'); };
 
 try {
+  for (const platform of ['win32', 'darwin']) {
+    const home = path.join(scratch, 'additional-' + platform), ctx = { platform, home, isolated: true, environment: {} };
+    const detect = (id, options) => api.detectAdditionalClient(id, ctx, options);
+    const json = (file, data) => { write(file); fs.writeFileSync(file, JSON.stringify(data)); };
+    const programs = path.join(home, 'AppData', 'Local', 'Programs');
+    const installs = platform === 'win32' ? programs : path.join(home, 'Applications');
+    check(`${platform}: shared editors and similarly named products do not identify a client`, () => {
+      for (const name of ['Qoder IDE', 'Microsoft Copilot', 'IntelliJ IDEA', 'Visual Studio Code', 'Trae']) {
+        write(platform === 'win32' ? path.join(installs, name, name + '.exe') : path.join(installs, name + '.app', 'Contents', 'MacOS', name));
+      }
+      for (const id of [...Object.keys(api.additionalDesktops), 'vscode-copilot', 'cline', 'jetbrains-ai']) assert.equal(detect(id).installed, false, id);
+    });
+    check(`${platform}: desktop detection verifies first-party bundle or installation evidence`, () => {
+      for (const [id, desktop] of Object.entries(api.additionalDesktops)) {
+        if (platform === 'darwin') {
+          const app = path.join(installs, desktop.name + '.app'), contents = path.join(app, 'Contents');
+          write(path.join(contents, 'MacOS', 'main')); write(path.join(contents, 'Info.plist'));
+          const options = bundleId => ({ readPlist: () => ({ CFBundleExecutable: 'main', CFBundleIdentifier: bundleId }), canExecute: () => true });
+          assert.equal(detect(id, options('com.wrong.identity')).installed, false);
+          assert.equal(detect(id, options(desktop.bundleId)).command, fs.realpathSync(app));
+          continue;
+        }
+        const app = path.join(installs, desktop.name), exe = path.join(app, desktop.binaries[0] + '.exe'); write(exe);
+        assert.equal(detect(id).installed, false, id);
+        if (id === 'qoder-desktop') {
+          const file = path.join(app, 'resources', 'product.json');
+          json(file, { appId: 'com.qoder.ide', productId: 'qoder' }); assert.equal(detect(id).installed, false);
+          json(file, { appId: 'com.qoder.app', productId: 'qoder' });
+        } else if (id === 'copilot-app') write(path.join(app, 'copilot-sdk', 'index.js'));
+        else if (id === 'trae-cn') json(path.join(app, 'manifest.json'), { name: 'Trae CN', region: 'CN' });
+        else write(path.join(app, 'resources', 'app.asar'));
+        assert.equal(detect(id).command, fs.realpathSync.native(exe));
+      }
+    });
+    check(`${platform}: extension identity and runnable entrypoint are both required`, () => {
+      const root = path.join(home, '.vscode', 'extensions'), folder = path.join(root, 'saoudrizwan.claude-dev-4.1.28');
+      const metadata = { publisher: 'other', name: 'claude-dev', version: '4.1.28', main: './dist/extension.js' };
+      json(path.join(folder, 'package.json'), metadata); write(path.join(folder, 'dist', 'extension.js'));
+      assert.equal(detect('cline').installed, false);
+      json(path.join(folder, 'package.json'), { ...metadata, publisher: 'saoudrizwan' });
+      assert.equal(detect('cline').version, metadata.version); assert.equal(detect('cline').command, undefined);
+      json(path.join(root, '.obsolete'), { [path.basename(folder)]: true }); assert.equal(detect('cline').installed, false);
+      const bundled = platform === 'darwin' ? path.join(installs, 'Visual Studio Code.app', 'Contents', 'Resources', 'app') :
+        path.join(installs, 'Microsoft VS Code', '661626d0e7', 'resources', 'app');
+      const plugin = path.join(bundled, 'extensions', 'copilot');
+      json(path.join(plugin, 'package.json'), { publisher: 'GitHub', name: 'copilot-chat', version: '0.76.0', main: './dist/extension' });
+      assert.equal(detect('vscode-copilot').installed, false); write(path.join(plugin, 'dist', 'extension.js'));
+      assert.equal(detect('vscode-copilot').version, '0.76.0');
+      const jb = platform === 'darwin' ? path.join(home, 'Library', 'Application Support') : path.join(home, 'AppData', 'Roaming');
+      const lib = path.join(jb, 'JetBrains', 'IntelliJIdea2026.2', 'plugins', 'ml-llm', 'lib');
+      write(path.join(lib, 'ml-llm.jar')); assert.equal(detect('jetbrains-ai').installed, false);
+      write(path.join(lib, 'modules', 'intellij.ml.llm.tokenizer.jar')); assert.equal(detect('jetbrains-ai').installed, true);
+      for (const id of ['cline', 'vscode-copilot', 'jetbrains-ai']) assert.equal(api.getAdapter(id).manualLaunch, true);
+    });
+  }
+  check('standalone Copilot CLI uses its own package; a VS Code launcher or unrelated PATH tool does not count', () => {
+    const home = path.join(scratch, 'cli-packages'), win = process.platform === 'win32';
+    const detect = directory => api.detectAdditionalClient('copilot-cli', { platform: process.platform, home, isolated: true, environment: { PATH: directory } });
+    const executable = win ? 'copilot.exe' : 'copilot';
+    const shim = path.join(home, 'copilot-shim'); write(path.join(shim, executable)); assert.equal(detect(shim).installed, false);
+    const bin = path.join(home, 'bin'), cli = path.join(bin, executable); write(cli); fs.chmodSync(cli, 0o755); assert.equal(detect(bin).installed, false);
+    const pkg = `copilot-${process.platform}-x64`;
+    fs.writeFileSync(path.join(bin, 'package.json'), JSON.stringify({ name: '@github/' + pkg, version: '1.0.117', bin: { [pkg]: executable } }));
+    assert.equal(detect(bin).command, cli);
+  });
   for (const platform of ['win32', 'darwin']) {
     const windows = platform === 'win32', p = windows ? path.win32 : path.posix;
     const home = windows ? 'C:\\Users\\云桥 用户' : '/Users/云桥 用户';

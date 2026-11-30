@@ -134,6 +134,21 @@ window.render=()=>flushSync(()=>root.render(window.visible?<ManualClientGuide {.
         expect(page.locator('.manual-guide-document')).to_contain_text('"wireApi": "chat-completions"')
         checks.append('OpenCode formats remain explicit and Qwen config selects the verified protocol')
 
+        for client, name in [('copilot-app', 'Copilot'), ('vscode-copilot', 'VS Code'), ('trae-cn', 'TRAE'),
+                             ('jetbrains-ai', 'JetBrains'), ('qoder-desktop', 'Qoder'),
+                             ('cherry-studio', 'Cherry Studio'), ('cline', 'Cline')]:
+            page.evaluate('client => window.switchAgent(client)', client)
+            guide = page.get_by_role('region', name='手动客户端配置指南')
+            expect(guide.get_by_role('heading', level=3)).to_contain_text(name)
+            expect(guide).to_contain_text('fixture-provider/qwen')
+            expect(guide).to_contain_text('YOUR_YUNQIAO_GATEWAY_TOKEN')
+            guide.get_by_role('button', name='复制完整连接参数').click()
+            copied = page.evaluate('window.copies.at(-1)')
+            assert 'FIXTURE-PRIVATE-TOKEN' in copied and 'fixture-provider/qwen' in copied, client
+            assert page.evaluate('window.calls.at(-1).payload.agentId') == client
+        checks.append('All seven product-specific guides render and copy the selected client parameters')
+        page.evaluate("window.switchAgent('qwen-code')")
+
         for theme in ['light', 'dark']:
             page.evaluate('(theme)=>document.documentElement.dataset.theme=theme', theme)
             page.set_viewport_size({'width': 390, 'height': 844})

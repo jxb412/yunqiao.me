@@ -48,6 +48,28 @@ try {
     assert(f.state.candidates.every(candidate => candidate.startsWith(f.home))); assert.equal(f.state.calls.length, 0);
     const exact = await f.driver.resolveTarget('claude-desktop', definition, { installed: true, configured: false, command: f.executable }); assert.equal(exact.identity, target.identity);
   });
+  await check('A same-named macOS desktop bundle with another product ID cannot be restarted', async () => {
+    const f = fixture(), file = path.join(f.home, 'Applications', 'Qoder.app');
+    fs.renameSync(f.bundle, file);
+    const definition = { kind: 'desktop', name: 'Qoder', binaries: ['Qoder'], bundleId: 'com.qoder.app' };
+    const found = { installed: true, configured: false, command: file };
+    await assert.rejects(f.driver.resolveTarget('qoder-desktop', definition, found), /CFBundleIdentifier/);
+    f.metadata.CFBundleIdentifier = definition.bundleId;
+    assert.equal((await f.driver.resolveTarget('qoder-desktop', definition, found)).bundleId, definition.bundleId);
+    assert.equal(f.state.calls.length, 0);
+  });
+  await check('Copilot CLI uses the provider registry and settings directory selected by the adapter', async () => {
+    const f = fixture(), binary = path.join(f.home, 'copilot'); fs.writeFileSync(binary, 'fixture', { mode: 0o700 });
+    const target = await f.driver.resolveTarget('copilot-cli', { kind: 'cli', name: 'Copilot CLI', binaries: ['copilot'] }, { installed: true, configured: true, command: binary });
+    const ignored = path.join(f.home, 'external'); f.host.configurationEnvironment = () => ({ COPILOT_HOME: ignored, COPILOT_PROVIDERS_CONFIG: ignored, OPENAI_API_KEY: 'fixture-secret' });
+    await f.driver.openTerminal(target, f.home);
+    let request = JSON.parse(f.state.calls.at(-1).args.at(-1));
+    const isolated = path.join(f.home, '.copilot');
+    assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(binary), f.home, { COPILOT_HOME: isolated, COPILOT_PROVIDERS_CONFIG: path.join(isolated, 'providers.json') }));
+    f.host.isolatedHome = () => undefined;
+    await f.driver.openTerminal(target, f.home); request = JSON.parse(f.state.calls.at(-1).args.at(-1));
+    assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(binary), f.home, { COPILOT_HOME: ignored, COPILOT_PROVIDERS_CONFIG: ignored }));
+  });
   await check('Missing and non-client bundles never become an arbitrary launch target', async () => {
     const f = fixture(); assert.equal(await f.driver.resolveTarget('claude-desktop', { ...definition, binaries: ['Missing'] }, { installed: false, configured: false }), null);
     await assert.rejects(() => f.driver.resolveTarget('chatgpt-desktop', { ...definition, binaries: ['ChatGPT'] }, { installed: true, configured: false, command: f.bundle }), /不匹配/);

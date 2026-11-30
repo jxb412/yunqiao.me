@@ -66,6 +66,13 @@ API 地址按服务商文档填写基础地址，不要随意追加完整聊天�
 | **WorkBuddy 桌面版** | 在模型选择器进入自定义模型配置，添加 **自定义 / Custom**，填写向导中的完整 URL、模型 ID 和 API Key | URL 包含 `/v1/chat/completions`；标准路径保持“自定义协议”关闭，能力按实际模型选择 |
 | **CodeBuddy CLI / IDE** | 在向导选择对应版本，将示例模型条目合并到 `~/.codebuddy/models.json` 的 `models` 数组 | 项目级配置优先；已有非空 `availableModels` 时加入新模型 ID，并保留其他条目 |
 | **Kimi CLI** | 核对上下文 Token 数，将 TOML 保存为 `~/.kimi/yunqiao.toml`，使用向导中的 `kimi --config-file` 命令启动 | 使用 `openai_legacy` 对应 Chat Completions；普通 `kimi` 仍读取原默认配置，内置 `/login` 或 `/setup` 不能替代自定义网关配置 |
+| **GitHub Copilot App** | 在 Settings → Model providers 添加 OpenAI 兼容供应商，填写基础地址和令牌 | 登录 GitHub 后，在新会话模型选择器中选择该供应商的模型 |
+| **VS Code Copilot 聊天** | 在 Chat: Manage Language Models 中添加 Custom Endpoint，选择 Chat Completions | 模型条目的 URL 使用向导提供的完整聊天地址；Tab 补全有独立的配置和授权 |
+| **TRAE 国内版** | 在 IDE 或 Agent 窗口添加自定义模型，选择 OpenAI Chat Completions | 开启「完整 URL」时复制完整聊天地址，并使用 TRAE 的连接验证 |
+| **JetBrains AI Assistant** | 在 IDE 的 AI Assistant → Providers & API keys 添加 OpenAI 兼容端点 | 测试连接后在 AI Chat 中选择模型，其他功能单独分配 |
+| **Qoder 独立桌面 Agent** | 添加 OpenAI Compatible 供应商，选择 Chat Completions API | 随模型填写完整 ID 并验证；Qoder IDE 和 Qoder CLI 使用各自的配置入口 |
+| **Cherry Studio** | 添加 OpenAI 兼容模型服务，填写基础地址、令牌及模型 ID | 在新对话选择该服务下的模型 |
+| **Cline** | 在 VS Code 扩展选择 OpenAI Compatible；CLI 按向导在交互提示中填写参数 | API Key 填在客户端的密钥输入框中 |
 | **OpenCode** | 先用 `opencode --version` 查看版本，选择 V1 或 V2 格式，合并到 `~/.config/opencode/opencode.json` 或已有 JSONC | V1 使用 `provider/npm/options`，V2 使用 `providers/package/settings`；启动后用 `/models` 选择云桥模型 |
 | **Qwen Code** | 将示例模型、认证方式和令牌合并到 `~/.qwen/settings.json`，重新启动 `qwen` | 选择 OpenAI 认证与 Chat Completions；终端或项目 `.env` 中的同名令牌可能覆盖文件配置 |
 
@@ -74,6 +81,8 @@ API 地址按服务商文档填写基础地址，不要随意追加完整聊天�
 Kimi 必须知道模型实际上下文容量。供应商没有提供该数值时，向导会要求填写，不会自动猜测。容量不超过 50,000 Token 时，还需按 Kimi 官方文档核对响应预留量。WorkBuddy 和 CodeBuddy 使用不同入口；Kimi Code 平台专属工具是否可用，也取决于原客户端和服务授权。
 
 模型 ID 中的供应商前缀用于路由，请完整保留。OpenCode 内部显示为 `yunqiao/current`，其配置仍保留完整的实际模型 ID。所有这些手动指南都使用本地网关，运行时需保持云桥开启。
+
+**GitHub Copilot CLI 自动接入。** 单独选择「GitHub Copilot CLI」，预览模型供应商配置和默认模型两处变更后应用。云桥会备份用户的 `providers.json` 和 `settings.json`。已设置 `COPILOT_HOME` 或 `COPILOT_PROVIDERS_CONFIG` 时，以预览显示的位置为准。打开新终端运行 `copilot`，在模型选择器中核对模型。需要回退时，在该客户端卡片点击「恢复」。
 
 ### 第三步：测试、预览并应用
 
