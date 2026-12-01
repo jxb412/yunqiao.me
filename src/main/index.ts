@@ -1,6 +1,7 @@
 import { app, BrowserWindow, Tray, Menu, nativeImage, nativeTheme, dialog, ipcMain, powerSaveBlocker, shell } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { AuroraStore, DEFAULT_SETTINGS, getStore, setDataDir } from '../core/store/index.js';
@@ -16,6 +17,7 @@ import { runAction, type ActionDeps } from '../core/actions.js';
 import type { UsageRecord } from '../core/store/types.js';
 import { onDetectionUpdated } from '../core/agents/detectionAsync.js';
 import { createGatewayPowerPolicy } from './gatewayPower.js';
+import { readConfigBackup, writeConfigBackup } from './configBackup.js';
 
 const DEV = process.env.AURORA_DEV === '1' && !app.isPackaged;
 const UI_URL = process.env.AURORA_UI_URL || 'http://localhost:5199';
@@ -182,17 +184,25 @@ async function handleAction(action: string, payload: any) {
     case 'app.export': {
       const r = await dialog.showSaveDialog({ defaultPath: path.join(app.getPath('documents'), `yunqiao.me-backup-${Date.now()}.json`), filters: [{ name: '云桥 AI 配置备份（含密钥，请妥善保管）', extensions: ['json'] }] });
       if (r.canceled || !r.filePath) return { ok: false };
-      fs.writeFileSync(r.filePath, JSON.stringify(store.exportAll(), null, 2), { encoding: 'utf8', mode: 0o600 }); return { ok: true, path: r.filePath };
+      writeConfigBackup(r.filePath, store.exportAll());
+      return { ok: true, path: r.filePath };
     }
     case 'app.import': {
       const r = await dialog.showOpenDialog({ properties: ['openFile'], filters: [{ name: '云桥 AI 配置备份', extensions: ['json'] }] });
       if (r.canceled || !r.filePaths[0]) return { ok: false };
-      if (fs.statSync(r.filePaths[0]).size > 16 * 1024 * 1024) throw new Error('配置备份过大');
-      const data = JSON.parse(fs.readFileSync(r.filePaths[0], 'utf8'));
+      const data = readConfigBackup(r.filePaths[0]);
       const confirm = await dialog.showMessageBox({ type: 'question', buttons: ['取消', '导入并替换'], defaultId: 0, cancelId: 0, message: '用备份中的配置替换当前配置？', detail: '当前配置会先备份到本地数据目录。' });
       if (confirm.response !== 1) return { ok: false };
-      fs.writeFileSync(path.join(store.dir, `before-import-${Date.now()}.json`), JSON.stringify(store.exportAll(), null, 2), { mode: 0o600 });
-      store.importAll(data); refreshLocalClients(true); await ensureGateway(); applyLoginItem(store.getSettings().launchAtLogin); return { ok: true, path: r.filePaths[0] };
+      writeConfigBackup(path.join(store.dir, `before-import-${Date.now()}-${randomUUID()}.json`), store.exportAll());
+      store.importAll(data);
+      refreshLocalClients(true);
+      applyLoginItem(store.getSettings().launchAtLogin);
+      try { await ensureGateway(); }
+      catch (error) {
+        const reason = error instanceof Error ? error.message : '请检查网关监听设置。';
+        return { ok: true, path: r.filePaths[0], warning: `配置已导入，网关未能启动：${reason}` };
+      }
+      return { ok: true, path: r.filePaths[0] };
     }
     case 'app.chooseDataDir': { const r = await dialog.showOpenDialog({ properties: ['openDirectory'] }); if (r.canceled || !r.filePaths[0]) return { ok: false }; setDataDir(r.filePaths[0]); store = getStore(); refreshLocalClients(true); await ensureGateway(); return { ok: true, dir: store.dir }; }
     case 'app.quit': app.quit(); return { ok: true };

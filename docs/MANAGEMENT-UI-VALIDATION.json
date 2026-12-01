@@ -1,9 +1,10 @@
 {
   "passed": true,
-  "count": 10,
+  "count": 11,
   "checks": [
     "Saving a dirty settings field preserves concurrently refreshed port, token and proxy; inactive retention control is hidden",
     "Canceled import keeps unsaved settings and export write failures stay visible",
+    "A committed import displays gateway startup warnings without prompting for another import",
     "Group saves lock editing and closing, display validation errors, and preserve the draft for one explicit retry",
     "Group deletion failures remain visible and toggling sends only the enabled field",
     "Supplier model fetch locks the editor, preserves the saved ID after RPC rejection, and retries update that supplier",

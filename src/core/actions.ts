@@ -721,9 +721,13 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
             ...(catalogPlan ? { catalog: { path: catalogPlan.path, existed: catalogPlan.existed, beforeDigest: digest(catalogPlan.before),
               afterDigest: digest(catalogPlan.after), revision: planRevision([catalogPlan]) } } : {}) });
       }
+      const offlineReminder = context.mode === 'gateway' && !deps.gatewayStatus().running
+        ? '本地网关尚未运行。使用这份配置前，请在云桥中启动网关。' : '';
+      if (preview.ok && offlineReminder) preview.warnings.push(offlineReminder);
       if (action === 'agent.preview' || !preview.ok) return preview;
       if (action === 'agent.parameters') return { ok: true, ...connectionParameters(context, adapter.protocol), script: exportEnvScript(context, adapter.protocol), note: adapter.supportNote };
-      if (context.mode === 'gateway' && !deps.gatewayStatus().running) return { ok: false, message: '本地网关未运行，请先启动网关后再应用配置' };
+      // Coexistence routes the user's existing official-account traffic through this gateway too.
+      if (authMode === 'coexist' && offlineReminder) return { ok: false, message: '官方账号共存需要运行中的本地网关，请启动网关后再应用配置。' };
       if (context.expectedRevision && context.expectedRevision !== preview.revision && !acceptedCatalogDowngrade) return { ok: false, message: '配置或连接参数在预览后已变化，请重新预览再应用' };
       // The adapter independently checks only its client-file plan.
       context.expectedRevision = clientRevision;
@@ -732,7 +736,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
         const files = codexPlan(context);
         if (planRevision(files) !== clientRevision) return { ok: false, message: '配置在检查历史期间已变化，请重新预览' };
         if (catalogPlan) files.push(catalogPlan);
-        return await applyClientHistory(deps, {
+        const result = await applyClientHistory(deps, {
           prepared: history, files,
           revalidate: () => {
             validateCatalogPreview?.();
@@ -755,6 +759,8 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
             modelMap: context.modelMap, mode: context.mode, authMode, permissionMode: context.permissionMode, skipOnboarding: context.skipOnboarding,
             configPath: result.path, backupPath: result.backup })),
         });
+        if (result.ok && offlineReminder) result.message += ' ' + offlineReminder;
+        return result;
       }
       let clientBefore: ClientFileSnapshot[], catalogBefore: ClientFileSnapshot[];
       try {
@@ -789,6 +795,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
           } : undefined);
           store.saveAgents(ids.map(id => ({ id, connected: true, pendingReapply: false, providerId: provider.id, model: context.model, modelMap, mode: context.mode, authMode, permissionMode: context.permissionMode, skipOnboarding: context.skipOnboarding, configPath: result.path, backupPath: result.backup })));
         } catch { return clientStateFailure([...clientBefore, ...catalogBefore], expected, result.backup); }
+        if (offlineReminder) result.message += ' ' + offlineReminder;
       }
       return result;
       } catch { return { ok: false, message: '无法核验客户端配置或连接记录，未完成应用。请检查配置文件、磁盘空间和数据目录权限后重试。' }; }

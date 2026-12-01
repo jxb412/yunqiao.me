@@ -14,7 +14,7 @@ const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 try {
   const bundle = path.join(scratch, 'api.cjs');
   await build({ stdin: { contents: "export * from './src/core/store/index.ts'; export * from './src/core/releaseSources.ts'; export * from './src/main/gatewayPower.ts';", resolveDir: workspace, loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
-  const { AuroraStore, GITHUB_RELEASE_API, createGatewayPowerPolicy } = createRequire(import.meta.url)(bundle);
+  const { AuroraStore, defaultDataDir, GITHUB_RELEASE_API, createGatewayPowerPolicy } = createRequire(import.meta.url)(bundle);
   const fresh = new AuroraStore(path.join(scratch, 'fresh'));
   check('New stores persist the GitHub release API and automatic model sync immediately', () => {
     const settings = fresh.getSettings(), disk = read(path.join(fresh.dir, 'settings.json'));
@@ -77,6 +77,165 @@ try {
     legacy.settings.write({ ...legacy.getSettings(), updateUrl: '', autoSyncModels: false });
     const current = legacy.getSettings(); assert.equal(current.updateUrl, GITHUB_RELEASE_API); assert.equal(current.autoSyncModels, true);
     assert.equal(read(path.join(legacyDir, 'settings.json')).autoSyncModels, true);
+  });
+  check('A 0.6.12 store can export and immediately reimport, preserving the token and migrating the new default once', () => {
+    const dir = path.join(scratch, 'v0612'), file = path.join(dir, 'settings.json');
+    fs.mkdirSync(dir);
+    const old = { ...fresh.getSettings(), gatewayToken: token, gatewayPort: 4551, closeToTray: false };
+    delete old.keepAwakeWhileSharing;
+    fs.writeFileSync(file, JSON.stringify(old));
+    const store = new AuroraStore(dir);
+    const backup = store.exportAll();
+    assert.deepEqual(read(file), { ...old, keepAwakeWhileSharing: false });
+    assert.deepEqual(backup.settings, read(file));
+    const bytes = fs.readFileSync(file, 'utf8');
+    new AuroraStore(dir).getSettings();
+    assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+    store.importAll(backup);
+    const restored = new AuroraStore(dir).getSettings();
+    assert.deepEqual(restored, { ...backup.settings, connectionUpdatedAt: restored.connectionUpdatedAt, updatedAt: restored.updatedAt });
+  });
+  check('Reordered settings and unknown fields round-trip without rewriting the file on export', () => {
+    const store = new AuroraStore(path.join(scratch, 'reordered')), file = path.join(store.dir, 'settings.json');
+    const reordered = Object.fromEntries(Object.entries({ ...store.getSettings(), futureOption: { b: 2, a: 1 } }).reverse());
+    fs.writeFileSync(file, JSON.stringify(reordered));
+    const reopened = new AuroraStore(store.dir), backup = reopened.exportAll();
+    assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(reordered));
+    reopened.importAll(backup);
+    assert.deepEqual(read(file).futureOption, reordered.futureOption);
+  });
+  check('A failed import into an unopened 0.6.12 store restores its original settings shape', () => {
+    const dir = path.join(scratch, 'import-rollback'), file = path.join(dir, 'settings.json');
+    fs.mkdirSync(dir);
+    const old = { ...fresh.getSettings(), theme: 'light' };
+    delete old.keepAwakeWhileSharing;
+    fs.writeFileSync(file, JSON.stringify(old));
+    const store = new AuroraStore(dir);
+    store.plugins.write = () => { throw new Error('fixture disk full'); };
+    assert.throws(() => store.importAll(fresh.exportAll()), /保存失败/);
+    assert.deepEqual(read(file), old);
+  });
+  check('Migrating a cached legacy file preserves an external edit and retries against the new settings', () => {
+    const store = new AuroraStore(path.join(scratch, 'migration-conflict')), file = path.join(store.dir, 'settings.json');
+    const old = { ...store.getSettings() };
+    delete old.keepAwakeWhileSharing;
+    store.settings.write(old);
+    const external = { ...old, gatewayPort: 4552 };
+    fs.writeFileSync(file, JSON.stringify(external));
+    assert.throws(() => store.getSettings(), /已变化/);
+    assert.deepEqual(read(file), external);
+    assert.deepEqual(store.getSettings(), { ...external, keepAwakeWhileSharing: false });
+    assert.deepEqual(read(file), store.getSettings());
+  });
+  check('Settings saves and imports detect edits made after the revision check, before publication', () => {
+    for (const operation of ['save', 'import']) {
+      const store = new AuroraStore(path.join(scratch, 'late-' + operation)), file = path.join(store.dir, 'settings.json');
+      const backup = store.exportAll(), external = { ...backup.settings, gatewayPort: 4553 };
+      const write = store.settings.write.bind(store.settings);
+      store.settings.write = value => { fs.writeFileSync(file, JSON.stringify(external)); write(value); };
+      assert.throws(() => operation === 'save' ? store.saveSettings({ theme: 'light' }) : store.importAll(backup), /已变化|外部配置修改/);
+      assert.deepEqual(read(file), external);
+      assert.deepEqual(store.getSettings(), external);
+    }
+  });
+  check('Deleting a previously read settings file stops import before any files are written', () => {
+    const store = new AuroraStore(path.join(scratch, 'deleted-settings')), file = path.join(store.dir, 'settings.json');
+    const backup = store.exportAll();
+    fs.unlinkSync(file);
+    assert.throws(() => store.importAll(backup), /已变化/);
+    assert.deepEqual(fs.readdirSync(store.dir), ['usage']);
+  });
+  check('An externally created file is preserved even when its contents match the cached fallback', () => {
+    const store = new AuroraStore(path.join(scratch, 'created-providers')), file = path.join(store.dir, 'providers.json');
+    const backup = store.exportAll();
+    fs.writeFileSync(file, '[ ]');
+    assert.throws(() => store.importAll(backup), /已变化/);
+    assert.equal(fs.readFileSync(file, 'utf8'), '[ ]');
+  });
+  function withLegacyDirectory(name, run) {
+    const home = path.join(scratch, name);
+    const base = process.platform === 'darwin' ? path.join(home, 'Library', 'Application Support') : home;
+    const current = path.join(base, process.platform === 'linux' ? 'yunqiao' : 'YunQiaoAI');
+    const legacy = path.join(base, process.platform === 'linux' ? 'aurora' : 'Aurora');
+    fs.mkdirSync(legacy, { recursive: true });
+    const previousHome = os.homedir;
+    const saved = Object.fromEntries(['APPDATA', 'XDG_CONFIG_HOME', 'YUNQIAO_HOME', 'AURORA_HOME'].map(key => [key, process.env[key]]));
+    try {
+      os.homedir = () => home;
+      process.env.APPDATA = base;
+      process.env.XDG_CONFIG_HOME = base;
+      delete process.env.YUNQIAO_HOME;
+      delete process.env.AURORA_HOME;
+      run({ base, current, legacy });
+    } finally {
+      os.homedir = previousHome;
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  }
+  check('An interrupted migration keeps the complete legacy store writable and retries with its latest contents', () => {
+    withLegacyDirectory('directory-retry', ({ base, legacy, current }) => {
+      const old = { ...fresh.getSettings(), gatewayToken: token };
+      fs.writeFileSync(path.join(legacy, 'settings.json'), JSON.stringify(old));
+      fs.mkdirSync(path.join(legacy, 'backups'));
+      fs.writeFileSync(path.join(legacy, 'backups', 'client.json'), 'fixture original backup');
+      const copy = fs.cpSync;
+      fs.cpSync = (from, to) => {
+        fs.copyFileSync(path.join(from, 'settings.json'), path.join(to, 'settings.json'));
+        assert.equal(fs.existsSync(current), false);
+        throw Error('fixture disk full');
+      };
+      try {
+        const fallback = new AuroraStore();
+        assert.equal(fallback.dir, legacy);
+        assert.equal(fallback.getSettings().gatewayToken, token);
+        assert.equal(fs.readFileSync(path.join(fallback.dir, 'backups', 'client.json'), 'utf8'), 'fixture original backup');
+        fallback.saveSettings({ gatewayPort: 4564 });
+      }
+      finally { fs.cpSync = copy; }
+      assert.deepEqual(fs.readdirSync(base), [path.basename(legacy)]);
+      const migrated = new AuroraStore();
+      assert.equal(migrated.dir, current);
+      assert.equal(migrated.getSettings().gatewayToken, token);
+      assert.equal(migrated.getSettings().gatewayPort, 4564);
+      assert.deepEqual(read(path.join(legacy, 'settings.json')), migrated.getSettings());
+      assert.equal(fs.readFileSync(path.join(current, 'backups', 'client.json'), 'utf8'), 'fixture original backup');
+      fs.writeFileSync(path.join(legacy, 'settings.json'), '{}');
+      assert.equal(new AuroraStore().getSettings().gatewayToken, token);
+    });
+  });
+  check('Staging creation, publication and cleanup failures preserve an available data directory', () => {
+    for (const method of ['mkdtempSync', 'renameSync', 'rmSync']) {
+      withLegacyDirectory('directory-failure-' + method, ({ legacy, current }) => {
+        fs.writeFileSync(path.join(legacy, 'settings.json'), JSON.stringify({ gatewayToken: token }));
+        const original = fs[method];
+        fs[method] = () => { throw Error('fixture directory locked'); };
+        let selected;
+        try { selected = defaultDataDir(); } finally { fs[method] = original; }
+        assert.equal(selected, method === 'rmSync' ? current : legacy);
+        assert.equal(read(path.join(selected, 'settings.json')).gatewayToken, token);
+        assert.equal(defaultDataDir(), current);
+        assert.equal(read(path.join(current, 'settings.json')).gatewayToken, token);
+      });
+    }
+  });
+  check('A concurrent first launch keeps its completed store when publishing the staged copy', () => {
+    withLegacyDirectory('directory-race', ({ base, legacy, current }) => {
+      fs.writeFileSync(path.join(legacy, 'settings.json'), JSON.stringify({ gatewayPort: 4321 }));
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        assert.equal(to, current);
+        fs.mkdirSync(current);
+        fs.writeFileSync(path.join(current, 'settings.json'), JSON.stringify({ gatewayPort: 5432 }));
+        return rename(from, to);
+      };
+      try { assert.equal(defaultDataDir(), current); }
+      finally { fs.renameSync = rename; }
+      assert.equal(read(path.join(current, 'settings.json')).gatewayPort, 5432);
+      assert.equal(read(path.join(legacy, 'settings.json')).gatewayPort, 4321);
+      assert.deepEqual(fs.readdirSync(base).sort(), [path.basename(legacy), path.basename(current)].sort());
+    });
   });
   const NativeDate = Date;
   function at(stamp, task) {

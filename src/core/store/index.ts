@@ -146,13 +146,24 @@ export function defaultDataDir(): string {
   const current = path.join(base, process.platform === 'linux' ? 'yunqiao' : 'YunQiaoAI');
   const legacy = path.join(base, process.platform === 'linux' ? 'aurora' : 'Aurora');
 
-  // 老版本（极光 Aurora）的数据目录平滑迁移，避免升级后"什么都没有了"
+  if (fs.existsSync(current) || !fs.existsSync(legacy)) return current;
+  // Publish the directory only after every legacy file has been copied.
+  let staging: string | undefined;
   try {
-    if (!fs.existsSync(current) && fs.existsSync(legacy)) {
-      fs.cpSync(legacy, current, { recursive: true });
+    staging = fs.mkdtempSync(path.join(base, '.yunqiao-migration-'));
+    fs.cpSync(legacy, staging, { recursive: true });
+    if (!fs.existsSync(current)) fs.renameSync(staging, current);
+  } catch (cause) {
+    // Another process may have finished first. Otherwise continue using the
+    // original files so edits made before the next migration attempt survive.
+    if (fs.existsSync(current)) return current;
+    if (fs.statSync(legacy, { throwIfNoEntry: false })?.isDirectory()) return legacy;
+    throw new Error(`旧数据目录迁移失败，请检查可用空间和权限后重试：${legacy}`, { cause });
+  } finally {
+    if (staging) {
+      try { fs.rmSync(staging, { recursive: true, force: true }); }
+      catch { /* The staging copy is never treated as live data. */ }
     }
-  } catch {
-    /* 迁移失败就继续用新目录，用户还可以手动指过去 */
   }
   return current;
 }
@@ -296,29 +307,29 @@ export class AuroraStore {
   getSettings(): Settings {
     const stored = this.settings.read();
     const settings = { ...DEFAULT_SETTINGS(), ...stored, updateUrl: GITHUB_RELEASE_API, autoSyncModels: true };
-    let migrated = stored.updateUrl !== GITHUB_RELEASE_API || stored.autoSyncModels !== true;
     if (!validTimestamp(stored.connectionUpdatedAt)) {
       settings.connectionUpdatedAt = validTimestamp(stored.updatedAt) ? stored.updatedAt : nowIso();
-      migrated = true;
     }
-    if (!validTimestamp(stored.updatedAt)) { settings.updatedAt = settings.connectionUpdatedAt!; migrated = true; }
+    if (!validTimestamp(stored.updatedAt)) settings.updatedAt = settings.connectionUpdatedAt!;
     if (typeof stored.gatewayToken !== 'string' || !stored.gatewayToken.trim()) {
       settings.gatewayToken = randomBytes(24).toString('hex');
       settings.connectionUpdatedAt = nowIso();
-      migrated = true;
     }
-    if (migrated) this.settings.write(settings);
+    if ((Object.keys(settings) as (keyof Settings)[]).some(key => settings[key] !== stored[key])) {
+      this.settings.writeIfUnchanged(settings, this.settings.revision(stored));
+    }
     return settings;
   }
 
   saveSettings(patch: Partial<Settings>): Settings {
     const before = this.getSettings();
+    const revision = this.settings.revision(this.settings.read());
     const next = { ...before, ...patch, updateUrl: GITHUB_RELEASE_API, autoSyncModels: true, updatedAt: nowIso() };
     // This revision is application-owned; an IPC payload cannot reuse old
     // successes by backdating it or invalidate connections with a theme change.
     next.connectionUpdatedAt = CONNECTION_SETTINGS.some(key => next[key] !== before[key]) ? next.updatedAt : before.connectionUpdatedAt;
     this.validateSettings(next);
-    this.settings.write(next);
+    this.settings.writeIfUnchanged(next, revision);
     return next;
   }
 
@@ -519,13 +530,13 @@ export class AuroraStore {
       agents[id] = { id: id as AgentState['id'], connected: false, providerId: state.providerId, model: state.model, modelMap: state.modelMap, mode: state.mode, authMode: state.authMode, permissionMode: state.permissionMode, skipOnboarding: state.skipOnboarding,
         backupPath: local?.backupPath, configPath: local?.configPath, pendingReapply: !!(local?.backupPath && (local.connected || local.pendingReapply)) };
     }
-    const before = this.exportAll();
+    // Conflict checks and rollback use the exact stored objects, including legacy settings.
     commitStoreFiles([
-      { file: this.providers, before: before.providers, after: providers },
-      { file: this.groups, before: before.groups, after: groups },
-      { file: this.settings, before: before.settings, after: settings },
-      { file: this.plugins, before: before.plugins, after: plugins },
-      { file: this.agents, before: before.agents, after: agents },
+      { file: this.providers, before: this.providers.read(), after: providers },
+      { file: this.groups, before: this.groups.read(), after: groups },
+      { file: this.settings, before: this.settings.read(), after: settings },
+      { file: this.plugins, before: this.plugins.read(), after: plugins },
+      { file: this.agents, before: localAgents, after: agents },
     ]);
     clearAllMiddlewareStatus(this);
   }

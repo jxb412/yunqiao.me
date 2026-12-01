@@ -76,6 +76,11 @@ window.renderPage=()=>{const Page=pages[window.page];root.render(<ToastHost key=
             page.get_by_role('button', name='导出配置', exact=True).click()
             expect(page.locator('.toast.bad')).to_contain_text('备份文件不可写')
             checks.append('Canceled import keeps unsaved settings and export write failures stay visible')
+            page.evaluate("window.responses['app.import']={ok:true,warning:'配置已导入，网关未能启动：端口已被占用。'}")
+            page.get_by_role('button', name='导入配置', exact=True).click()
+            expect(page.locator('.toast.info')).to_contain_text('配置已导入，网关未能启动')
+            expect(page.get_by_text('有未保存的修改', exact=True)).to_have_count(0)
+            checks.append('A committed import displays gateway startup warnings without prompting for another import')
 
             page.evaluate("window.reset('Groups');window.defer['group.save']=true")
             page.get_by_role('button', name='新建分组', exact=True).click()

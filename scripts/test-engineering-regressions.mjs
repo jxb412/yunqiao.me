@@ -13,6 +13,9 @@ process.env.AURORA_CLIENT_HOME = path.join(scratch, 'clients');
 const bundle = path.join(scratch, 'core.cjs');
 await build({ stdin: { contents: ['store/index', 'gateway/router', 'gateway/server', 'actions', 'util'].map(file => `export * from './src/core/${file}.ts';`).join('\n'), resolveDir: root, loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent' });
 const { AuroraStore, JsonFile, JsonLines, Router, GatewayServer, summarizeUsage, dayKey, runAction } = createRequire(import.meta.url)(bundle);
+const backupBundle = path.join(scratch, 'desktop-backup.cjs');
+await build({ entryPoints: [path.join(root, 'src/main/configBackup.ts')], bundle: true, platform: 'node', format: 'cjs', outfile: backupBundle, logLevel: 'silent' });
+const { readConfigBackup, writeConfigBackup } = createRequire(import.meta.url)(backupBundle);
 let count = 0, sequence = 0, gateway;
 const check = async (name, fn) => { await fn(); count++; console.log('PASS', name); };
 const fresh = () => new AuroraStore(path.join(scratch, `store-${++sequence}`));
@@ -104,6 +107,27 @@ try {
     const store = fresh(), p = provider(store), backup = store.exportAll();
     backup.providers[0].name = 'edited backup'; backup.providers[0].apiKeys[0].key = 'fixture-edited';
     assert.equal(store.getProvider(p.id).name, p.name); assert.equal(store.getProvider(p.id).apiKeys[0].key, 'fixture-key-0');
+  });
+  await check('Desktop backups round-trip past 16 MiB; accept UTF-8 BOM and reject oversize before replacing the last backup', () => {
+    const file = path.join(scratch, '用户 备份.json');
+    const store = fresh();
+    const config = store.exportAll();
+    config.plugins.push({ id: 'long-note', name: 'Example', enabled: false, code: '// ' + '备'.repeat(6 * 1024 * 1024) });
+    writeConfigBackup(file, config);
+    assert(fs.statSync(file).size > 16 * 1024 * 1024);
+    const other = fresh();
+    other.importAll(readConfigBackup(file));
+    assert.equal(other.listPlugins().find(p => p.id === 'long-note').code.length, config.plugins.at(-1).code.length);
+    fs.writeFileSync(file, '\uFEFF{"original": true}');
+    assert.deepEqual(readConfigBackup(file), { original: true });
+    assert.throws(() => writeConfigBackup(file, { note: '备'.repeat(23 * 1024 * 1024) }), /64 MiB/);
+    assert.deepEqual(readConfigBackup(file), { original: true });
+    fs.truncateSync(file, 64 * 1024 * 1024 + 1);
+    assert.throws(() => readConfigBackup(file), /64 MiB/);
+    fs.writeFileSync(file, '{broken');
+    assert.throws(() => readConfigBackup(file), /UTF-8 JSON/);
+    fs.writeFileSync(file, Buffer.concat([Buffer.from('{"token":"'), Buffer.from([0xff]), Buffer.from('"}')]));
+    assert.throws(() => readConfigBackup(file), /UTF-8 JSON/);
   });
   await check('Import rollback continues to restore other files when one rollback write also fails', () => {
     const store = fresh(), p = provider(store), originalSettings = store.getSettings(), backup = store.exportAll();

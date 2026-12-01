@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { build } from 'esbuild';
+import { parse as parseJsonc } from 'jsonc-parser';
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'yunqiao-copilot-'));
 const fileText = file => fs.readFileSync(file, 'utf8');
@@ -24,6 +25,9 @@ async function verifyNative(executable, adapter) {
   const profile = path.join(scratch, 'native-profile'), workspace = path.join(scratch, 'native-workspace');
   for (const dir of [profile, workspace]) fs.mkdirSync(dir);
   process.env.AURORA_CLIENT_HOME = profile;
+  const [, settings] = adapter.configPaths();
+  const original = '\uFEFF{\r\n  // preferred model\r\n  "model": "old/selection",\r\n}\r\n';
+  fs.mkdirSync(path.dirname(settings), { recursive: true }); fs.writeFileSync(settings, original);
   const calls = [];
   const server = http.createServer(async (request, response) => {
     const chunks = [];
@@ -55,7 +59,7 @@ async function verifyNative(executable, adapter) {
     const connection = adapter.connect(ctx); assert(connection.ok, connection.message);
     const env = { HOME: profile, USERPROFILE: profile, COPILOT_HOME: path.join(profile, '.copilot'), APPDATA: profile, LOCALAPPDATA: profile,
       XDG_CONFIG_HOME: profile, XDG_DATA_HOME: profile, XDG_CACHE_HOME: profile, TEMP: profile, TMP: profile, TMPDIR: profile,
-      HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1,localhost', GIT_CONFIG_NOSYSTEM: '1',
+      HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1,localhost', GIT_CONFIG_NOSYSTEM: '1', COPILOT_OFFLINE: 'true',
       PATH: process.platform === 'win32' ? path.join(process.env.SystemRoot, 'System32') : '/usr/bin:/bin',
       ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec } : {}) };
     const child = spawn(executable, ['--no-auto-update', '--disable-client-telemetry', '--no-color', '--no-custom-instructions', '-p', 'Reply with YQ_LOCAL_OK.'], {
@@ -68,7 +72,7 @@ async function verifyNative(executable, adapter) {
     assert.match(output, /YQ_LOCAL_OK/);
     assert(calls.some(call => call.bearer && call.model === 'fixture/some/model' && call.stream && call.tools), JSON.stringify(calls));
     assert(adapter.matchesConfiguration({ ...ctx, previousBackup: connection.backup }));
-    assert(adapter.disconnect(connection.backup).ok);
+    assert(adapter.disconnect(connection.backup).ok); assert.equal(fileText(settings), original);
     console.log('PASS real Copilot CLI selected the saved default and sent the gateway model, Bearer token, tools and stream request to localhost.');
   } finally {
     server.closeAllConnections();
@@ -110,8 +114,42 @@ try {
   assert(!adapter.disconnect(second.backup).ok); assert(!adapter.connect({ ...context, previousBackup: second.backup }).ok);
   fs.writeFileSync(settings, installedSettings);
   assert(adapter.disconnect(second.backup).ok); assert.equal(fileText(registry), registryText); assert.equal(fileText(settings), settingsText);
-  fs.writeFileSync(registry, '{"providers":null}'); assert(!adapter.preview(context).ok);
-  fs.writeFileSync(registry, '{'); assert(!adapter.preview(context).ok);
+  const commented = '\uFEFF/* private-comment */\r\n{\r\n  // default for new sessions\r\n  "model": "user/default",\r\n  "theme": "dark",\r\n  "hooks": { "apiKey": "private-hook-key" },\r\n}\r\n';
+  fs.writeFileSync(settings, commented);
+  const reviewed = adapter.preview(context); assert(reviewed.ok, reviewed.message);
+  for (const secret of ['private-comment', 'private-hook-key', token]) assert(!JSON.stringify(reviewed).includes(secret));
+  const connected = adapter.connect({ ...context, expectedRevision: reviewed.revision }); assert(connected.ok, connected.message);
+  assert.equal(fileText(settings), commented.replace('user/default', 'yunqiao-2/selected'));
+  assert(adapter.matchesConfiguration({ ...context, previousBackup: connected.backup }));
+  fs.appendFileSync(settings, '// user edit\r\n');
+  assert(!adapter.disconnect(connected.backup).ok);
+  assert(!adapter.connect({ ...next, previousBackup: connected.backup }).ok);
+  assert(fileText(settings).endsWith('// user edit\r\n'));
+  fs.writeFileSync(settings, commented.replace('user/default', 'yunqiao-2/selected'));
+  assert(adapter.disconnect(connected.backup).ok);
+  assert.equal(fileText(settings), commented); assert.equal(fileText(registry), registryText);
+
+  for (const existing of ['{\r\n  /* keep */\r\n  "theme": "dark",\r\n}', '{"model":"earlier","model":"effective" /* keep */}']) {
+    fs.writeFileSync(settings, existing);
+    const result = adapter.connect(context); assert(result.ok, result.message);
+    const saved = fileText(settings), errors = [];
+    const parsed = parseJsonc(saved, errors, { allowTrailingComma: true });
+    assert.deepEqual(errors, []); assert.equal(parsed.model, 'yunqiao-2/selected'); assert(saved.includes('/* keep */'));
+    assert(adapter.matchesConfiguration({ ...context, previousBackup: result.backup }));
+    assert(adapter.disconnect(result.backup).ok); assert.equal(fileText(settings), existing); assert.equal(fileText(registry), registryText);
+  }
+  for (const invalid of ['', '/* comment, no object */', '[]', '{"model":}', '{ /* unclosed']) {
+    fs.writeFileSync(settings, invalid);
+    assert(!adapter.preview(context).ok); assert(!adapter.connect(context).ok);
+    assert.equal(fileText(settings), invalid); assert.equal(fileText(registry), registryText);
+  }
+  fs.writeFileSync(settings, settingsText);
+  for (const invalid of ['{"providers":null}', '{', '{ /* comment */ "models":[] }', '{"models":[],}']) {
+    fs.writeFileSync(registry, invalid);
+    assert(!adapter.preview(context).ok); assert(!adapter.connect(context).ok);
+    assert.equal(fileText(registry), invalid); assert.equal(fileText(settings), settingsText);
+  }
+  console.log('PASS JSONC settings preserve comments, BOM and other preferences through preview, switching and rollback; registry JSON stays strict.');
   console.log('PASS Copilot path overrides, merge and redaction, stale previews, provider-name collisions, switching, external-edit protection, exact rollback and malformed input.');
   if (process.env.AURORA_COPILOT_TEST_BINARY) await verifyNative(path.resolve(process.env.AURORA_COPILOT_TEST_BINARY), adapter);
 } finally {

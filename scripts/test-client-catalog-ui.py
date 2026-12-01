@@ -57,8 +57,10 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
                 if(action==='agent.preview'){
                   const p=window.state.providers.find(p=>p.id===payload.providerId);
                   if(payload.providerId!=='official'&&!p.models.some(m=>m.id===payload.model))throw Error('Model was not saved before preview');
+                  const manual=window.state.agentCatalog.find(a=>a.id===payload.agentId)?.support==='manual'
+                    ? {baseUrl:window.state.gatewayUrl+'/v1',model:payload.providerId+'/'+payload.model} : undefined;
                   if(window.holdPreview)await new Promise(resolve=>window.finishPreview=resolve);
-                  return {ok:true,revision:'fixture-preview',files:[{path:'C:/fixture/config.toml',before:'',after:'fixture'}],warnings:[]};
+                  return {ok:true,revision:'fixture-preview',manual,files:[{path:'C:/fixture/config.toml',before:'',after:'fixture'}],warnings:[]};
                 }
                 if(action==='agent.connect')return window.connectFailure?{ok:false,message:window.connectFailure}:{ok:true,message:'配置已应用'};
                 if(action==='localClients.scan')return {ok:window.scanOk,warnings:window.scanOk?[]:['部分配置读取失败，请检查文件权限']};
@@ -123,13 +125,13 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
                 manual = dialog.get_by_label('手动模型 ID', exact=True)
                 manual.fill('')
                 expect(dialog.get_by_role('button', name='预览配置 →', exact=True)).to_be_disabled()
-                manual.fill('not-in-preset')
+                manual.press_sequentially('not in preset')
                 dialog.get_by_role('button', name='预览配置 →', exact=True).click()
                 expect(dialog.get_by_role('button', name='保存配置', exact=True)).to_be_visible()
                 assert page.evaluate('window.state.providers.length') == 1
                 calls = page.evaluate("window.calls.filter(c=>['provider.save','agent.preview'].includes(c.action))")
                 assert [c['action'] for c in calls] == ['provider.save', 'provider.save', 'agent.preview']
-                assert calls[-1]['payload']['model'] == 'not-in-preset'
+                assert calls[-1]['payload']['model'] == 'not in preset'
                 assert calls[-2]['payload']['id'] == calls[-1]['payload']['providerId']
                 checks.append(f'{failure} model discovery keeps the saved provider usable; manual IDs are saved before preview without duplicate providers')
 
@@ -140,6 +142,56 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
             expect(dialog.get_by_role('button', name='手动输入其他模型 ID', exact=True)).to_have_count(0)
             expect(dialog.get_by_label('手动模型 ID', exact=True)).to_have_count(0)
             checks.append('Official-account models stay restricted to the verified native model catalog')
+
+            reset(); dialog = wizard(); fill_new(dialog)
+            dialog.get_by_role('button', name='上一步', exact=True).click()
+            dialog.get_by_role('button', name='添加供应商', exact=True).click()
+            dialog.get_by_label('供应商名称', exact=True).fill('第二家供应商')
+            dialog.get_by_label('API 地址', exact=True).fill('https://second.fixture.invalid/v1')
+            dialog.get_by_label('API Key', exact=True).fill('second-fixture-key')
+            dialog.get_by_label('模型 ID', exact=True).fill('second model, other-model\nthird-model')
+            dialog.get_by_role('button', name='保存并选模型 →', exact=True).click()
+            expect(dialog.get_by_label('选择模型', exact=True)).to_have_value('second model')
+            assert page.evaluate("window.state.providers.at(-1).models.map(m=>m.id)") == ['second model', 'other-model', 'third-model', 'fresh-model']
+            assert page.evaluate("window.state.providers.map(p=>p.name)") == ['测试预设', '第二家供应商']
+            assert page.evaluate("window.state.providers[0].apiKeys[0].key") == 'fixture-api-key'
+            checks.append('Adding a second supplier from the same wizard preserves the first supplier and its credentials')
+
+            reset(); dialog = wizard(); fill_new(dialog)
+            dialog.get_by_label('选择模型', exact=True).select_option('fresh-model')
+            page.evaluate("window.state.providers[0].models=[{id:'replacement-model'}];window.renderPage()")
+            expect(dialog.get_by_label('选择模型', exact=True)).to_have_value('replacement-model')
+            dialog.get_by_role('button', name='预览配置 →', exact=True).click()
+            expect(dialog.get_by_role('button', name='保存配置', exact=True)).to_be_visible()
+            assert page.evaluate("window.calls.filter(c=>c.action==='agent.preview').at(-1).payload.model") == 'replacement-model'
+            assert page.evaluate("window.state.providers[0].models.map(m=>m.id)") == ['replacement-model']
+            assert page.evaluate("window.calls.filter(c=>c.action==='provider.save').length") == 1
+            checks.append('A refreshed model list previews the visible choice without restoring a removed model')
+
+            reset()
+            page.evaluate("""window.state.agentCatalog=[{id:'workbuddy',name:'WorkBuddy',protocol:'openai-chat',support:'manual',category:'desktop',vendor:'Fixture',description:''}];
+              window.state.gatewayUrl='http://127.0.0.1:3411';
+              window.state.providers=[{...window.state.presets[0],id:'supplier',enabled:true,apiKeys:[]}];window.renderPage()""")
+            page.get_by_role('button', name='开始配置 →', exact=True).click()
+            dialog = page.get_by_role('dialog', name='配置 WorkBuddy', exact=True)
+            dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+            preview_button = dialog.get_by_role('button', name='预览配置 →', exact=True)
+            guide = dialog.get_by_role('region', name='手动客户端配置指南')
+            preview_button.click()
+            expect(guide).to_contain_text('http://127.0.0.1:3411/v1/chat/completions')
+            page.evaluate("window.state.gatewayUrl='http://127.0.0.1:3412';window.renderPage()")
+            expect(guide).to_have_count(0)
+            expect(preview_button).to_be_enabled()
+            page.evaluate("window.holdPreview=true")
+            preview_button.click()
+            page.wait_for_function("typeof window.finishPreview === 'function'")
+            page.evaluate("window.state.gatewayUrl='http://127.0.0.1:3413';window.renderPage()")
+            page.evaluate("window.finishPreview();window.holdPreview=false")
+            expect(preview_button).to_be_enabled()
+            expect(guide).to_have_count(0)
+            preview_button.click()
+            expect(guide).to_contain_text('http://127.0.0.1:3413/v1/chat/completions')
+            checks.append('A gateway address change withdraws both an open manual guide and a late preview before copying')
 
             reset(); page.evaluate('window.scanOk=false')
             page.get_by_role('button', name='检测本地客户端', exact=True).click()

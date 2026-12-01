@@ -50,12 +50,34 @@ try {
     const deps = { store, dataDir: store.dir, gatewayStatus: () => ({ running: true }), gatewayUrl: () => 'http://127.0.0.1:3425',
       historyContext: { home, sqliteHome: home, blockingProcesses: async () => [] } };
     const call = (action, patch = {}) => api.runAction(deps, action, { agentId: 'codex-cli', providerId: provider.id, model: 'model-one', authMode: 'coexist', ...patch });
-    return { root, client, store, provider, config, auth, authBytes, catalog, call };
+    return { root, client, store, provider, config, auth, authBytes, catalog, deps, call };
   }
   const stateSnapshot = fixture => ({ cached: JSON.stringify(fixture.store.listAgents()), disk: snapshot([path.join(fixture.store.dir, 'agents.json')]) });
   const assertStates = (fixture, before) => { assert.equal(JSON.stringify(fixture.store.listAgents()), before.cached); assertSnapshot(before.disk); };
   const assertNoSecrets = result => { const value = JSON.stringify(result); for (const secret of [secretFault, 'fixture-provider-key', 'fixture-gateway-token', 'fixture-refresh-private', 'fixture-external-private']) assert(!value.includes(secret)); };
   const assertAuth = fixture => assert.equal(read(fixture.auth), fixture.authBytes);
+  await check('Offline gateways allow configuration and restore, and still report connection tests as offline', async () => {
+    for (const agentId of ['codex-cli', 'copilot-cli']) {
+      const f = fixture('stopped-gateway-' + agentId);
+      f.deps.gatewayStatus = () => ({ running: false });
+      const choice = { agentId, mode: 'gateway', authMode: 'api' };
+      const paths = api.getAdapter(agentId).configPaths();
+      const original = snapshot(paths);
+      const preview = await f.call('agent.preview', choice);
+      assert(preview.ok && preview.revision, preview.message);
+      assert(preview.warnings.some(message => message.includes('网关尚未运行')));
+      const applied = await f.call('agent.connect', { ...choice, revision: preview.revision });
+      assert(applied.ok && applied.backup, applied.message);
+      assert.match(applied.message, /启动网关/);
+      assert.equal(f.store.listAgents()[agentId].connected, true);
+      const tested = await f.call('agent.test', { agentId, authMode: 'api', target: 'local', requestId: 'test-offline-' + agentId });
+      assert.equal(tested.ok, false);
+      assert.equal(tested.reason, 'gateway_stopped', JSON.stringify(tested));
+      const restored = await f.call('agent.disconnect', choice);
+      assert(restored.ok, restored.message);
+      assertSnapshot(original);
+    }
+  });
   async function failState(fixture, operation, during = () => {}) {
     const saveAgents = fixture.store.saveAgents, saveAgentsIfUnchanged = fixture.store.saveAgentsIfUnchanged;
     let calls = 0;
