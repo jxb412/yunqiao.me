@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
+import { parseTree, getNodeValue, type ParseError } from 'jsonc-parser/lib/esm/main.js';
 import { CLAUDE_DESKTOP_PROFILE } from '../claudeDesktopPaths.js';
 
 type OwnedJson = 'claude-onboarding-v1';
@@ -472,9 +473,15 @@ export function redactConfig(text: string): string {
       if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, visit(x, k)]));
       return v;
     };
+  const source = text.replace(/^\uFEFF/, '');
   try {
-    return JSON.stringify(visit(JSON.parse(text.replace(/^\uFEFF/, ''))), null, 2);
+    return JSON.stringify(visit(JSON.parse(source)), null, 2);
   } catch {
+    // Comments may themselves contain credentials. Preview only the parsed settings.
+    if (/^\s*(?:\{|\/\/|\/\*)/.test(source)) {
+      const errors: ParseError[] = [], root = parseTree(source, errors, { allowTrailingComma: true });
+      if (!errors.length && root?.type === 'object') return JSON.stringify(visit(getNodeValue(root)), null, 2);
+    }
     try { return stringifyToml(visit(parseToml(text))); } catch { /* Legacy env snippets use the line fallback below. */ }
     return text.replace(/^(\s*[\w-]*(?:key|token|secret|password|authorization|credential)[\w-]*\s*=).*$/gim, '$1 "••••••••"');
   }

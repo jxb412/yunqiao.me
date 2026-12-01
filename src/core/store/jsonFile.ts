@@ -8,6 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
  */
 export class JsonFile<T> {
   private cache: T | null = null;
+  private cachedFileExisted?: boolean;
   private dirty = false;
   private expectedRevision: string | null | undefined;
 
@@ -23,9 +24,11 @@ export class JsonFile<T> {
     try {
       const txt = fs.readFileSync(this.file, 'utf8');
       this.cache = JSON.parse(txt) as T;
+      this.cachedFileExisted = true;
     } catch (error: any) {
       if (error?.code !== 'ENOENT') throw new Error(`无法读取配置 ${this.file}：${error instanceof SyntaxError ? 'JSON 格式无效，请从备份恢复' : '请检查文件权限和磁盘状态'}`);
       this.cache = this.fallback();
+      this.cachedFileExisted = false;
     }
     return this.cache!;
   }
@@ -52,6 +55,7 @@ export class JsonFile<T> {
       fs.writeFileSync(tmp, JSON.stringify(this.cache, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       if (this.expectedRevision !== undefined && this.revision() !== this.expectedRevision) throw new Error(`配置已变化，保留当前文件：${this.file}`);
       fs.renameSync(tmp, this.file);
+      this.cachedFileExisted = true;
       this.dirty = false;
     } finally {
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
@@ -61,14 +65,22 @@ export class JsonFile<T> {
   /** 外部改动后丢弃缓存 */
   invalidate(): void {
     this.cache = null;
+    this.cachedFileExisted = undefined;
   }
 
   revision(expected?: T): string | null {
     let text: string;
     try { text = fs.readFileSync(this.file, 'utf8'); }
-    catch (error: any) { if (error?.code === 'ENOENT') return null; throw new Error(`无法核对配置文件：${this.file}`); }
+    catch (error: any) {
+      if (error?.code !== 'ENOENT') throw new Error(`无法核对配置文件：${this.file}`);
+      if (expected !== undefined && this.cachedFileExisted === true) {
+        this.invalidate();
+        throw new Error(`配置文件在读取期间已变化，请刷新后重试：${this.file}`);
+      }
+      return null;
+    }
     if (expected !== undefined) {
-      try { if (JSON.stringify(JSON.parse(text)) !== JSON.stringify(expected)) throw new Error(); }
+      try { if (this.cachedFileExisted === false || JSON.stringify(JSON.parse(text)) !== JSON.stringify(expected)) throw new Error(); }
       catch { this.invalidate(); throw new Error(`配置已变化，请刷新后重试：${this.file}`); }
     }
     return createHash('sha256').update(text).digest('hex');

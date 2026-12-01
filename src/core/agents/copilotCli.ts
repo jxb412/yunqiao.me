@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { applyEdits, modify, parseTree, type ParseError } from 'jsonc-parser/lib/esm/main.js';
 import { jsonObject, restorePlanSnapshot, planned, type PlannedFile } from './configFiles.js';
 import { isValidContextWindow } from '../modelContext.js';
 import type { ProviderModel } from '../store/types.js';
@@ -23,11 +24,28 @@ function availableProviderName(registry: Record<string, unknown>): string {
   return name;
 }
 
+/** Copilot reads settings as JSONC, with the last occurrence of a key taking precedence. */
+function selectModel(file: PlannedFile, model: string): string {
+  if (!file.existed) return JSON.stringify({ model }, null, 2) + '\n';
+  const bom = file.before.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const text = file.before.slice(bom.length), errors: ParseError[] = [];
+  const root = parseTree(text, errors, { allowTrailingComma: true });
+  if (errors.length || root?.type !== 'object') throw new Error(`Copilot CLI 设置不是有效的 JSONC 对象，已停止写入：${file.path}`);
+  const current = root.children?.findLast(property => property.children?.[0].value === 'model')?.children?.[1];
+  if (current) {
+    if (current.value === model) return file.before;
+    return bom + text.slice(0, current.offset) + JSON.stringify(model) + text.slice(current.offset + current.length);
+  }
+  const indent = /^([ \t]+)"/m.exec(text)?.[1];
+  const formattingOptions = { insertSpaces: !indent?.includes('\t'), tabSize: indent?.length || 2, eol: text.includes('\r\n') ? '\r\n' : '\n' };
+  return bom + applyEdits(text, modify(text, ['model'], model, { formattingOptions }));
+}
+
 export function copilotCliPlan(paths: [string, string], endpoint: { baseUrl: string; apiKey: string; model: string }, model: ProviderModel, backup?: string): PlannedFile[] {
   const [registryPath, settingsPath] = paths;
   if (path.relative(registryPath, settingsPath) === '') throw new Error('Copilot CLI 的模型目录和 settings.json 不能使用同一个文件');
   const registryFile = planned(registryPath, ''), settingsFile = planned(settingsPath, '');
-  const registry = jsonObject(registryPath, registryFile), settings = jsonObject(settingsPath, settingsFile);
+  const registry = jsonObject(registryPath, registryFile);
   const providers = registryEntries(registry, 'providers'), models = registryEntries(registry, 'models');
   // Compute the same unused name on every switch, including when a user's own provider is named "yunqiao".
   let original = registry;
@@ -48,6 +66,5 @@ export function copilotCliPlan(paths: [string, string], endpoint: { baseUrl: str
     ...(hasOutput ? { maxOutputTokens: output } : {}),
     ...(hasContext && hasOutput && context > output ? { maxPromptTokens: context - output } : {}),
   }];
-  settings.model = `${name}/selected`;
-  return [{ ...registryFile, after: JSON.stringify(registry, null, 2) + '\n' }, { ...settingsFile, after: JSON.stringify(settings, null, 2) + '\n' }];
+  return [{ ...registryFile, after: JSON.stringify(registry, null, 2) + '\n' }, { ...settingsFile, after: selectModel(settingsFile, `${name}/selected`) }];
 }
