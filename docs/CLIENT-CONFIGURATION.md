@@ -10,7 +10,8 @@ ChatGPT 桌面入口通过 `config.toml` 配置客户端使用的接口地址、
 | 原客户端登录文件 | `%USERPROFILE%\.codex\auth.json` | `~/.codex/auth.json` |
 | 自定义 Codex 配置目录 | 已设置 `CODEX_HOME` 时使用其中的 `config.toml` | 同左 |
 | Claude Code 用户配置 | `%USERPROFILE%\.claude\settings.json`，遵循 `CLAUDE_CONFIG_DIR` | `~/.claude/settings.json`，遵循 `CLAUDE_CONFIG_DIR` |
-| Gemini CLI | `%USERPROFILE%\.gemini\settings.json` 与 `.env` | `~/.gemini/settings.json` 与 `.env` |
+| Gemini CLI 默认配置 | `%USERPROFILE%\.gemini\settings.json` 与同目录的 `.env` | `~/.gemini/settings.json` 与同目录的 `.env` |
+| Gemini CLI 自定义目录 | 设置 `GEMINI_CLI_HOME` 后读取 `%GEMINI_CLI_HOME%\.gemini` 下的配置 | 设置后读取 `$GEMINI_CLI_HOME/.gemini` 下的配置 |
 
 向导显示本次实际使用的配置路径。Claude 桌面版另用系统对应的应用数据目录与 `Claude-3p/configLibrary`，不套用 Claude Code 路径；多目录有冲突时先确认位置。
 

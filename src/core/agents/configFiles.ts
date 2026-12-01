@@ -1,9 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import { parseTree, getNodeValue, type ParseError } from 'jsonc-parser/lib/esm/main.js';
 import { CLAUDE_DESKTOP_PROFILE } from '../claudeDesktopPaths.js';
+import { previewEnv } from './dotenvConfig.js';
+export { patchEnv } from './dotenvConfig.js';
 
 type OwnedJson = 'claude-onboarding-v1';
 export interface PermissionScope { kind: 'codex-execution-v1' | 'claude-execution-v1'; profile?: string }
@@ -15,16 +18,34 @@ export const digest = (s: string) => createHash('sha256').update(s).digest('hex'
 export class UnverifiedOriginalBackupError extends Error {
   constructor() { super('旧版备份缺少原始配置校验记录，无法确认首次接入前的权限；未单独恢复权限。请先核对原始备份并在客户端中手动设置权限。'); }
 }
-export function readText(file: string): string {
-  if (!fs.existsSync(file)) return '';
-  const stat = fs.lstatSync(file);
+const MAX_CLIENT_CONFIG_BYTES = 4 * 1024 * 1024;
+function checkConfigSize(file: string, bytes: number): void {
+  if (bytes > MAX_CLIENT_CONFIG_BYTES) throw new Error(`配置文件超过 4 MiB，请精简后重新预览：${file}`);
+}
+export function checkPlannedConfigSize(file: Pick<PlannedFile, 'path' | 'after'>): void {
+  checkConfigSize(file.path, Buffer.byteLength(file.after, 'utf8'));
+}
+type ConfigSnapshot = Pick<PlannedFile, 'path' | 'before' | 'existed'>;
+export function snapshotConfigText(file: string): ConfigSnapshot {
+  let stat: fs.Stats;
+  try { stat = fs.lstatSync(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { path: file, before: '', existed: false };
+    throw error;
+  }
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`配置路径不是普通文件：${file}`);
-  if (stat.size > 4 * 1024 * 1024) throw new Error(`配置文件超过 4 MB，请手动检查：${file}`);
-  return fs.readFileSync(file, 'utf8');
+  checkConfigSize(file, stat.size);
+  const bytes = fs.readFileSync(file);
+  checkConfigSize(file, bytes.length);
+  if (!isUtf8(bytes)) throw new Error(`配置文件包含无效的 UTF-8 字节，请确认文件编码后重新预览：${file}`);
+  return { path: file, before: bytes.toString('utf8'), existed: true };
+}
+export function readText(file: string): string {
+  return snapshotConfigText(file).before;
 }
 export function jsonObject(file: string, snapshot?: Pick<PlannedFile, 'before' | 'existed'>): Record<string, any> {
-  const text = snapshot?.before ?? readText(file);
-  if (!text && !(snapshot?.existed ?? fs.existsSync(file))) return {};
+  const { before: text, existed } = snapshot ?? snapshotConfigText(file);
+  if (!text && !existed) return {};
   try {
     const value = JSON.parse(text.replace(/^\uFEFF/, ''));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
@@ -32,12 +53,18 @@ export function jsonObject(file: string, snapshot?: Pick<PlannedFile, 'before' |
   } catch { throw new Error(`配置不是有效的 JSON 对象，已停止写入：${file}`); }
 }
 export function planned(file: string, after: string): PlannedFile {
-  return { path: file, before: readText(file), after, existed: fs.existsSync(file) };
+  return { ...snapshotConfigText(file), after };
 }
-export function plannedJson(file: string, value: unknown): PlannedFile {
-  return planned(file, JSON.stringify(value, null, 2) + '\n');
+function configJson(value: unknown): string {
+  const formatted = JSON.stringify(value, null, 2) + '\n';
+  if (Buffer.byteLength(formatted, 'utf8') <= MAX_CLIENT_CONFIG_BYTES) return formatted;
+  return JSON.stringify(value);
+}
+export function plannedJson(file: string | ConfigSnapshot, value: unknown): PlannedFile {
+  return { ...(typeof file === 'string' ? snapshotConfigText(file) : file), after: configJson(value) };
 }
 export function atomicWrite(file: string, content: string, expected?: { existed: boolean; content: string }): void {
+  if (expected) checkConfigSize(file, Buffer.byteLength(content, 'utf8'));
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.aurora-${randomBytes(6).toString('hex')}.tmp`;
   try {
@@ -145,7 +172,7 @@ function restoredContent(entry: BackupEntry, current: string): string | null {
       for (const key of desktopPreferenceKeys) {
         if (Object.hasOwn(latest, key)) original[key] = latest[key]; else delete original[key];
       }
-      return JSON.stringify(original, null, 2) + '\n';
+      return configJson(original);
     }
   }
   if (!entry.ownedJson) return originalText;
@@ -156,7 +183,7 @@ function restoredContent(entry: BackupEntry, current: string): string | null {
   if (Object.hasOwn(original, 'hasCompletedOnboarding')) value.hasCompletedOnboarding = original.hasCompletedOnboarding;
   else delete value.hasCompletedOnboarding;
   if (originalText === null && !Object.keys(value).length) return null;
-  return JSON.stringify(value, null, 2) + '\n';
+  return configJson(value);
 }
 function loadManifest(file: string, agentId: string, allowed: string[]): BackupManifest {
   const root = backupRoot(allowed);
@@ -231,6 +258,7 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
   if (!files.length) throw new Error('没有可应用的配置');
   const allowed = files.map(f => f.path);
   for (const file of files) {
+    checkPlannedConfigSize(file);
     validateOwnership(agentId, file, allowed);
     validatePermissionScope(agentId, file, allowed);
     if (file.ownedJson) {
@@ -307,7 +335,9 @@ export function restorePlan(agentId: string, backup: string | undefined, allowed
     const current = readText(e.path);
     if (!fs.existsSync(e.path) || !installedMatches(e, current)) throw new Error(desktopSealedConflict(agentId, e.path, current) ?? `配置在接入后有修改，已停止恢复以保留你的改动：${e.path}`);
     if (e.backup && !fs.existsSync(e.backup)) throw new Error(`原始备份丢失：${e.backup}`);
-    return { entry: e, current, restored: restoredContent(e, current) };
+    const restored = restoredContent(e, current);
+    if (restored !== null) checkConfigSize(e.path, Buffer.byteLength(restored, 'utf8'));
+    return { entry: e, current, restored };
   });
   const restored: typeof before = [];
   let attempted = '';
@@ -449,23 +479,9 @@ export function patchToml(src: string, section: string, values: Record<string, T
   return result;
 }
 
-export function patchEnv(src: string, values: Record<string, string>): string {
-  const lines = src.split(/\r?\n/);
-  const written = new Set<string>();
-  const out: string[] = [];
-  for (const line of lines) {
-    const m = /^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=/.exec(line);
-    if (m && Object.hasOwn(values, m[1])) {
-      if (!written.has(m[1])) out.push(`${m[1]}=${JSON.stringify(values[m[1]])}`);
-      written.add(m[1]);
-    } else out.push(line);
-  }
-  for (const [key, value] of Object.entries(values)) if (!written.has(key)) out.push(`${key}=${JSON.stringify(value)}`);
-  return out.join('\n').trim() + '\n';
-}
-
 /** Preview must not disclose previous provider credentials or arbitrary MCP env secrets. */
-export function redactConfig(text: string): string {
+export function redactConfig(text: string, file?: string): string {
+  if (file && path.basename(file) === '.env') return previewEnv(text);
     const visit = (v: any, key = ''): any => {
       if (typeof v === 'string' && /key|token|secret|password|authorization|credential/i.test(key)) return v ? '••••••••' : '';
       if (key.toLowerCase() === 'headers' && v && typeof v === 'object') return Object.fromEntries(Object.keys(v).map(name => [name, '••••••••']));

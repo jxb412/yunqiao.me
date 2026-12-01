@@ -27,6 +27,7 @@ export interface AgentStateSnapshot { states: Record<string, AgentState>; revisi
 
 const CONNECTION_SETTINGS = ['gatewayHost', 'gatewayPort', 'gatewayToken', 'proxy', 'lanShare', 'maskSecrets', 'autoTrimContext'] as const;
 const validTimestamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value));
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 
 function validateProvider(provider: Provider): Provider {
   if (!provider || typeof provider.name !== 'string' || !provider.name.trim()) throw new Error('供应商名称不能为空');
@@ -86,13 +87,17 @@ function validUsageRecord(record: any): record is UsageRecord {
 /** Recover all committed files after a write failure, even when one rollback also fails. */
 function commitStoreFiles(changes: Array<{ file: JsonFile<any>; before: any; after: any }>): void {
   const revisions = changes.map(change => change.file.revision(change.before));
-  const committed: typeof changes = [];
+  let committed = 0;
   try {
-    for (const [index, change] of changes.entries()) { change.file.writeIfUnchanged(change.after, revisions[index]); committed.push(change); }
+    for (const change of changes) {
+      change.file.writeIfUnchanged(change.after, revisions[committed]);
+      committed++;
+    }
   } catch (error) {
     const failed: string[] = [];
-    for (const change of committed.reverse()) {
-      try { change.file.restoreIfUnchanged(change.before, change.after); }
+    for (let index = committed - 1; index >= 0; index--) {
+      const change = changes[index];
+      try { change.file.restoreIfUnchanged(change.before, change.after, revisions[index]); }
       catch (error) { failed.push(String((error as Error).message)); }
     }
     const conflict = /配置已变化/.test(String((error as Error).message)) ? '检测到外部配置修改，已保留；' : '';
@@ -203,6 +208,20 @@ export class AuroraStore {
     return this.providers.read().find((p) => p.id === id);
   }
 
+  appendProviderModel(providerId: string, modelId: string): void {
+    if (typeof modelId !== 'string' || !modelId.trim() || /[\r\n\u0000]/.test(modelId)) throw new Error('请填写有效的模型 ID');
+    this.providers.invalidate();
+    const list = this.listProviders(), revision = this.providers.revision(list);
+    const index = list.findIndex(p => p.id === providerId);
+    if (index < 0) throw new Error('供应商已被删除，请重新选择');
+    const provider = list[index];
+    if (!provider.enabled) throw new Error('供应商已停用，请重新选择');
+    if (provider.models.some(model => model.id === modelId)) return;
+    const updated = [...list];
+    updated[index] = validateProvider({ ...provider, updatedAt: nowIso(), models: [...provider.models, { id: modelId }] });
+    this.providers.writeIfUnchanged(updated, revision);
+  }
+
   saveProvider(input: Partial<Provider> & { id?: string }): Provider {
     const list = [...this.providers.read()];
     if (input.id) {
@@ -306,6 +325,7 @@ export class AuroraStore {
 
   getSettings(): Settings {
     const stored = this.settings.read();
+    if (!isRecord(stored)) throw new Error('settings.json 中的设置必须是 JSON 对象，请检查文件或从备份恢复');
     const settings = { ...DEFAULT_SETTINGS(), ...stored, updateUrl: GITHUB_RELEASE_API, autoSyncModels: true };
     if (!validTimestamp(stored.connectionUpdatedAt)) {
       settings.connectionUpdatedAt = validTimestamp(stored.updatedAt) ? stored.updatedAt : nowIso();
@@ -484,7 +504,10 @@ export class AuroraStore {
   }
 
   exportAll(): Record<string, unknown> {
-    return structuredClone({
+    const files = [this.providers, this.groups, this.settings, this.plugins, this.agents];
+    for (const file of files) file.invalidate();
+    if (this.settings.revision(this.settings.read()) === null) throw new Error('settings.json 已被删除，请检查数据目录后重试');
+    const snapshot = {
       version: 1,
       exportedAt: nowIso(),
       providers: this.listProviders(),
@@ -492,11 +515,16 @@ export class AuroraStore {
       settings: this.getSettings(),
       plugins: this.listPlugins(),
       agents: this.listAgents(),
-    });
+    };
+    // Another desktop or CLI can write these files while the backup is read.
+    // Check the raw cached settings, which can have a different key order from getSettings().
+    for (const file of files) file.verifyCachedValue();
+    return structuredClone(snapshot);
   }
 
   importAll(data: any): void {
-    if (!data || data.version !== 1 || !Array.isArray(data.providers) || !Array.isArray(data.groups) || !Array.isArray(data.plugins) || !data.settings || typeof data.settings !== 'object') throw new Error('这不是受支持的云桥配置备份');
+    if (!data || data.version !== 1 || !Array.isArray(data.providers) || !Array.isArray(data.groups) || !Array.isArray(data.plugins) || !isRecord(data.settings)) throw new Error('这不是受支持的云桥配置备份');
+    if (data.agents !== undefined && !isRecord(data.agents)) throw new Error('备份中的客户端列表必须是 JSON 对象');
     const providers = data.providers.map((p: Provider) => validateProvider(p));
     const validId = (id: unknown) => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,150}$/.test(id) && !['__proto__', 'prototype', 'constructor'].includes(id);
     if (providers.some((p: Provider) => !validId(p.id)) || new Set(providers.map((p: Provider) => p.id)).size !== providers.length) throw new Error('备份中的供应商 ID 无效或重复');
@@ -523,7 +551,12 @@ export class AuroraStore {
     const agents: Record<string, AgentState> = Object.fromEntries(Object.entries(localAgents).map(([id, value]) => [id, { ...value, connected: false, pendingReapply: !!(value.backupPath && (value.connected || value.pendingReapply)) }]));
     for (const [id, value] of Object.entries(data.agents || {})) {
       const state = value as AgentState;
-      if (!validId(id) || !state || typeof state !== 'object') throw new Error('备份中的客户端信息无效');
+      if (!validId(id) || !isRecord(state)) throw new Error('备份中的客户端信息无效');
+      if ((state.providerId !== undefined && typeof state.providerId !== 'string') ||
+          (state.model !== undefined && typeof state.model !== 'string') ||
+          (state.modelMap !== undefined && (!isRecord(state.modelMap) || Object.values(state.modelMap).some(model => typeof model !== 'string')))) throw new Error('备份中的客户端供应商或模型配置无效');
+      if ((state.mode !== undefined && state.mode !== 'gateway' && state.mode !== 'direct') ||
+          (state.authMode !== undefined && state.authMode !== 'api' && state.authMode !== 'coexist')) throw new Error('备份中的客户端接入模式无效');
       if (state.permissionMode !== undefined && state.permissionMode !== 'preserve' && state.permissionMode !== 'full-access') throw new Error('备份中的客户端权限模式无效');
       if (state.skipOnboarding !== undefined && typeof state.skipOnboarding !== 'boolean') throw new Error('备份中的首次登录引导选项无效');
       const local = localAgents[id];

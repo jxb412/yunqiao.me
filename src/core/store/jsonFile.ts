@@ -2,13 +2,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 
+const utf8 = new TextDecoder('utf-8', { fatal: true });
+const contentHash = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
+function decodeJsonBytes<T>(bytes: Buffer, file: string): T {
+  let text: string;
+  try { text = utf8.decode(bytes); }
+  catch { throw new Error(`配置文件含无效的 UTF-8 字节，请检查编码或从备份恢复：${file}`); }
+  try { return JSON.parse(text) as T; }
+  catch { throw new Error(`无法读取配置 ${file}：JSON 格式无效，请从备份恢复`); }
+}
+
 /**
  * JSON 存储：保存成功前完成原子写，避免退出时丢失最后一次配置。
  * 备份就是把 data 目录拷走。
  */
 export class JsonFile<T> {
   private cache: T | null = null;
-  private cachedFileExisted?: boolean;
+  private cachedRevision: string | null | undefined;
   private dirty = false;
   private expectedRevision: string | null | undefined;
 
@@ -20,25 +30,25 @@ export class JsonFile<T> {
   }
 
   read(): T {
-    if (this.cache) return this.cache;
-    try {
-      const txt = fs.readFileSync(this.file, 'utf8');
-      this.cache = JSON.parse(txt) as T;
-      this.cachedFileExisted = true;
-    } catch (error: any) {
-      if (error?.code !== 'ENOENT') throw new Error(`无法读取配置 ${this.file}：${error instanceof SyntaxError ? 'JSON 格式无效，请从备份恢复' : '请检查文件权限和磁盘状态'}`);
+    if (this.cachedRevision !== undefined) return this.cache as T;
+    let bytes: Buffer;
+    try { bytes = fs.readFileSync(this.file); }
+    catch (error: any) {
+      if (error?.code !== 'ENOENT') throw new Error(`无法读取配置 ${this.file}：请检查文件权限和磁盘状态`);
       this.cache = this.fallback();
-      this.cachedFileExisted = false;
+      this.cachedRevision = null;
+      return this.cache;
     }
-    return this.cache!;
+    this.cache = decodeJsonBytes<T>(bytes, this.file);
+    this.cachedRevision = contentHash(bytes);
+    return this.cache;
   }
 
   write(value: T): void {
-    const previous = this.cache;
     this.cache = value;
     this.dirty = true;
     try { this.flush(); }
-    catch (error) { this.cache = previous; this.dirty = false; throw error; }
+    catch (error) { this.invalidate(); this.dirty = false; throw error; }
   }
 
   update(fn: (cur: T) => T): T {
@@ -48,14 +58,16 @@ export class JsonFile<T> {
   }
 
   flush(): void {
-    if (!this.dirty || this.cache == null) return;
+    if (!this.dirty) return;
     const tmp = `${this.file}.${randomBytes(6).toString('hex')}.tmp`;
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(tmp, JSON.stringify(this.cache, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      if (this.expectedRevision !== undefined && this.revision() !== this.expectedRevision) throw new Error(`配置已变化，保留当前文件：${this.file}`);
+      const text = JSON.stringify(this.cache, null, 2);
+      fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      const expected = this.expectedRevision !== undefined ? this.expectedRevision : this.cachedRevision;
+      if (expected !== undefined && this.revision() !== expected) throw new Error(`配置已变化，保留当前文件：${this.file}`);
       fs.renameSync(tmp, this.file);
-      this.cachedFileExisted = true;
+      this.cachedRevision = contentHash(text);
       this.dirty = false;
     } finally {
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
@@ -65,25 +77,30 @@ export class JsonFile<T> {
   /** 外部改动后丢弃缓存 */
   invalidate(): void {
     this.cache = null;
-    this.cachedFileExisted = undefined;
+    this.cachedRevision = undefined;
   }
 
   revision(expected?: T): string | null {
-    let text: string;
-    try { text = fs.readFileSync(this.file, 'utf8'); }
+    let bytes: Buffer;
+    try { bytes = fs.readFileSync(this.file); }
     catch (error: any) {
       if (error?.code !== 'ENOENT') throw new Error(`无法核对配置文件：${this.file}`);
-      if (expected !== undefined && this.cachedFileExisted === true) {
+      if (expected !== undefined && typeof this.cachedRevision === 'string') {
         this.invalidate();
         throw new Error(`配置文件在读取期间已变化，请刷新后重试：${this.file}`);
       }
       return null;
     }
     if (expected !== undefined) {
-      try { if (this.cachedFileExisted === false || JSON.stringify(JSON.parse(text)) !== JSON.stringify(expected)) throw new Error(); }
-      catch { this.invalidate(); throw new Error(`配置已变化，请刷新后重试：${this.file}`); }
+      let current: T;
+      try { current = decodeJsonBytes<T>(bytes, this.file); }
+      catch (error) { this.invalidate(); throw error; }
+      if (this.cachedRevision === null || JSON.stringify(current) !== JSON.stringify(expected)) {
+        this.invalidate();
+        throw new Error(`配置已变化，请刷新后重试：${this.file}`);
+      }
     }
-    return createHash('sha256').update(text).digest('hex');
+    return contentHash(bytes);
   }
 
   writeIfUnchanged(value: T, revision: string | null): void {
@@ -95,17 +112,20 @@ export class JsonFile<T> {
   }
 
   /** Roll back only our committed value; preserve any subsequent external edits. */
-  restoreIfUnchanged(previous: T, expected: T): void {
-    try {
-      const actual = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error();
-    } catch {
-      this.invalidate();
-      throw new Error(`配置已变化，保留当前文件：${this.file}`);
-    }
+  restoreIfUnchanged(previous: T, expected: T, originalRevision?: string | null): void {
     const revision = this.revision(expected);
-    try { this.writeIfUnchanged(previous, revision); }
+    if (revision === null) throw new Error(`配置已变化，保留当前文件：${this.file}`);
+    try {
+      if (originalRevision === null) {
+        fs.unlinkSync(this.file);
+        this.invalidate();
+      } else this.writeIfUnchanged(previous, revision);
+    }
     catch { throw new Error(`无法恢复配置文件：${this.file}`); }
+  }
+
+  verifyCachedValue(): void {
+    this.revision(this.read());
   }
 }
 

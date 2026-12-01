@@ -36,6 +36,7 @@ import { GITHUB_RELEASE_PAGE } from './releaseSources.js';
 import { providerBalance } from './providerBalance.js';
 import { diagnoseClient } from './clientDiagnostics.js';
 import { testClientConnection, cancelClientConnectionTest } from './clientConnectionTest.js';
+import { preferredProviderKey } from './providerCredentials.js';
 import { prepareClientHistory, recoverClientHistory, applyClientHistory, historyPreviewRevision, clientConnectionRevision, clientHistoryContext, CODEX_STATE_IDS, type PreparedClientHistory } from './agentHistory.js';
 import { assertClientsStopped, type HistoryContext } from './historyRepairIO.js';
 import { discoverHistoryProviderIds } from './agents/historyProviders.js';
@@ -181,11 +182,8 @@ function extractErr(text: string): string {
 export async function testProvider(deps: ActionDeps, payload: { providerId: string; model?: string }) {
   const p = deps.store.getProvider(payload.providerId);
   if (!p) return { ok: false, message: '供应商不存在' };
-  const key = p.apiKeys.find((k) => k.enabled && k.key);
-  let local = false;
-  try { local = ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(p.baseUrl).hostname); } catch { return { ok: false, message: '供应商地址无效' }; }
-  if (!key?.key && !local)
-    return { ok: false, message: '这家供应商还没有填 API Key' };
+  const key = preferredProviderKey(p);
+  if (!key) return { ok: false, message: '请检查供应商地址并启用密钥槽。公网服务还需要填写 API Key。' };
   const model = payload.model ?? p.models[0]?.id ?? '';
   if (!model) return { ok: false, message: '还没有配置模型' };
   const t0 = Date.now();
@@ -200,7 +198,7 @@ export async function testProvider(deps: ActionDeps, payload: { providerId: stri
       ir,
       {
         baseUrl: p.baseUrl,
-        apiKey: key?.key || '',
+        apiKey: key.key,
         format: p.format,
         model,
         maxTokens: 8,
@@ -286,15 +284,18 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
     headers: provider.headers, proxy: provider.proxy || deps.store.getSettings().proxy,
     keys: provider.apiKeys.map(k => ({ key: k.key, enabled: k.enabled })) });
   const startedConnection = connection(p), startedModels = new Set(p.models.map(m => m.id));
-  const key = p.apiKeys.find((k) => k.enabled && k.key);
+  const key = preferredProviderKey(p);
   const base = p.baseUrl.replace(/\/+$/, '');
   const urls = p.format === 'gemini'
     ? [`${base}${/\/v1(?:beta)?$/.test(base) ? '' : '/v1beta'}/models`]
     : [...new Set([`${base}${/\/v1$/.test(base) ? '' : '/v1'}/models`, `${base}/models`])];
-  const headers: Record<string, string> = p.format === 'anthropic'
-    ? { 'x-api-key': key?.key || '', 'anthropic-version': '2023-06-01' }
-    : p.format === 'gemini' ? { 'x-goog-api-key': key?.key || '' }
-    : { authorization: `Bearer ${key?.key || ''}` };
+  const headers: Record<string, string> = {};
+  if (p.format === 'anthropic') headers['anthropic-version'] = '2023-06-01';
+  if (key?.key.trim()) {
+    if (p.format === 'anthropic') headers['x-api-key'] = key.key;
+    else if (p.format === 'gemini') headers['x-goog-api-key'] = key.key;
+    else headers.authorization = `Bearer ${key.key}`;
+  }
   for (const url of urls) {
     try {
       const catalog = await readProviderModelPages(url, p.format, { ...headers, ...p.headers }, p.proxy || deps.store.getSettings().proxy || undefined);
@@ -482,6 +483,9 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
 
     case 'provider.save':
       return store.saveProvider(payload);
+    case 'provider.model.add':
+      store.appendProviderModel(payload.providerId, payload.modelId);
+      return { ok: true };
     case 'model.batch.preview':
       return manageModels(store, payload);
     case 'model.batch.apply':

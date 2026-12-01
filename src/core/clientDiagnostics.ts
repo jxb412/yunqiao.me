@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import type { ActionDeps } from './actions.js';
+import { preferredProviderKey } from './providerCredentials.js';
 import { getAdapter, type ConnectContext } from './agents/adapters.js';
 import { inspectAppliedPlan, jsonObject, readText } from './agents/configFiles.js';
 import { readOfficialCodexIdentity, getCoexistCatalog } from './gateway/coexist.js';
@@ -81,9 +82,12 @@ function inspectClient(deps: ActionDeps, payload: unknown): ClientDiagnosticRepo
       const selected = [state.model, ...Object.values(state.modelMap || {})].filter(Boolean);
       const modelsValid = selected.length > 0 && selected.every(id => provider!.models.some(model => model.id === id));
       add('models', modelsValid ? 'ok' : 'warning', '所选模型', modelsValid ? '默认模型与已设置的角色映射均在当前供应商模型列表中。' : '部分所选模型不在当前列表，请同步模型后重新配置；列表缺失不代表上游一定不可用。');
-      let local = false;
-      try { local = ['localhost', '127.0.0.1', '[::1]'].includes(new URL(provider.baseUrl).hostname); } catch { /* invalid handled by configuration check */ }
-      add('credential', official || local || provider.apiKeys.some(key => key.enabled && key.key) ? 'ok' : 'error', '凭据配置', official ? '当前选择使用本机官方登录，下方单独检查登录记录。' : local && !provider.apiKeys.some(key => key.enabled && key.key) ? '本地服务未设置 API Key，请确认服务允许匿名访问。' : provider.apiKeys.some(key => key.enabled && key.key) ? '至少存在一个已启用的 API Key；有效性与额度需在供应商页手动测试。' : '没有已启用且非空的 API Key，请在供应商页补全。');
+      const slot = preferredProviderKey(provider);
+      const credentialMessage = official ? '当前选择使用本机官方登录，下方单独检查登录记录。'
+        : !slot ? '请检查供应商地址并启用密钥槽。公网服务还需要填写 API Key。'
+        : slot.key.trim() ? '至少存在一个已启用的 API Key；有效性与额度需在供应商页手动测试。'
+        : '本机或局域网服务使用空密钥槽，请确认服务允许匿名访问。';
+      add('credential', official || slot ? 'ok' : 'error', '凭据配置', credentialMessage);
       if (automatic && adapter.matchesConfiguration) {
         try {
           const context: ConnectContext = { provider, model: state.model || '', modelMap: state.modelMap, mode: state.mode || 'gateway', authMode: state.authMode || 'api', permissionMode: state.permissionMode || 'preserve', skipOnboarding: state.skipOnboarding, previousBackup: state.backupPath, gatewayUrl: deps.gatewayUrl(), token: deps.store.settings.read().gatewayToken, globalProxy: deps.store.settings.read().proxy, modelCatalogPath: path.join(deps.store.dir, 'codex-model-catalog.json') };

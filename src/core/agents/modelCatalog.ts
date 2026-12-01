@@ -3,6 +3,7 @@ import { parse } from 'smol-toml';
 import type { AuroraStore } from '../store/index.js';
 import type { Provider, ProviderModel } from '../store/types.js';
 import { codexConfigPath } from '../codex.js';
+import { configuredProviderKeys } from '../providerCredentials.js';
 import { applyContextDefaults, defaultAutoCompactTokenLimit, isValidContextWindow } from '../modelContext.js';
 import { atomicWrite, readText } from './configFiles.js';
 import { nativeModelId, readNativeModelMetadata, validatedNativeModel } from './nativeModelMetadata.js';
@@ -39,13 +40,7 @@ function isGatewayChatCandidate(model: ProviderModel & { supported_endpoint_type
 }
 
 export function gatewayProviderAvailable(provider: Provider): boolean {
-  if (!provider.enabled || provider.official) return false;
-  try {
-    const url = new URL(provider.baseUrl);
-    if (!['http:', 'https:'].includes(url.protocol)) return false;
-    return provider.apiKeys.some(key => key.enabled && !!key.key)
-      || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-  } catch { return false; }
+  return provider.enabled && !provider.official && configuredProviderKeys(provider).length > 0;
 }
 
 /** Use exact local native templates; missing metadata falls back to ordinary API configuration. */

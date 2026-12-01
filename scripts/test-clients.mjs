@@ -5,6 +5,8 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { build } from 'esbuild';
+import { parse as parseJsonc } from 'jsonc-parser';
+import { parse as parseDotenv } from 'dotenv';
 import http from 'node:http';
 
 const workspace = path.resolve(import.meta.dirname, '..');
@@ -125,6 +127,58 @@ try {
   write(geminiFile, JSON.stringify({ security: { other: true }, model: { maxSessionTurns: 20 } })); write(envFile, 'CUSTOM=preserve\nGEMINI_API_KEY=old-secret\n');
   const g = gemini.connect(context);
   check('Gemini uses supported .env and auth settings while preserving others', () => { assert(g.ok, g.message); assert(read(envFile).includes('CUSTOM=preserve')); assert.match(read(envFile), /GOOGLE_GENAI_API_VERSION="v1beta"/); assert.equal(JSON.parse(read(geminiFile)).security.auth.selectedType, 'gemini-api-key'); assert.equal(JSON.parse(read(geminiFile)).model.maxSessionTurns, 20); assert(gemini.disconnect(g.backup).ok); });
+  check('Gemini dotenv preserves multiline values, shell layout, comments and effective model without leaking unrelated values', () => {
+    const notes = "NOTES='first-line\r\nGEMINI_MODEL=inside-other-value\r\nprivate-continuation'\r\n";
+    const src = '\uFEFF# introductory-comment\r\n' + notes
+      + 'export GEMINI_MODEL   = old   # private-inline\r\n'
+      + 'GEMINI_MODEL: another-model\t# second comment\r\n'
+      + 'GEMINI_API_KEY="old-fixture"\r\nGOOGLE_GEMINI_BASE_URL="https://fixture.invalid/?private-query=1"\r\n'
+      + 'GOOGLE_GENAI_API_VERSION=v1   \r\n \t\r\n';
+    write(envFile, src);
+    const view = gemini.preview(context); assert(view.ok, view.message);
+    const previewEnv = view.files.find(file => file.path === envFile);
+    assert(previewEnv && previewEnv.after.includes('prov_test/model-one'));
+    for (const marker of ['private-continuation', 'private-inline', 'old-fixture', 'private-query', 'inside-other-value', context.token]) {
+      assert(!JSON.stringify(view).includes(marker), 'Unexpected private value in preview');
+    }
+    const saved = gemini.connect({ ...context, expectedRevision: view.revision }); assert(saved.ok, saved.message);
+    const actual = read(envFile);
+    const expected = src.replace('= old   #', '= "prov_test/model-one"   #').replace(': another-model\t', ': "prov_test/model-one"\t')
+      .replace('"old-fixture"', JSON.stringify(context.token)).replace('"https://fixture.invalid/?private-query=1"', JSON.stringify(context.gatewayUrl))
+      .replace('API_VERSION=v1   ', 'API_VERSION="v1beta"   ');
+    assert.equal(actual === expected, true, 'Only managed value spans may change');
+    const parsed = parseDotenv(actual);
+    assert.equal(parsed.NOTES, parseDotenv(src).NOTES);
+    assert.equal(parsed.GEMINI_MODEL, 'prov_test/model-one');
+    assert.equal(parsed.GEMINI_API_KEY === context.token, true);
+    assert(gemini.disconnect(saved.backup).ok); assert.equal(read(envFile) === src, true);
+  });
+  check('Gemini preserves comments, CRLF, unrelated fields and edits only effective duplicate settings', () => {
+    const original = '\uFEFF{\r\n\t// private comment\r\n\t"model": {"name":"shadow"},\r\n\t"security":{"auth":{"selectedType":"shadow"}},\r\n\t"security":{"auth":{"selectedType":"old-auth"}},\r\n\t"model": {"name":"shadow","name":"old-model","maxSessionTurns":20}\r\n}\r\n';
+    write(geminiFile, original);
+    const view = gemini.preview(context); assert(view.ok, view.message);
+    assert(!JSON.stringify(view).includes('private comment'));
+    const saved = gemini.connect({ ...context, expectedRevision: view.revision }); assert(saved.ok, saved.message);
+    assert.equal(read(geminiFile), original.slice(1).replace('old-auth', 'gemini-api-key').replace('old-model', 'prov_test/model-one'));
+    assert(gemini.matchesConfiguration(context));
+    assert(gemini.disconnect(saved.backup).ok); assert.equal(read(geminiFile), original);
+    for (const text of ['{"security":{}, "model":{}}',
+      '{\r\n\t"security": {\r\n\t\t// note\r\n\t},\r\n\t"model": {"maxSessionTurns":20}\r\n}\r\n',
+      '{ "security": { "auth": "shadow" }, "security": { /* chosen */ }, "model": {"name":"shadow"}, "model": {} }']) {
+      write(geminiFile, text);
+      const saved = gemini.connect(context); assert(saved.ok, saved.message);
+      const errors = [], actual = parseJsonc(read(geminiFile), errors, { allowTrailingComma: false });
+      assert.deepEqual(errors, []); assert.equal(actual.security.auth.selectedType, 'gemini-api-key'); assert.equal(actual.model.name, 'prov_test/model-one');
+      if (text.includes('// note')) { assert(read(geminiFile).includes('// note')); assert(read(geminiFile).includes('\r\n\t"model": {"maxSessionTurns":20')); }
+      assert(gemini.disconnect(saved.backup).ok); assert.equal(read(geminiFile), text);
+    }
+    const beforeEnv = read(envFile);
+    for (const invalid of ['{"model":{},}', '{"security":{"auth":1}}']) {
+      write(geminiFile, invalid); assert(!gemini.preview(context).ok); assert(!gemini.connect(context).ok);
+      assert.equal(read(geminiFile), invalid); assert.equal(read(envFile), beforeEnv);
+    }
+    write(geminiFile, original.replace('old-model', 'restored-model'));
+  });
   check('Gemini direct config and exported script pin the requested API version and restore it', () => {
     const before = read(envFile), direct = { ...context, mode: 'direct', provider: { ...provider, format: 'gemini', baseUrl: 'https://fixture.invalid/proxy/v1' } };
     const result = gemini.connect(direct); assert.equal(result.ok, true, result.message);
@@ -132,6 +186,35 @@ try {
     assert.match(read(envFile), /GOOGLE_GENAI_API_VERSION="v1"/);
     assert.match(api.exportEnvScript(direct, 'gemini', 'darwin'), /export GOOGLE_GENAI_API_VERSION='v1'/);
     assert.equal(gemini.disconnect(result.backup).ok, true); assert.equal(read(envFile), before);
+  });
+  check('Gemini follows its active home for connect, restore and history, including pre-upgrade backups', () => {
+    const profile = path.join(isolated, 'custom gemini'), defaultHome = path.join(isolated, 'legacy profile');
+    const redirected = ['APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CODEX_SQLITE_HOME', 'CODEBUDDY_CONFIG_DIR'];
+    const savedEnv = Object.fromEntries(['GEMINI_CLI_HOME', 'USERPROFILE', 'HOME', 'AURORA_CLIENT_HOME', ...redirected].map(key => [key, process.env[key]]));
+    try {
+      process.env.USERPROFILE = defaultHome; process.env.HOME = defaultHome;
+      for (const key of redirected) process.env[key] = path.join(defaultHome, key);
+      process.env.AURORA_CLIENT_HOME = defaultHome; process.env.GEMINI_CLI_HOME = profile;
+      const legacy = gemini.connect(context); assert(legacy.ok, legacy.message);
+      assert.equal(legacy.path, path.join(defaultHome, '.gemini', 'settings.json'));
+      delete process.env.AURORA_CLIENT_HOME;
+      assert.deepEqual(gemini.configPaths(), ['settings.json', '.env'].map(name => path.join(profile, '.gemini', name)));
+      const moved = gemini.preview({ ...context, previousBackup: legacy.backup });
+      assert(!moved.ok); assert.match(moved.message, /恢复原配置/);
+      assert(!fs.existsSync(gemini.configPaths()[0]));
+      assert(gemini.disconnect(legacy.backup).ok); assert(!fs.existsSync(legacy.path));
+      const preview = gemini.preview(context); assert(preview.ok, preview.message);
+      assert.deepEqual(preview.files.map(file => file.path), gemini.configPaths());
+      const active = gemini.connect({ ...context, expectedRevision: preview.revision }); assert(active.ok, active.message);
+      assert.equal(active.path, path.join(profile, '.gemini', 'settings.json')); assert(!fs.existsSync(legacy.path));
+      assert(gemini.disconnect(active.backup).ok); assert(!fs.existsSync(active.path));
+      const transcript = path.join(profile, '.gemini', 'tmp', 'project', 'chats', 'session-example.json');
+      write(transcript, JSON.stringify({ sessionId: 'fixture-gemini-session', messages: [{ type: 'user', content: 'Fixture question' }] }));
+      assert(api.scanSessions().some(session => session.path === transcript && session.id === 'fixture-gemini-session'));
+      assert.equal(api.readSession(transcript)[0].text, 'Fixture question');
+    } finally {
+      for (const [key, value] of Object.entries(savedEnv)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
   });
   write(codexFile, original);
   const store = new api.AuroraStore(path.join(isolated, 'store'));

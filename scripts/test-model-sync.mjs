@@ -32,6 +32,22 @@ async function check(name, mutate, verify, response = { data: [{ id: 'existing',
   passed++; console.log('PASS', name);
 }
 try {
+  {
+    const p = store.saveProvider({ name: 'manual-model', baseUrl: endpoint, models: [{ id: 'old' }] });
+    const other = new AuroraStore(store.dir);
+    other.saveProvider({ id: p.id, models: [{ id: 'new-from-discovery', contextWindow: 98765 }] });
+    store.appendProviderModel(p.id, 'manual model');
+    const saved = store.getProvider(p.id);
+    assert.deepEqual(saved.models.map(m => m.id), ['new-from-discovery', 'manual model']);
+    assert.equal(saved.models[0].contextWindow, 98765);
+    store.appendProviderModel(p.id, 'new-from-discovery');
+    assert.deepEqual(store.getProvider(p.id), saved);
+    other.providers.invalidate();
+    other.deleteProvider(p.id);
+    assert.throws(() => store.appendProviderModel(p.id, 'another'), /已被删除/);
+    assert.equal(store.getProvider(p.id), undefined);
+    console.log('PASS Manual model addition keeps concurrent discoveries, metadata and deletions');
+  }
   await check('Deleted providers stay deleted after a delayed models response', p => store.deleteProvider(p.id), (result, current) => { assert.equal(result.ok, false); assert.equal(current, undefined); });
   await check('Concurrent model deletion and price/name edits survive synchronization', p => store.saveProvider({ ...p, name: 'edited', models: [{ id: 'existing', inputPrice: 9, capabilities: { tools: true } }] }), (result, current) => {
     assert.equal(result.ok, true); assert.equal(result.added, 1); assert.equal(current.name, 'edited');

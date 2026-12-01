@@ -51,6 +51,23 @@ try {
         assert.equal(detect(id).command, fs.realpathSync.native(exe));
       }
     });
+    check(`${platform}: VS Code portable and explicit extension directories use the editor's precedence`, () => {
+      const profile = path.join(home, 'portable profile'), portable = path.join(profile, 'VS Code Data');
+      const override = path.join(profile, 'explicit extensions'), expected = 'saoudrizwan.claude-dev';
+      const writeExtension = (root, version) => {
+        const directory = path.join(root, expected + '-' + version);
+        json(path.join(directory, 'package.json'), { publisher: 'saoudrizwan', name: 'claude-dev', main: './extension.js', version });
+        write(path.join(directory, 'extension.js'));
+      };
+      writeExtension(path.join(profile, '.vscode', 'extensions'), '1.0.0');
+      writeExtension(path.join(portable, 'extensions'), '2.0.0');
+      const discover = environment => api.detectAdditionalClient('cline', { platform, home: profile, environment });
+      assert.equal(discover({ VSCODE_PORTABLE: portable }).version, '2.0.0');
+      assert.equal(discover({ VSCODE_PORTABLE: portable, VSCODE_EXTENSIONS: override }).installed, false);
+      writeExtension(override, '3.0.0');
+      assert.equal(discover({ VSCODE_PORTABLE: portable, VSCODE_EXTENSIONS: override }).version, '3.0.0');
+      assert.equal(api.detectAdditionalClient('cline', { platform, home: profile, isolated: true, environment: { VSCODE_PORTABLE: portable } }).version, '1.0.0');
+    });
     check(`${platform}: extension identity and runnable entrypoint are both required`, () => {
       const root = path.join(home, '.vscode', 'extensions'), folder = path.join(root, 'saoudrizwan.claude-dev-4.1.28');
       const metadata = { publisher: 'other', name: 'claude-dev', version: '4.1.28', main: './dist/extension.js' };

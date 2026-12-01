@@ -16,8 +16,9 @@ import { GatewayServer, resetGateway } from '../core/gateway/server.js';
 import { runAction, type ActionDeps } from '../core/actions.js';
 import type { UsageRecord } from '../core/store/types.js';
 import { onDetectionUpdated } from '../core/agents/detectionAsync.js';
+import { AGENT_ADAPTERS } from '../core/agents/adapters.js';
 import { createGatewayPowerPolicy } from './gatewayPower.js';
-import { readConfigBackup, writeConfigBackup } from './configBackup.js';
+import { readConfigBackup, writeConfigBackup, writeManualConfigBackup } from './configBackup.js';
 
 const DEV = process.env.AURORA_DEV === '1' && !app.isPackaged;
 const UI_URL = process.env.AURORA_UI_URL || 'http://localhost:5199';
@@ -184,7 +185,12 @@ async function handleAction(action: string, payload: any) {
     case 'app.export': {
       const r = await dialog.showSaveDialog({ defaultPath: path.join(app.getPath('documents'), `yunqiao.me-backup-${Date.now()}.json`), filters: [{ name: '云桥 AI 配置备份（含密钥，请妥善保管）', extensions: ['json'] }] });
       if (r.canceled || !r.filePath) return { ok: false };
-      writeConfigBackup(r.filePath, store.exportAll());
+      const clientFiles = AGENT_ADAPTERS.flatMap(adapter => {
+        try { return adapter.configPaths(); } catch { return []; }
+      });
+      const userData = app.getPath('userData');
+      const memberFiles = ['member-installation.json', 'member-installation.enc', 'member-session.enc'].map(name => path.join(userData, name));
+      writeManualConfigBackup(r.filePath, store, [...clientFiles, ...memberFiles]);
       return { ok: true, path: r.filePath };
     }
     case 'app.import': {

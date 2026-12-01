@@ -1,5 +1,6 @@
 import type { AuroraStore, ApiKey, Provider, ProviderModel, RouteMode } from '../store/index.js';
 import { nowIso } from '../util.js';
+import { configuredProviderKeys } from '../providerCredentials.js';
 
 export interface Candidate {
   provider: Provider;
@@ -31,20 +32,13 @@ export class Router {
 
   private keysOf(p: Provider): ApiKey[] {
     const now = Date.now();
-    let allowsEmpty = false;
-    try {
-      const host = new URL(p.baseUrl).hostname.replace(/^\[|\]$/g, '');
-      allowsEmpty = host === 'localhost' || host === '::1' || /^127\.|^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(host);
-    } catch { return []; }
-    const usable = p.apiKeys.filter((k) => {
-      if (!k.enabled) return false;
+    return configuredProviderKeys(p).filter((k) => {
       const slot = JSON.stringify([p.id, k.id]), cooldown = this.volatileCooldowns.get(slot);
       if (cooldown && cooldown.key === k.key && cooldown.until > now) return false;
       if (cooldown) this.volatileCooldowns.delete(slot);
       if (k.cooldownUntil && new Date(k.cooldownUntil).getTime() > now) return false;
-      return !!k.key.trim() || allowsEmpty;
+      return true;
     });
-    return usable;
   }
 
   private pickKey(p: Provider): ApiKey | undefined {

@@ -56,6 +56,38 @@ try {
   const assertStates = (fixture, before) => { assert.equal(JSON.stringify(fixture.store.listAgents()), before.cached); assertSnapshot(before.disk); };
   const assertNoSecrets = result => { const value = JSON.stringify(result); for (const secret of [secretFault, 'fixture-provider-key', 'fixture-gateway-token', 'fixture-refresh-private', 'fixture-external-private']) assert(!value.includes(secret)); };
   const assertAuth = fixture => assert.equal(read(fixture.auth), fixture.authBytes);
+  await check('A native edit during planning survives apply, and a fresh preview can safely include it', async () => {
+    for (const agentId of ['claude-code', 'codex-cli', 'claude-desktop', 'gemini-cli']) {
+      const f = fixture('native-edit-' + agentId);
+      const adapter = api.getAdapter(agentId);
+      const file = adapter.configPaths()[0];
+      const toml = agentId === 'codex-cli';
+      write(file, toml ? 'custom = "original"\n' : '{"custom":"original"}\n');
+      const external = toml ? 'custom = "external"\n' : '{"custom":"external"}\n';
+      const ctx = { provider: f.provider, model: 'claude-sonnet-4-6', mode: 'gateway', gatewayUrl: f.deps.gatewayUrl(), token: 'fixture-only', historyProviderIds: [] };
+      const readFile = fs.readFileSync;
+      let changed = false, result;
+      fs.readFileSync = function(first, ...rest) {
+        const bytes = readFile.call(this, first, ...rest);
+        if (!changed && typeof first === 'string' && path.resolve(first) === path.resolve(file)) {
+          changed = true;
+          write(file, external);
+        }
+        return bytes;
+      };
+      try { result = adapter.connect(ctx); } finally { fs.readFileSync = readFile; }
+      assert(changed, agentId);
+      assert.equal(result.ok, false, agentId + ' overwrote a native edit during planning');
+      assert.equal(read(file), external);
+      const preview = adapter.preview(ctx);
+      assert(preview.ok, preview.message);
+      const retry = adapter.connect({ ...ctx, expectedRevision: preview.revision });
+      assert(retry.ok, retry.message);
+      assert.match(read(file), /external/);
+      assert(adapter.disconnect(retry.backup).ok);
+      assert.equal(read(file), external);
+    }
+  });
   await check('Offline gateways allow configuration and restore, and still report connection tests as offline', async () => {
     for (const agentId of ['codex-cli', 'copilot-cli']) {
       const f = fixture('stopped-gateway-' + agentId);

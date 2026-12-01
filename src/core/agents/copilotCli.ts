@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { applyEdits, modify, parseTree, type ParseError } from 'jsonc-parser/lib/esm/main.js';
-import { jsonObject, restorePlanSnapshot, planned, type PlannedFile } from './configFiles.js';
+import { jsonObject, restorePlanSnapshot, plannedJson, snapshotConfigText, type PlannedFile } from './configFiles.js';
 import { isValidContextWindow } from '../modelContext.js';
 import type { ProviderModel } from '../store/types.js';
 
@@ -25,7 +25,7 @@ function availableProviderName(registry: Record<string, unknown>): string {
 }
 
 /** Copilot reads settings as JSONC, with the last occurrence of a key taking precedence. */
-function selectModel(file: PlannedFile, model: string): string {
+function selectModel(file: Pick<PlannedFile, 'before' | 'existed' | 'path'>, model: string): string {
   if (!file.existed) return JSON.stringify({ model }, null, 2) + '\n';
   const bom = file.before.startsWith('\uFEFF') ? '\uFEFF' : '';
   const text = file.before.slice(bom.length), errors: ParseError[] = [];
@@ -44,7 +44,7 @@ function selectModel(file: PlannedFile, model: string): string {
 export function copilotCliPlan(paths: [string, string], endpoint: { baseUrl: string; apiKey: string; model: string }, model: ProviderModel, backup?: string): PlannedFile[] {
   const [registryPath, settingsPath] = paths;
   if (path.relative(registryPath, settingsPath) === '') throw new Error('Copilot CLI 的模型目录和 settings.json 不能使用同一个文件');
-  const registryFile = planned(registryPath, ''), settingsFile = planned(settingsPath, '');
+  const registryFile = snapshotConfigText(registryPath), settingsFile = snapshotConfigText(settingsPath);
   const registry = jsonObject(registryPath, registryFile);
   const providers = registryEntries(registry, 'providers'), models = registryEntries(registry, 'models');
   // Compute the same unused name on every switch, including when a user's own provider is named "yunqiao".
@@ -66,5 +66,5 @@ export function copilotCliPlan(paths: [string, string], endpoint: { baseUrl: str
     ...(hasOutput ? { maxOutputTokens: output } : {}),
     ...(hasContext && hasOutput && context > output ? { maxPromptTokens: context - output } : {}),
   }];
-  return [{ ...registryFile, after: JSON.stringify(registry, null, 2) + '\n' }, { ...settingsFile, after: selectModel(settingsFile, `${name}/selected`) }];
+  return [plannedJson(registryFile, registry), { ...settingsFile, after: selectModel(settingsFile, `${name}/selected`) }];
 }

@@ -63,7 +63,10 @@ const mock = http.createServer(async (req, res) => {
 let api, store, deps, gateway, providers;
 try {
   const bundle = path.join(scratch, 'connection.cjs');
-  await build({ stdin: { contents: "export * from './src/core/actions.ts'; export * from './src/core/store/index.ts'; export * from './src/core/gateway/server.ts'; export * from './src/core/gateway/security.ts';", resolveDir: workspace, loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent' });
+  await build({ stdin: { contents: ["export * from './src/core/actions.ts';", "export * from './src/core/store/index.ts';",
+    "export * from './src/core/gateway/server.ts';", "export * from './src/core/gateway/security.ts';",
+    "export * from './src/core/gateway/router.ts';", "export * from './src/core/agents/modelCatalog.ts';",
+    "export * from './src/core/protocol/index.ts';"].join('\n'), resolveDir: workspace, loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent' });
   api = createRequire(import.meta.url)(bundle);
   const mockUrl = await listen(mock);
   fs.mkdirSync(path.join(process.env.AURORA_CLIENT_HOME, '.codex'), { recursive: true });
@@ -89,6 +92,57 @@ try {
   const assertPrivate = result => { for (const marker of [...secrets, scratch, mockUrl]) assert(!JSON.stringify(result).includes(marker), 'Private response escaped'); assert(!('sample' in result)); };
   const protocols = [['workbuddy', 'openai-chat', '/v1/chat/completions'], ['codex-cli', 'openai-responses', '/v1/responses'], ['claude-code', 'anthropic', '/v1/messages'], ['gemini-cli', 'gemini', '/v1beta/models/ok:generateContent']];
 
+  await check('IP boundaries, disabled slots, cooldowns and all anonymous protocol headers agree with routing', () => {
+    const slot = { id: 'local', key: '', enabled: true, weight: 1 };
+    const keyless = { ...providers['openai-chat'], apiKeys: [slot] };
+    const available = (provider, configured, routable = configured) => {
+      assert.equal(api.gatewayProviderAvailable(provider), configured, provider.baseUrl);
+      const router = new api.Router({ getProvider: () => provider });
+      assert.equal(router.resolveProviderModel(provider.id, 'ok').candidates.length > 0, routable);
+    };
+    for (const host of ['localhost', '[::1]', '127.0.0.2', '127.255.255.254', '10.255.0.1', '192.168.1.4', '172.16.0.1', '172.31.255.254']) {
+      available({ ...keyless, baseUrl: 'http://' + host }, true);
+    }
+    for (const host of ['172.15.255.254', '172.32.0.1', '192.169.0.1', '100.64.0.1', '[fd00::1]', '10.example.test', '127.0.0.2.example.test']) {
+      available({ ...keyless, baseUrl: 'https://' + host }, false);
+    }
+    available({ ...keyless, baseUrl: 'http://127.0.0.2', apiKeys: [] }, false);
+    available({ ...keyless, baseUrl: 'http://127.0.0.2', apiKeys: [{ ...slot, enabled: false }] }, false);
+    available({ ...keyless, baseUrl: 'http://127.0.0.2', apiKeys: [{ ...slot, cooldownUntil: new Date(Date.now() + 60000).toISOString() }] }, true, false);
+    available({ ...keyless, baseUrl: 'https://example.test', apiKeys: [{ ...slot, key: 'apikey' }] }, true);
+    for (const [, format] of protocols) {
+      const ir = api.parseClientRequest('openai-chat', { model: 'ok', messages: [{ role: 'user', content: 'OK' }] });
+      const req = api.buildUpstreamHttp(ir, { baseUrl: 'http://127.0.0.2', apiKey: '', model: 'ok', format }, 'openai-chat');
+      for (const header of ['authorization', 'x-api-key', 'x-goog-api-key']) assert(!Object.hasOwn(req.headers, header));
+    }
+  });
+  await check('loopback anonymous provider supports model listing, setup, supplier test and both client test paths', async () => {
+    let posts = 0;
+    const server = http.createServer((req, res) => {
+      if (req.headers.authorization || req.headers['x-api-key'] || req.headers['x-goog-api-key']) return json(res, { error: { message: 'unexpected credential' } }, 401);
+      if (req.url === '/v1/models') return json(res, { data: [{ id: 'ok' }] });
+      if (req.url !== '/v1/chat/completions') return json(res, {}, 404);
+      req.resume(); posts++;
+      json(res, { id: 'local', model: 'ok', choices: [{ index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }] });
+    });
+    // macOS lo0 normally has only 127.0.0.1 assigned. The range checks above run on every OS.
+    const baseUrl = await listen(server, process.platform === 'darwin' ? '127.0.0.1' : '127.0.0.2');
+    const local = store.saveProvider({ name: 'Anonymous fixture', enabled: true, baseUrl, format: 'openai-chat', models: [{ id: 'ok' }] });
+    const payload = { agentId: 'copilot-cli', providerId: local.id, model: 'ok', mode: 'gateway' };
+    assert((await api.runAction(deps, 'agent.preview', payload)).ok);
+    assert((await api.fetchProviderModels(deps, payload)).ok);
+    assert((await api.testProvider(deps, payload)).ok);
+    for (const target of ['local', 'upstream']) {
+      const result = await call({ agentId: 'copilot-cli', providerId: local.id, target });
+      assert(result.ok, JSON.stringify(result));
+    }
+    assert.equal(posts, 3);
+    store.saveProvider({ id: local.id, apiKeys: [] });
+    assert(!(await api.runAction(deps, 'agent.preview', payload)).ok);
+    assert(!(await api.testProvider(deps, payload)).ok);
+    assert.equal((await call({ providerId: local.id })).reason, 'missing_key');
+    assert.equal(posts, 3);
+  });
   await check('direct tests make exactly one real model request in each supplier protocol', async () => {
     for (const [agentId, format, endpoint] of protocols) {
       const before = requests.length;

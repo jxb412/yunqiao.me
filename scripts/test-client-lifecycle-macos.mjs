@@ -148,16 +148,16 @@ try {
     assert.throws(() => api.macTerminalCommand('/tmp/codex\nwhoami', f.home));
   });
   await check('Terminal pins custom and default config directories without exposing credentials or unrelated overrides', async () => {
-    for (const [agentId, binary, key, folder] of [['codex-cli', 'codex', 'CODEX_HOME', '.codex'], ['claude-code', 'claude', 'CLAUDE_CONFIG_DIR', '.claude']]) {
+    for (const [agentId, binary, key, folder] of [['codex-cli', 'codex', 'CODEX_HOME', '.codex'], ['claude-code', 'claude', 'CLAUDE_CONFIG_DIR', '.claude'], ['gemini-cli', 'gemini', 'GEMINI_CLI_HOME', '']]) {
       const f = fixture({ isolatedHome: () => undefined });
       const command = path.join(f.home, binary); fs.writeFileSync(command, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
       const target = await f.driver.resolveTarget(agentId, { kind: 'cli', name: binary, binaries: [binary] }, { installed: true, configured: false, command });
       const custom = path.join(f.home, "custom ' config; $(touch no) `id`");
-      f.host.configurationEnvironment = () => ({ [key]: custom, OPENAI_API_KEY: 'fixture-secret-api-key', ANTHROPIC_AUTH_TOKEN: 'fixture-secret-auth', GEMINI_CLI_HOME: '/unrelated/gemini' });
+      f.host.configurationEnvironment = () => ({ OPENAI_API_KEY: 'fixture-secret-api-key', ANTHROPIC_AUTH_TOKEN: 'fixture-secret-auth', GEMINI_CLI_HOME: '/unrelated/gemini', [key]: custom });
       await f.driver.openTerminal(target, f.home);
       let request = JSON.parse(f.state.calls.at(-1).args.at(-1));
       assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(command), f.home, { ...(agentId === 'claude-code' ? { HOME: f.home } : {}), [key]: custom }));
-      assert(!request.command.includes('fixture-secret')); assert(!request.command.includes('GEMINI_CLI_HOME'));
+      assert(!request.command.includes('fixture-secret')); assert.equal(request.command.includes('GEMINI_CLI_HOME'), agentId === 'gemini-cli');
       f.host.configurationEnvironment = () => ({}); await f.driver.openTerminal(target, f.home);
       request = JSON.parse(f.state.calls.at(-1).args.at(-1));
       assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(command), f.home, agentId === 'claude-code' ? { HOME: f.home, CLAUDE_CONFIG_DIR: undefined } : { [key]: path.join(f.home, folder) }));
@@ -175,6 +175,17 @@ try {
         const customPaths = spawnSync(process.execPath, ['-e', 'process.stdout.write(JSON.stringify(require(process.argv[1]).getAdapter("claude-code").configPaths()))', output], { env: { HOME: f.home, USERPROFILE: f.home, CLAUDE_CONFIG_DIR: custom }, encoding: 'utf8', windowsHide: true });
         assert.equal(customPaths.status, 0, customPaths.stderr);
         assert.deepEqual(JSON.parse(customPaths.stdout), [path.join(custom, 'settings.json'), path.join(custom, '.claude.json')]);
+      }
+      if (agentId === 'gemini-cli') {
+        f.host.configurationEnvironment = () => ({ GEMINI_CLI_HOME: 'relative profile' });
+        await f.driver.openTerminal(target, f.home);
+        request = JSON.parse(f.state.calls.at(-1).args.at(-1));
+        assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(command), f.home, { GEMINI_CLI_HOME: path.resolve('relative profile') }));
+        f.host.isolatedHome = () => f.home;
+        await f.driver.openTerminal(target, f.home);
+        request = JSON.parse(f.state.calls.at(-1).args.at(-1));
+        assert.equal(request.command, api.macTerminalCommand(fs.realpathSync.native(command), f.home, { GEMINI_CLI_HOME: f.home }));
+        continue;
       }
       f.host.configurationEnvironment = () => ({ [key]: 'relative-private-path' }); const count = f.state.calls.length;
       await assert.rejects(() => f.driver.openTerminal(target, f.home), error => /配置目录无效/.test(error.message) && !error.message.includes('private'));

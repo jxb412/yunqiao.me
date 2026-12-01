@@ -6,17 +6,19 @@ import type { AgentId, Provider } from '../store/types.js';
 import { nowIso } from '../util.js';
 import { defaultAutoCompactTokenLimit, isValidContextWindow } from '../modelContext.js';
 import { detectCodingDesktop, clearDesktopDetectionCache, type CodingDesktopDetection } from '../desktopDetection.js';
-import { cliCandidates, desktopCandidates, type ClientPathContext } from '../clientPaths.js';
+import { cliCandidates, desktopCandidates, geminiCliHome, type ClientPathContext } from '../clientPaths.js';
 import { detectAdditionalClient, isEditorExtension } from '../manualClientDetection.js';
 import { CLAUDE_DESKTOP_PROFILE, claudeDesktopConfigFiles, claudeDesktopRestorePaths, resolveClaudeDesktopConfig } from '../claudeDesktopPaths.js';
 import { readOfficialCodexIdentity, codexCoexistBaseUrl, CODEX_COEXIST_BASE_PATH } from '../gateway/coexist.js';
 import { codexHistoryBasePath } from '../gateway/historyRoute.js';
 import { nativeDirectParameters } from './directConnection.js';
+import { preferredProviderKey } from '../providerCredentials.js';
 import { copilotCliPaths, copilotCliPlan } from './copilotCli.js';
+import { updateGeminiSettings } from './geminiSettings.js';
 import { claudeDesktopModels, isClaudeDesktopModel } from './claudeDesktopModels.js';
 import { discoverHistoryProviderIds, detachManagedHistoryProviders, withHistoryProviderAliases, clearManagedHistoryTarget } from './historyProviders.js';
 import { isGatewayCatalogPath, readManagedGatewayModelCatalog } from './catalogStorage.js';
-import { applyPlan, restorePlan, backupPlanFiles, jsonObject, planned, plannedJson, readText, patchToml, patchEnv, redactConfig, digest, type PlannedFile } from './configFiles.js';
+import { applyPlan, restorePlan, backupPlanFiles, checkPlannedConfigSize, jsonObject, plannedJson, snapshotConfigText, patchToml, patchEnv, redactConfig, digest, type PlannedFile } from './configFiles.js';
 
 export interface ConnectContext {
   provider: Provider;
@@ -98,7 +100,7 @@ export function connectionParameters(ctx: ConnectContext, protocol: string): { b
   } else if (protocol === 'openai-chat' || protocol === 'openai-responses') {
     baseUrl += '/v1';
   }
-  const apiKey = ctx.mode === 'gateway' ? ctx.token || '' : ctx.provider.apiKeys.find(k => k.enabled && k.key)?.key || '';
+  const apiKey = ctx.mode === 'gateway' ? ctx.token || '' : preferredProviderKey(ctx.provider)?.key || '';
   if (ctx.mode === 'gateway' && !apiKey) throw new Error('本地网关令牌尚未生成，请先启动网关');
   if (/\r|\n/.test(apiKey) || /[\r\n\u0000]/.test(ctx.model)) throw new Error('密钥或模型名不能包含换行符');
   return { baseUrl, apiKey, model: ctx.mode === 'gateway' ? `${ctx.provider.id}/${ctx.model}` : ctx.model, ...(apiVersion ? { apiVersion } : {}) };
@@ -118,8 +120,7 @@ function validate(ctx: ConnectContext, adapter: AgentAdapter): void {
     if (!identity.available) throw new Error(identity.message);
     if (!ctx.modelCatalogPath) throw new Error('缺少本地共存模型目录');
   }
-  const providerHost = new URL(ctx.provider.baseUrl).hostname;
-  if (!officialChoice && !ctx.provider.apiKeys.some(k => k.enabled && k.key) && !['localhost', '127.0.0.1', '[::1]'].includes(providerHost)) throw new Error('请先填写并启用供应商 API Key');
+  if (!officialChoice && !preferredProviderKey(ctx.provider)) throw new Error('请检查供应商地址并启用密钥槽。公网服务还需要填写 API Key。');
   if (!ctx.provider.models.some(m => m.id === ctx.model)) throw new Error('此模型不在所选供应商的模型列表中');
   if (ctx.mode === 'direct' && ctx.provider.format !== adapter.protocol) throw new Error('直连模式要求供应商与客户端协议一致；请选择本地网关接入');
   if (adapter.id === 'claude-desktop' && !isClaudeDesktopModel(ctx.model)) throw new Error('Claude Desktop 需要包含 Claude 型号的模型 ID 或供应商路由。请同步并选择兼容模型。');
@@ -155,7 +156,8 @@ function makeAdapter(spec: AdapterSpec): AgentAdapter {
         if (ctx.permissionMode === 'full-access') base.warnings.push('已选择完全访问：客户端可执行命令和修改文件，操作前不再逐项请求批准。组织策略、工作区信任与客户端首次确认仍由客户端执行。');
         if (spec.support === 'manual') return { ...base, ok: true, message: spec.supportNote, manual: { ...connectionParameters(ctx, this.protocol), apiKey: '••••••••' } };
         const files = spec.plan!(ctx);
-        return { ...base, warnings: [...base.warnings, ...(spec.previewWarnings?.(ctx, files) || [])], ok: true, message: '将先备份现有配置，再应用以下变更。预览中的密钥已隐藏。', revision: planRevision(files), files: files.map(f => ({ ...f, before: redactConfig(f.before), after: redactConfig(f.after) })) };
+        files.forEach(checkPlannedConfigSize);
+        return { ...base, warnings: [...base.warnings, ...(spec.previewWarnings?.(ctx, files) || [])], ok: true, message: '将先备份现有配置，再应用以下变更。预览中的密钥已隐藏。', revision: planRevision(files), files: files.map(f => ({ ...f, before: redactConfig(f.before, f.path), after: redactConfig(f.after, f.path) })) };
       } catch (error) { return { ...base, ok: false, message: String((error as Error).message) }; }
     },
     connect(ctx) {
@@ -190,7 +192,7 @@ const claudeCode = makeAdapter({
   warnings: ['项目级配置、系统环境变量和组织策略可能覆盖用户级设置；正在运行的会话请重启后验证。'],
   previewWarnings: ctx => ctx.skipOnboarding ? ['已选择跳过 Claude Code 首次登录引导：仅写入本机初始化标记，仍需有效的供应商 API Key；不会创建官方登录或订阅。工作区信任与权限首次确认仍由客户端处理。'] : [],
   plan(ctx) {
-    const file = claudeCodeConfig(), settings = jsonObject(file), ep = connectionParameters(ctx, 'anthropic');
+    const file = snapshotConfigText(claudeCodeConfig()), settings = jsonObject(file.path, file), ep = connectionParameters(ctx, 'anthropic');
     if (settings.env && (typeof settings.env !== 'object' || Array.isArray(settings.env))) throw new Error('Claude Code env 必须是对象');
     if (settings.forceLoginMethod || settings.forceLoginOrgUUID) throw new Error('Claude Code 当前配置限制了官方或组织登录，可能阻止供应商 API 接入。请先在原客户端核对登录策略；原配置未修改');
     if (['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'].some(key => ['1', 'true'].includes(String(settings.env?.[key]).toLowerCase()))) throw new Error('Claude Code 当前启用了云平台认证，无法同时使用供应商 API 接入。请先在原客户端关闭相应云平台模式；原配置未修改');
@@ -204,22 +206,23 @@ const claudeCode = makeAdapter({
     for (const role of ['opus', 'sonnet', 'haiku']) { const model = ctx.modelMap?.[role] || ctx.model; settings.env[`ANTHROPIC_DEFAULT_${role.toUpperCase()}_MODEL`] = ctx.mode === 'gateway' ? `${ctx.provider.id}/${model}` : model; }
     const files: PlannedFile[] = [{ ...plannedJson(file, settings), ...(ctx.permissionMode === 'full-access' ? { permissionScope: { kind: 'claude-execution-v1' as const } } : {}) }], onboarding = claudeOnboardingConfig();
     const previousOnboarding = ctx.previousBackup ? backupPlanFiles('claude-code', ctx.previousBackup, claudeCodePaths()).find(entry => entry.path === onboarding) : undefined;
-    if (previousOnboarding?.ownedJson && jsonObject(onboarding).hasCompletedOnboarding !== true) throw new Error('Claude 引导标记已被其他程序修改，请先核对后重新预览');
-    if (ctx.skipOnboarding) {
-      const global = jsonObject(onboarding);
-      if (global.hasCompletedOnboarding === true) files.push({ ...planned(onboarding, readText(onboarding)), ownedJson: 'claude-onboarding-v1' });
-      else { global.hasCompletedOnboarding = true; files.push({ ...plannedJson(onboarding, global), ownedJson: 'claude-onboarding-v1' }); }
-    } else if (previousOnboarding) {
-      // Keep the first original in the transaction after turning off future
-      // onboarding changes. Native startup state is only reset by full restore.
-      files.push({ ...planned(onboarding, readText(onboarding)), ...(previousOnboarding.ownedJson ? { ownedJson: previousOnboarding.ownedJson } : {}) });
+    if (ctx.skipOnboarding || previousOnboarding) {
+      const snapshot = snapshotConfigText(onboarding);
+      let plan: PlannedFile = { ...snapshot, after: snapshot.before };
+      if (ctx.skipOnboarding || previousOnboarding?.ownedJson) {
+        const global = jsonObject(onboarding, snapshot);
+        if (previousOnboarding?.ownedJson && global.hasCompletedOnboarding !== true) throw new Error('Claude 引导标记已被其他程序修改，请先核对后重新预览');
+        if (ctx.skipOnboarding && global.hasCompletedOnboarding !== true) plan = plannedJson(snapshot, { ...global, hasCompletedOnboarding: true });
+        plan.ownedJson = 'claude-onboarding-v1';
+      }
+      files.push(plan);
     }
     return files;
   },
 });
 export function codexPlan(ctx: ConnectContext): PlannedFile[] {
   const file = codexConfig(), ep = connectionParameters(ctx, 'openai-responses');
-  const before = readText(file);
+  const snapshot = snapshotConfigText(file), before = snapshot.before;
   let current: any;
   try { current = parseToml(before.replace(/^\uFEFF/, '')); }
   catch { throw new Error('原 Codex 配置不是有效的 TOML，已停止修改；请在原客户端检查配置。'); }
@@ -312,7 +315,7 @@ export function codexPlan(ctx: ConnectContext): PlannedFile[] {
       : { name: '云桥历史兼容', base_url: aliasBaseUrl, wire_api: 'responses', experimental_bearer_token: ep.apiKey, requires_openai_auth: false, stream_idle_timeout_ms: 300000 };
     text = withHistoryProviderAliases(text, [...detached.ids, ...ids], aliasTransport, true);
   } catch { text = clearManagedHistoryTarget(text); }
-  return [{ ...planned(file, text), ...(ctx.permissionMode === 'full-access' ? { permissionScope: { kind: 'codex-execution-v1' as const, ...(typeof current.profile === 'string' ? { profile: current.profile } : {}) } } : {}) }];
+  return [{ ...snapshot, after: text, ...(ctx.permissionMode === 'full-access' ? { permissionScope: { kind: 'codex-execution-v1' as const, ...(typeof current.profile === 'string' ? { profile: current.profile } : {}) } } : {}) }];
 }
 const CODEX_CONTEXT_WARNING = '应用上下文窗口时，自动压缩阈值同步设为其 90%（向下取整，至少 1 Token），修改后需重启客户端。网关与共存模式按模型目录分别设置，并清除旧的全局窗口和阈值覆盖，让切换模型时使用各自的设置。';
 const CODEX_PROVIDER_WARNING = '先保存客户端配置，并为可确认的旧会话供应商补充兼容配置；历史备份与整理随后尝试，客户端运行中或个别历史异常都不影响保存。保存工作后重启客户端加载新配置。';
@@ -371,15 +374,17 @@ const claudeDesktop = makeAdapter({
     const selected = resolveClaudeDesktopConfig();
     if (!selected.root) throw new Error(selected.reason);
     const [normal, thirdParty, metaFile, profileFile] = claudeDesktopConfigFiles(selected.root), ep = connectionParameters(ctx, 'anthropic');
-    const main = jsonObject(normal); main.deploymentMode = '3p';
-    const third = jsonObject(thirdParty); third.deploymentMode = '3p';
-    const meta = jsonObject(metaFile);
+    const normalSnapshot = snapshotConfigText(normal), thirdSnapshot = snapshotConfigText(thirdParty);
+    const metaSnapshot = snapshotConfigText(metaFile), profileSnapshot = snapshotConfigText(profileFile);
+    const main = jsonObject(normal, normalSnapshot); main.deploymentMode = '3p';
+    const third = jsonObject(thirdParty, thirdSnapshot); third.deploymentMode = '3p';
+    const meta = jsonObject(metaFile, metaSnapshot);
     if (meta.entries && !Array.isArray(meta.entries)) throw new Error('Claude Desktop profile 索引 entries 不是数组');
     meta.entries = (meta.entries || []).filter((x: any) => x?.id !== DESKTOP_PROFILE); meta.entries.push({ id: DESKTOP_PROFILE, name: '云桥 AI' }); meta.appliedId = DESKTOP_PROFILE;
-    const profile = jsonObject(profileFile);
+    const profile = jsonObject(profileFile, profileSnapshot);
     Object.assign(profile, { inferenceProvider: 'gateway', inferenceGatewayBaseUrl: ctx.mode === 'gateway' ? ep.baseUrl + '/claude-desktop' : ep.baseUrl, inferenceGatewayAuthScheme: 'bearer', inferenceGatewayApiKey: ep.apiKey,
       inferenceModels: claudeDesktopModels(ctx.provider, ctx.model) });
-    return [plannedJson(normal, main), plannedJson(thirdParty, third), plannedJson(metaFile, meta), plannedJson(profileFile, profile)];
+    return [plannedJson(normalSnapshot, main), plannedJson(thirdSnapshot, third), plannedJson(metaSnapshot, meta), plannedJson(profileSnapshot, profile)];
   },
 });
 claudeDesktop.restorePaths = backup => claudeDesktopRestorePaths(backup);
@@ -404,16 +409,30 @@ const copilotCli = makeAdapter({
     return copilotCliPlan(copilotPaths(), connectionParameters(ctx, 'openai-chat'), model, ctx.previousBackup);
   },
 });
+function geminiConfigPaths(root = geminiCliHome(home(), envDir('GEMINI_CLI_HOME', home()))): [string, string] {
+  return [path.join(root, '.gemini', 'settings.json'), path.join(root, '.gemini', '.env')];
+}
 const geminiCli = makeAdapter({
   id: 'gemini-cli', name: 'Gemini CLI', vendor: 'Google', category: 'cli', support: 'automatic', protocol: 'gemini', description: 'Google 终端助手，通过 Gemini 原生 API 或网关使用模型。',
-  supportNote: '写入官方支持的用户级 .gemini/.env 与 API Key 身份设置。', docsUrl: 'https://geminicli.com/docs/reference/configuration/', command: 'gemini', paths: () => [home('.gemini', 'settings.json'), home('.gemini', '.env')],
-  warnings: ['当前终端已有环境变量或项目 .env 可能覆盖用户级 .env；接入后请新开终端。'],
+  supportNote: '在用户级 .gemini 目录写入 .env 和身份设置，并遵循 GEMINI_CLI_HOME。', docsUrl: 'https://geminicli.com/docs/reference/configuration/', command: 'gemini', paths: geminiConfigPaths,
+  warnings: ['请在 Gemini CLI 已信任的工作目录中验证连接。终端中已有环境变量或项目 .env 可能覆盖用户级 .env，接入后请新开终端。'],
   plan(ctx) {
-    const [file, envFile] = [home('.gemini', 'settings.json'), home('.gemini', '.env')], settings = jsonObject(file), ep = connectionParameters(ctx, 'gemini');
-    settings.security = { ...(settings.security || {}), auth: { ...(settings.security?.auth || {}), selectedType: 'gemini-api-key' } }; settings.model = { ...(settings.model || {}), name: ep.model };
-    return [plannedJson(file, settings), planned(envFile, patchEnv(readText(envFile), { GOOGLE_GEMINI_BASE_URL: ep.baseUrl, GOOGLE_GENAI_API_VERSION: ep.apiVersion!, GEMINI_API_KEY: ep.apiKey, GEMINI_MODEL: ep.model }))];
+    const paths = geminiConfigPaths();
+    if (ctx.previousBackup && path.relative(path.dirname(ctx.previousBackup), path.join(path.dirname(paths[0]), '.aurora-backups')) !== '') {
+      throw new Error('Gemini CLI 配置目录已变化。请先在客户端列表恢复原配置，再为当前 GEMINI_CLI_HOME 预览并保存；若原先也使用自定义目录，请先切回原目录完成恢复。');
+    }
+    const [file, envFile] = paths.map(snapshotConfigText);
+    const ep = connectionParameters(ctx, 'gemini');
+    return [{ ...file, after: updateGeminiSettings(file.before, file.existed, ep.model) },
+      { ...envFile, after: patchEnv(envFile.before, { GOOGLE_GEMINI_BASE_URL: ep.baseUrl, GOOGLE_GENAI_API_VERSION: ep.apiVersion!, GEMINI_API_KEY: ep.apiKey, GEMINI_MODEL: ep.model }) }];
   },
 });
+geminiCli.restorePaths = backup => {
+  // Releases through 0.6.19 wrote the default profile even when Gemini had a custom home.
+  const legacy = geminiConfigPaths(home());
+  if (backup && path.isAbsolute(backup) && path.relative(path.join(path.dirname(legacy[0]), '.aurora-backups'), path.dirname(backup)) === '') return legacy;
+  return geminiConfigPaths();
+};
 const manualSpecs: AdapterSpec[] = [
   {
     id: 'copilot-app', name: 'GitHub Copilot App', vendor: 'GitHub', category: 'desktop', protocol: 'openai-chat', support: 'manual',

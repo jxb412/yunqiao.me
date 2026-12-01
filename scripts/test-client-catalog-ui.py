@@ -48,6 +48,11 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
                   if(index<0)window.state.providers.push(saved);else window.state.providers[index]=saved;
                   return structuredClone(saved);
                 }
+                if(action==='provider.model.add'){
+                  const p=window.state.providers.find(p=>p.id===payload.providerId);
+                  if(!p.models.some(m=>m.id===payload.modelId))p.models.push({id:payload.modelId});
+                  return {ok:true};
+                }
                 if(action==='provider.models'){
                   if(window.discovery==='reject')throw Error('模型请求连接中断');
                   if(window.discovery==='unavailable')return {ok:false,message:'服务商未开放模型接口'};
@@ -126,13 +131,16 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
                 manual.fill('')
                 expect(dialog.get_by_role('button', name='预览配置 →', exact=True)).to_be_disabled()
                 manual.press_sequentially('not in preset')
+                # A background model sync can finish while the customer's wizard still shows the previous list.
+                page.evaluate("window.state.providers[0].models.push({id:'arrived-in-background',contextWindow:98765})")
                 dialog.get_by_role('button', name='预览配置 →', exact=True).click()
                 expect(dialog.get_by_role('button', name='保存配置', exact=True)).to_be_visible()
+                assert page.evaluate("window.state.providers[0].models.some(m=>m.id==='arrived-in-background' && m.contextWindow===98765)")
                 assert page.evaluate('window.state.providers.length') == 1
-                calls = page.evaluate("window.calls.filter(c=>['provider.save','agent.preview'].includes(c.action))")
-                assert [c['action'] for c in calls] == ['provider.save', 'provider.save', 'agent.preview']
+                calls = page.evaluate("window.calls.filter(c=>['provider.save','provider.model.add','agent.preview'].includes(c.action))")
+                assert [c['action'] for c in calls] == ['provider.save', 'provider.model.add', 'agent.preview']
                 assert calls[-1]['payload']['model'] == 'not in preset'
-                assert calls[-2]['payload']['id'] == calls[-1]['payload']['providerId']
+                assert calls[-2]['payload'] == {'providerId': calls[-1]['payload']['providerId'], 'modelId': 'not in preset'}
                 checks.append(f'{failure} model discovery keeps the saved provider usable; manual IDs are saved before preview without duplicate providers')
 
             reset()

@@ -89,7 +89,7 @@ export function buildUpstreamHttp(
     case 'anthropic': {
       url = hasVersionSuffix(base) ? `${base}/messages` : `${base}/v1/messages`;
       headers['anthropic-version'] = '2023-06-01';
-      headers['x-api-key'] = target.apiKey;
+      if (target.apiKey.trim()) headers['x-api-key'] = target.apiKey;
       if (/^sk-ant-|^sk-/.test(target.apiKey)) headers.authorization = `Bearer ${target.apiKey}`;
       body = encodeAnthropicRequest(ir, {
         model: target.model,
@@ -100,7 +100,7 @@ export function buildUpstreamHttp(
     }
     case 'openai-responses': {
       url = hasVersionSuffix(base) ? `${base}/responses` : `${base}/v1/responses`;
-      headers.authorization = `Bearer ${target.apiKey}`;
+      if (target.apiKey.trim()) headers.authorization = `Bearer ${target.apiKey}`;
       body = encodeResponsesRequest(ir, {
         model: target.model,
         maxTokens,
@@ -112,7 +112,7 @@ export function buildUpstreamHttp(
       const action = ir.stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
       const prefix = hasVersionSuffix(base) ? base : `${base}/v1beta`;
       url = `${prefix}/models/${encodeURIComponent(target.model)}:${action}`;
-      headers['x-goog-api-key'] = target.apiKey;
+      if (target.apiKey.trim()) headers['x-goog-api-key'] = target.apiKey;
       body = encodeGeminiRequest(ir, { model: target.model, maxTokens });
       break;
     }
@@ -121,7 +121,7 @@ export function buildUpstreamHttp(
       url = hasVersionSuffix(base)
         ? `${base}/chat/completions`
         : `${base}/v1/chat/completions`;
-      headers.authorization = `Bearer ${target.apiKey}`;
+      if (target.apiKey.trim()) headers.authorization = `Bearer ${target.apiKey}`;
       body = encodeOpenAIChatRequest(ir, {
         model: target.model,
         maxTokens,

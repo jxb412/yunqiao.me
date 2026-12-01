@@ -3,6 +3,7 @@ import { getAdapter } from './agents/adapters.js';
 import { buildUpstreamHttp, parseClientRequest, parseUpstreamJson } from './protocol/index.js';
 import { openUpstream, readAll } from './gateway/upstream.js';
 import { Router } from './gateway/router.js';
+import { preferredProviderKey } from './providerCredentials.js';
 import type { ProtocolName } from './types.js';
 import type { AuroraStore, Provider } from './store/index.js';
 
@@ -47,7 +48,6 @@ const idValid = (value: unknown): value is string => typeof value === 'string' &
 // Existing model IDs may include Chinese names, namespaces, spaces and suffixes such as [1m].
 // They are matched to stored models, sent as JSON, and encoded as one segment for Gemini.
 const modelValid = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && value.length <= 512 && !/[\u0000-\u001f\u007f]/.test(value);
-const localHost = (hostname: string) => ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(hostname.toLowerCase());
 
 function registryFor(store: AuroraStore): TestRegistry {
   let registry = registries.get(store);
@@ -99,10 +99,10 @@ export async function testClientConnection(deps: ActionDeps, payload: unknown): 
       if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
       baseUrl = url.href.replace(/\/$/, '');
     } catch { return fail('invalid_provider_url', '供应商 API 地址无效，请检查地址和协议设置'); }
-    const key = provider.apiKeys.find(item => item.enabled && !!item.key.trim());
-    if (!key && !localHost(new URL(baseUrl).hostname)) return fail('missing_key', '所选供应商没有已启用的 API Key');
+    const key = preferredProviderKey(provider);
+    if (!key) return fail('missing_key', '请启用供应商密钥槽。公网服务还需要填写 API Key。');
     const settings = deps.store.getSettings();
-    let token = key?.key || '';
+    let token = key.key;
     let proxy = provider.proxy || settings.proxy || undefined;
     let model = request.model;
     if (request.target === 'local') {

@@ -149,6 +149,23 @@ try {
     assert(!adapter.preview(context).ok); assert(!adapter.connect(context).ok);
     assert.equal(fileText(registry), invalid); assert.equal(fileText(settings), settingsText);
   }
+  const limit = 4 * 1024 * 1024;
+  const data = { records: Array(200).fill('keep'), note: '' };
+  data.note = 'a'.repeat(limit - 1024 - Buffer.byteLength(JSON.stringify(data)));
+  const nearLimit = JSON.stringify(data);
+  fs.writeFileSync(registry, nearLimit);
+  const nearPreview = adapter.preview(context); assert(nearPreview.ok, nearPreview.message);
+  const large = adapter.connect({ ...context, expectedRevision: nearPreview.revision }); assert(large.ok, large.message);
+  assert.equal(JSON.parse(fileText(registry)).records.length, 200);
+  assert(fs.statSync(registry).size <= limit);
+  assert(adapter.disconnect(large.backup).ok); assert.equal(fileText(registry), nearLimit);
+  const atLimit = nearLimit.replace('"note":"', '"note":"' + 'a'.repeat(1024));
+  fs.writeFileSync(registry, atLimit);
+  for (const result of [adapter.preview(context), adapter.connect(context)]) {
+    assert(!result.ok); assert.match(result.message, /4 MiB/);
+  }
+  assert.equal(fileText(registry), atLimit); assert.equal(fileText(settings), settingsText);
+  console.log('PASS Copilot previews and restores a near-limit compact registry; oversized output preserves both original files.');
   console.log('PASS JSONC settings preserve comments, BOM and other preferences through preview, switching and rollback; registry JSON stays strict.');
   console.log('PASS Copilot path overrides, merge and redaction, stale previews, provider-name collisions, switching, external-edit protection, exact rollback and malformed input.');
   if (process.env.AURORA_COPILOT_TEST_BINARY) await verifyNative(path.resolve(process.env.AURORA_COPILOT_TEST_BINARY), adapter);

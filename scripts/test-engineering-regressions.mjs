@@ -15,7 +15,7 @@ await build({ stdin: { contents: ['store/index', 'gateway/router', 'gateway/serv
 const { AuroraStore, JsonFile, JsonLines, Router, GatewayServer, summarizeUsage, dayKey, runAction } = createRequire(import.meta.url)(bundle);
 const backupBundle = path.join(scratch, 'desktop-backup.cjs');
 await build({ entryPoints: [path.join(root, 'src/main/configBackup.ts')], bundle: true, platform: 'node', format: 'cjs', outfile: backupBundle, logLevel: 'silent' });
-const { readConfigBackup, writeConfigBackup } = createRequire(import.meta.url)(backupBundle);
+const { readConfigBackup, writeConfigBackup, writeManualConfigBackup } = createRequire(import.meta.url)(backupBundle);
 let count = 0, sequence = 0, gateway;
 const check = async (name, fn) => { await fn(); count++; console.log('PASS', name); };
 const fresh = () => new AuroraStore(path.join(scratch, `store-${++sequence}`));
@@ -129,8 +129,43 @@ try {
     fs.writeFileSync(file, Buffer.concat([Buffer.from('{"token":"'), Buffer.from([0xff]), Buffer.from('"}')]));
     assert.throws(() => readConfigBackup(file), /UTF-8 JSON/);
   });
+  await check('Manual exports protect active configuration through aliases and allow ordinary backup filenames', () => {
+    const store = fresh(), settings = path.join(store.dir, 'settings.json');
+    const original = fs.readFileSync(settings);
+    const alias = path.join(scratch, 'store-link');
+    fs.symlinkSync(store.dir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const client = path.join(scratch, 'client', 'config.toml');
+    fs.mkdirSync(path.dirname(client)); fs.writeFileSync(client, 'original client');
+    const managed = [client];
+    for (const filename of [settings, path.join(alias, 'groups.json'), path.join(alias, 'before-import-123-abc.json'),
+      path.join(store.dir, 'usage', '2026-01-02.jsonl'), path.join(path.dirname(client), '.aurora-backups', 'undo.json'), client]) {
+      assert.throws(() => writeManualConfigBackup(filename, store, managed), /另选备份/);
+    }
+    if (process.platform === 'win32') assert.throws(() => writeManualConfigBackup(path.join(alias, 'PrOVIders.JSON'), store, managed), /另选备份/);
+    const foreign = path.join(scratch, 'external-prefs.json'), linked = path.join(store.dir, 'plugins.json');
+    fs.writeFileSync(foreign, '[]');
+    try { fs.symlinkSync(foreign, linked, 'file'); }
+    catch (error) { if (process.platform !== 'win32' || error.code !== 'EPERM') throw error; }
+    if (fs.existsSync(linked)) {
+      assert.throws(() => writeManualConfigBackup(path.join(alias, 'plugins.json'), store, managed), /另选备份/);
+      assert.throws(() => writeManualConfigBackup(foreign, store, managed), /另选备份/);
+      assert(fs.lstatSync(linked).isSymbolicLink());
+      assert.equal(fs.readFileSync(foreign, 'utf8'), '[]');
+    }
+    assert.deepEqual(fs.readFileSync(settings), original);
+    assert.equal(fs.readFileSync(client, 'utf8'), 'original client');
+    assert(!fs.existsSync(path.join(store.dir, 'groups.json')));
+    const safe = path.join(alias, 'my-backup.json');
+    writeManualConfigBackup(safe, store, managed);
+    assert.equal(readConfigBackup(safe).version, 1);
+    const elsewhere = path.join(scratch, 'ordinary', 'settings.json');
+    writeManualConfigBackup(elsewhere, store, managed);
+    assert.equal(readConfigBackup(elsewhere).version, 1);
+  });
   await check('Import rollback continues to restore other files when one rollback write also fails', () => {
-    const store = fresh(), p = provider(store), originalSettings = store.getSettings(), backup = store.exportAll();
+    const store = fresh(), p = provider(store), originalSettings = store.getSettings();
+    store.saveGroup({ name: 'Existing group' });
+    const backup = store.exportAll();
     backup.providers[0].name = 'changed'; backup.settings.theme = 'dark';
     let rollingBack = false;
     const originalGroupWrite = store.groups.write.bind(store.groups);

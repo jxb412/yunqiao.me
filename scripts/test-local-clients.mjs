@@ -22,6 +22,32 @@ const relayConfig = (key, name = 'Relay') => `model_provider = "relay"\nmodel = 
 const sub2apiConfig = (headers = 'http_headers = { "x-openai-actor-authorization" = "local-image-extension" }') => `model_provider = "sub2api"\nmodel = "gpt-5.4"\n[model_providers.sub2api]\nname = "Sub2API"\nbase_url = "https://sub2api.test/v1"\nwire_api = "responses"\nrequires_openai_auth = false\nexperimental_bearer_token = "sk-sub2api-static-bearer"\n${headers}\n`;
 
 try {
+  test('Gemini source discovery follows dotenv duplicate, comment and multiline value semantics without executing values', () => {
+    const f = fixture('gemini-dotenv');
+    const src = 'GEMINI_MODEL=early\r\nGEMINI_API_KEY=old-fixture\r\n'
+      + 'IGNORED="first\r\nGEMINI_API_KEY=inner-fixture\r\nGEMINI_MODEL=inside\r\nlast"\r\n'
+      + 'export GEMINI_API_KEY = current-fixture   # log-private\r\nGEMINI_MODEL: selected-model\r\n'
+      + 'GOOGLE_GEMINI_BASE_URL=https://example.test/gemini # trailing\r\n';
+    write(path.join(f.home, '.gemini', '.env'), src);
+    const result = scan(f); assert.equal(result.added, 1);
+    const candidate = f.store.listProviders()[0];
+    assert.equal(candidate.apiKeys[0].key === 'current-fixture', true);
+    assert.equal(candidate.baseUrl, 'https://example.test/gemini');
+    assert.deepEqual(candidate.models.map(model => model.id), ['selected-model']);
+    assert(!JSON.stringify(result).includes('current-fixture'));
+  });
+  test('Gemini custom home is shared by provider and OAuth discovery', () => {
+    const f = fixture('gemini-root'), custom = path.join(f.home, 'custom profile'), dir = path.join(custom, '.gemini');
+    write(path.join(f.home, '.gemini', '.env'), 'GEMINI_API_KEY="unused-default-fixture"\n');
+    write(path.join(dir, '.env'), 'GEMINI_API_KEY="gemini-fixture-selected"\n');
+    write(path.join(dir, 'settings.json'), '{ /* Gemini user settings */ "model": {"name":"earlier"}, "model": {"name":"custom-model"} }');
+    write(path.join(dir, 'oauth_creds.json'), { refresh_token: 'local-fixture-oauth-record' });
+    const result = scan(f, { environment: { Gemini_Cli_Home: custom } });
+    assert.equal(result.added, 1);
+    assert.deepEqual(result.sources.map(source => source.path), [path.join(dir, '.env')]);
+    assert.deepEqual(result.accounts.map(account => account.source), [path.join(dir, 'oauth_creds.json')]);
+    assert.deepEqual(f.store.listProviders()[0].models.map(model => model.id), ['custom-model']);
+  });
   test('official OAuth and independent third-party providers coexist without auth writes', () => {
     const f = fixture('oauth-coexist');
     codex(f, relayConfig('sk-relay-current-key'), { auth_mode: 'chatgpt', tokens: { access_token: 'official-oauth-access-private', refresh_token: 'official-refresh-private' } });
