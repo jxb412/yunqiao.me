@@ -46,10 +46,12 @@ function extensionEvidence(root: string, folder: string, expected: string) {
 }
 function detectVsExtension(id: string, ctx: ClientPathContext): AgentDetection {
   const expected = extensions[id];
-  // VSCODE_EXTENSIONS is also honored by the VS Code CLI. Portable or per-IDE
-  // installations elsewhere can still use the manual guide.
   const override = !ctx.isolated && environmentValue(ctx, 'VSCODE_EXTENSIONS');
-  const roots = [override && path.isAbsolute(override) ? override : '', ...['.vscode', '.vscode-insiders'].map(d => path.join(ctx.home, d, 'extensions'))].filter(Boolean);
+  const portable = !ctx.isolated && environmentValue(ctx, 'VSCODE_PORTABLE');
+  const defaults = ['.vscode', '.vscode-insiders'].map(d => path.join(ctx.home, d, 'extensions'));
+  // VS Code chooses one user extension directory. A stale extension in the
+  // default profile must not identify an installation when a replacement is set.
+  const roots = override && path.isAbsolute(override) ? [override] : portable && path.isAbsolute(portable) ? [path.join(portable, 'extensions')] : defaults;
   for (const root of roots) {
     const obsolete = readJson(path.join(root, '.obsolete')) || {};
     for (const folder of names(root)) {

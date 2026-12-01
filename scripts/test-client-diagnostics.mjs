@@ -85,6 +85,14 @@ try {
     f.store.saveAgent({ ...f.store.listAgents()[f.agentId], providerId: 'removed-provider' });
     assert.equal((await diagnose(f)).get('provider').status, 'error');
   });
+  await check('read-only diagnostics recognize an enabled local anonymous slot and refuse disabled slots', async () => {
+    const f = fixture('anonymous-local'); assert.equal((await f.connect()).ok, true);
+    const slot = { ...f.provider.apiKeys[0], key: '' };
+    f.store.saveProvider({ ...f.provider, baseUrl: 'http://172.16.0.4:9731', apiKeys: [slot] });
+    assert.equal((await diagnose(f)).get('credential').status, 'ok');
+    f.store.saveProvider({ id: f.provider.id, apiKeys: [{ ...slot, enabled: false }] });
+    assert.equal((await diagnose(f)).get('credential').status, 'error');
+  });
   await check('deleted original backup is distinguished from an unchanged installed configuration', async () => {
     const f = fixture('missing-backup'); assert.equal((await f.connect()).ok, true);
     const backup = f.store.listAgents()[f.agentId].backupPath;

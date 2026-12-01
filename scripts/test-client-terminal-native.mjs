@@ -60,6 +60,7 @@ class TerminalFixture {
     IntPtr window=GetConsoleWindow();
     File.WriteAllText(Path.Combine(root,"ready.json"), "{\\"pid\\":"+Process.GetCurrentProcess().Id+",\\"window\\":"+window.ToInt64()+",\\"visible\\":"+IsWindowVisible(window).ToString().ToLowerInvariant()+",\\"inputRedirected\\":"+Console.IsInputRedirected.ToString().ToLowerInvariant()+",\\"outputRedirected\\":"+Console.IsOutputRedirected.ToString().ToLowerInvariant()+"}");
     File.WriteAllText(Path.Combine(root,"cwd.txt"),Environment.CurrentDirectory);
+    File.WriteAllText(Path.Combine(root,"gemini-home.txt"),Environment.GetEnvironmentVariable("GEMINI_CLI_HOME") ?? "");
     DateTime deadline=DateTime.UtcNow.AddSeconds(90);
     while(DateTime.UtcNow<deadline && !File.Exists(Path.Combine(root,"stop"))) { File.WriteAllText(Path.Combine(root,"heartbeat"),"alive"); Thread.Sleep(100); }
   }
@@ -69,10 +70,10 @@ class TerminalFixture {
   const bundle = path.join(temporary, 'lifecycle.cjs');
   await build({ entryPoints: ['src/main/clientLifecycle.ts'], outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const api = createRequire(import.meta.url)(bundle);
-  function fixture(name, shim = false) {
+  function fixture(name, shim = false, client = 'claude') {
     const dir = path.join(temporary, name); fs.mkdirSync(dir);
-    const exe = path.join(dir, 'claude.exe'); fs.copyFileSync(binary, exe);
-    const command = path.join(dir, shim ? 'claude.cmd' : 'claude.exe');
+    const exe = path.join(dir, client + '.exe'); fs.copyFileSync(binary, exe);
+    const command = shim ? path.join(dir, client + '.cmd') : exe;
     if (shim) fs.writeFileSync(command, '@echo off\r\n"%~dp0claude.exe"\r\n');
     const value = { dir, command }; fixtures.push(value); return value;
   }
@@ -100,6 +101,14 @@ class TerminalFixture {
     // invariant; report the classic HWND visibility without requiring it.
     console.log('TERMINAL', JSON.stringify({ extension: path.extname(fixture.command), window: ready.window, visible: ready.visible }));
     assert.equal(fs.readFileSync(path.join(fixture.dir, 'cwd.txt'), 'utf8'), fixture.dir);
+  });
+  await check('Gemini terminal receives the same isolated home as the adapter', async () => {
+    const gemini = fixture('gemini profile', false, 'gemini');
+    const lifecycle = api.createClientLifecycle({ ...api.nativeClientLifecycleRuntime, home: () => gemini.dir, detect: () => ({ installed: true, configured: true, command: gemini.command }) });
+    const result = await lifecycle.restartClient({ agentId: 'gemini-cli' });
+    assert(result.ok, result.message);
+    const homeFile = path.join(gemini.dir, 'gemini-home.txt');
+    await waitFor(() => fs.existsSync(homeFile) && fs.readFileSync(homeFile, 'utf8') === temporary, 'Gemini did not receive the configured home');
   });
   await check('Opening another CLI leaves the original interactive session running', async () => {
     assert(report(native)?.pid); process.kill(report(native).pid, 0);

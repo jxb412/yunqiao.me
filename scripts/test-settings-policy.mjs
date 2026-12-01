@@ -115,6 +115,126 @@ try {
     assert.throws(() => store.importAll(fresh.exportAll()), /保存失败/);
     assert.deepEqual(read(file), old);
   });
+  check('Malformed profile and client maps are rejected before writing any store file', () => {
+    const store = new AuroraStore(path.join(scratch, 'import-shapes'));
+    store.saveSettings({ gatewayPort: 4548 });
+    store.saveAgent({ id: 'codex-cli', connected: true, model: 'existing' });
+    const backup = store.exportAll();
+    const files = () => fs.readdirSync(store.dir).filter(name => name.endsWith('.json'))
+      .map(name => [name, fs.readFileSync(path.join(store.dir, name), 'utf8')]);
+    const before = files();
+    for (const patch of [
+      { settings: [] }, { agents: null }, { agents: [] }, { agents: 1 },
+      ...[[], { model: {} }, { modelMap: [] }, { modelMap: { alias: 3 } }, { mode: 'invalid' }, { authMode: 'invalid' }]
+        .map(state => ({ agents: { 'codex-cli': state } })),
+    ]) {
+      assert.throws(() => store.importAll({ ...backup, ...patch }), /备份/);
+      assert.deepEqual(files(), before);
+    }
+    const legacy = { ...backup };
+    delete legacy.agents;
+    store.importAll(legacy);
+    assert.equal(store.getSettings().gatewayPort, 4548);
+    assert.equal(store.listAgents()['codex-cli'].model, 'existing');
+  });
+  check('Export refreshes all cached collections and verifies edits during the snapshot', () => {
+    const store = new AuroraStore(path.join(scratch, 'export-refresh'));
+    store.exportAll();
+    const second = new AuroraStore(store.dir);
+    second.saveProvider({ name: 'External provider' });
+    second.saveSettings({ gatewayPort: 4646 });
+    second.saveAgent({ id: 'codex-cli', connected: false, model: 'external' });
+    const current = store.exportAll();
+    assert.equal(current.providers[0].name, 'External provider');
+    assert.equal(current.settings.gatewayPort, 4646);
+    assert.equal(current.agents['codex-cli'].model, 'external');
+    const list = store.listPlugins.bind(store);
+    store.listPlugins = () => { second.saveProvider({ name: 'During backup' }); return list(); };
+    try { assert.throws(() => store.exportAll(), /已变化/); }
+    finally { store.listPlugins = list; }
+    assert.equal(store.exportAll().providers.length, 2);
+    for (const malformed of ['[]', 'null', '"text"']) {
+      fs.writeFileSync(path.join(store.dir, 'settings.json'), malformed);
+      assert.throws(() => store.exportAll(), /JSON 对象/);
+      assert.equal(fs.readFileSync(path.join(store.dir, 'settings.json'), 'utf8'), malformed);
+    }
+    fs.unlinkSync(path.join(store.dir, 'settings.json'));
+    assert.throws(() => store.exportAll(), /已被删除/);
+    assert(!fs.existsSync(path.join(store.dir, 'settings.json')));
+  });
+  check('An aborted first import restores missing files and retains concurrent edits', () => {
+    for (const externalEdit of [false, true]) {
+      const store = new AuroraStore(path.join(scratch, 'rollback-missing-' + externalEdit));
+      const providerFile = path.join(store.dir, 'providers.json');
+      const backup = fresh.exportAll();
+      store.plugins.write = () => {
+        if (externalEdit) fs.writeFileSync(providerFile, JSON.stringify([{ name: 'external' }]));
+        throw Error('fixture disk full');
+      };
+      assert.throws(() => store.importAll(backup), externalEdit ? /部分配置无法恢复/ : /已撤回/);
+      assert.equal(fs.existsSync(path.join(store.dir, 'groups.json')), false);
+      assert.equal(fs.existsSync(providerFile), externalEdit);
+      if (externalEdit) assert.equal(store.listProviders()[0].name, 'external');
+      else assert.deepEqual(store.listProviders(), []);
+    }
+  });
+  check('Live store files accept a UTF-8 BOM and preserve invalid UTF-8 during reads, exports and guarded writes', () => {
+    const store = new AuroraStore(path.join(scratch, 'strict-utf8')), file = path.join(store.dir, 'providers.json');
+    const provider = store.saveProvider({ name: '编码测试' });
+    const valid = fs.readFileSync(file);
+    fs.writeFileSync(file, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), valid]));
+    const exported = store.exportAll();
+    assert.equal(exported.providers[0].name, '编码测试');
+    const bomRevision = store.providers.revision();
+    fs.writeFileSync(file, valid);
+    assert.notEqual(store.providers.revision(), bomRevision);
+    const invalid = Buffer.from(valid);
+    invalid[valid.indexOf(Buffer.from('编码测试'))] = 0xff;
+    fs.writeFileSync(file, invalid);
+    assert.throws(() => store.providers.revision([provider]), /UTF-8/);
+    assert.throws(() => store.exportAll(), /UTF-8/);
+    assert.throws(() => store.importAll(exported), /UTF-8/);
+    assert.deepEqual(fs.readFileSync(file), invalid);
+  });
+  check('Ordinary cached saves detect another process and reread its content on retry', () => {
+    const one = new AuroraStore(path.join(scratch, 'shared-providers')), two = new AuroraStore(one.dir);
+    const first = one.saveProvider({ name: 'First' });
+    two.listProviders();
+    one.saveProvider({ name: 'Second' });
+    assert.throws(() => two.saveProvider({ id: first.id, name: 'Renamed' }), /已变化/);
+    assert.deepEqual(two.listProviders().map(p => p.name), ['First', 'Second']);
+    two.saveProvider({ id: first.id, name: 'Renamed' });
+    const file = path.join(one.dir, 'providers.json');
+    const valid = fs.readFileSync(file);
+    const invalid = Buffer.from(valid);
+    invalid[invalid.indexOf(Buffer.from('Renamed'))] = 0xff;
+    fs.writeFileSync(file, invalid);
+    assert.throws(() => two.saveProvider({ id: first.id, name: 'Latest' }), /已变化/);
+    assert.throws(() => two.listProviders(), /UTF-8/);
+    assert.deepEqual(fs.readFileSync(file), invalid);
+    fs.writeFileSync(file, valid);
+    assert.equal(two.saveProvider({ id: first.id, name: 'Latest' }).name, 'Latest');
+  });
+  check('Cached saves distinguish external creations and deletions and allow a deliberate in-place edit', () => {
+    const store = new AuroraStore(path.join(scratch, 'file-baseline')), file = path.join(store.dir, 'groups.json');
+    assert.deepEqual(store.listGroups(), []);
+    fs.writeFileSync(file, '[ ]');
+    assert.throws(() => store.saveGroup({ name: 'New' }), /已变化/);
+    assert.equal(fs.readFileSync(file, 'utf8'), '[ ]');
+    const group = store.saveGroup({ name: 'New' });
+    const groups = store.listGroups();
+    groups[0].name = 'In-place';
+    store.groups.write(groups);
+    assert.equal(read(file)[0].name, 'In-place');
+    fs.unlinkSync(file);
+    assert.throws(() => store.saveGroup({ id: group.id, name: 'Lost' }), /已变化/);
+    assert.deepEqual(store.listGroups(), []);
+    assert(!fs.existsSync(file));
+    store.writeExtra('fixture-extra.json', { value: 1 });
+    fs.writeFileSync(path.join(store.dir, 'fixture-extra.json'), '{wrong');
+    store.writeExtra('fixture-extra.json', { value: 2 });
+    assert.equal(store.readExtra('fixture-extra.json', {}).value, 2);
+  });
   check('Migrating a cached legacy file preserves an external edit and retries against the new settings', () => {
     const store = new AuroraStore(path.join(scratch, 'migration-conflict')), file = path.join(store.dir, 'settings.json');
     const old = { ...store.getSettings() };

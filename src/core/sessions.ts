@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { SessionSummary } from './store/types.js';
 import { nativeSessionRegions } from './historyRepairIO.js';
-import { sessionProjectName } from './clientPaths.js';
+import { geminiCliHome, sessionProjectName } from './clientPaths.js';
 import { readClaudeDesktopSession, scanClaudeDesktopSessions, type ClaudeDesktopSessionRecord } from './claudeDesktopSessions.js';
 
 /**
@@ -18,11 +18,13 @@ function clientDir(env: string, fallback: string): string { return process.env.A
 interface SessionRoot { dir: string; agent: string; archived?: boolean; codeBuddyProjects?: boolean }
 function sessionRoots(): SessionRoot[] {
   const codeBuddy = clientDir('CODEBUDDY_CONFIG_DIR', home('.codebuddy'));
+  const geminiHome = geminiCliHome(home(), clientDir('GEMINI_CLI_HOME', home()));
   return [
     { dir: path.join(clientDir('CLAUDE_CONFIG_DIR', home('.claude')), 'projects'), agent: 'Claude Code' },
     { dir: path.join(clientDir('CODEX_HOME', home('.codex')), 'sessions'), agent: 'Codex', archived: false },
     { dir: path.join(clientDir('CODEX_HOME', home('.codex')), 'archived_sessions'), agent: 'Codex', archived: true },
-    { dir: home('.gemini', 'tmp'), agent: 'Gemini CLI' },
+    { dir: path.join(geminiHome, '.gemini', 'tmp'), agent: 'Gemini CLI' },
+    ...(process.platform === 'darwin' ? [{ dir: path.join(geminiHome, '.cache', '.gemini', 'tmp'), agent: 'Gemini CLI' }] : []),
     { dir: path.join(codeBuddy, 'projects'), agent: 'CodeBuddy', codeBuddyProjects: true },
     { dir: path.join(codeBuddy, 'sessions'), agent: 'CodeBuddy' },
   ];

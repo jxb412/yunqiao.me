@@ -49,6 +49,72 @@ try {
   await build({ entryPoints: [path.join(workspace, 'src/core/agents/configFiles.ts')], outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   api = createRequire(import.meta.url)(bundle);
 
+  check('Invalid UTF-8 cannot silently change original bytes during planning or restoration', () => {
+    const f = fixture(1), invalid = Buffer.from([0x23, 0x20, 0xff, 0x0a]);
+    write(f.paths[0], invalid);
+    assert.throws(() => f.plan(), /UTF-8/);
+    assert.deepEqual(fs.readFileSync(f.paths[0]), invalid);
+    assert(!fs.existsSync(path.join(f.root, '.aurora-backups')));
+    const bomText = '\uFEFF# 备注与合法的替换字符 \uFFFD\r\n';
+    write(f.paths[0], bomText);
+    const backup = api.applyPlan('fixture-client', f.plan());
+    const original = JSON.parse(read(backup)).files[0].backup;
+    assert.deepEqual(fs.readFileSync(original), Buffer.from(bomText));
+    write(original, invalid);
+    assert.throws(() => api.restorePlan('fixture-client', backup, f.paths), /UTF-8/);
+    assert.equal(read(f.paths[0]), f.installed[0]);
+    write(original, bomText);
+    api.restorePlan('fixture-client', backup, f.paths);
+    assert.deepEqual(fs.readFileSync(f.paths[0]), Buffer.from(bomText));
+  });
+  check('Every generated config must fit the read and rollback limit before the first write', () => {
+    const f = fixture(), files = f.plan();
+    const limit = 4 * 1024 * 1024, boundary = 'é'.repeat(limit / 2);
+    files[1].after = boundary + 'a';
+    assert.throws(() => api.applyPlan('fixture-client', files), /4 MiB/);
+    f.paths.forEach((file, i) => assert.equal(read(file), f.original[i]));
+    assert(!fs.existsSync(path.join(f.root, '.aurora-backups')));
+    files[1].after = boundary;
+    const backup = api.applyPlan('fixture-client', files);
+    assert.equal(api.readText(f.paths[1]), boundary);
+    api.restorePlan('fixture-client', backup, f.paths);
+    f.paths.forEach((file, i) => assert.equal(read(file), f.original[i]));
+  });
+  check('Formatting a valid compact JSON file up to the byte limit permits connection and exact restore', () => {
+    const f = fixture(1), data = { items: ['keep'], model: 'first', note: '' };
+    data.note = 'a'.repeat(4 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(data)));
+    const original = JSON.stringify(data);
+    write(f.paths[0], original);
+    const snapshot = api.snapshotConfigText(f.paths[0]);
+    const config = api.jsonObject(snapshot.path, snapshot);
+    config.model = 'other';
+    const file = api.plannedJson(snapshot, config);
+    api.checkPlannedConfigSize(file);
+    const backup = api.applyPlan('fixture-client', [file]);
+    assert.equal(JSON.parse(read(file.path)).model, 'other');
+    api.restorePlan('fixture-client', backup, f.paths);
+    assert.equal(read(file.path), original);
+  });
+  check('A near-limit Claude onboarding file stays intact when a merged restore exceeds the byte limit', () => {
+    const root = path.join(scratch, `claude-size-${++sequence}`);
+    const settings = path.join(root, '.claude', 'settings.json'), onboarding = path.join(root, '.claude.json');
+    write(settings, '{}'); write(onboarding, '{"hasCompletedOnboarding":false}');
+    const installed = '{"hasCompletedOnboarding":true}';
+    const backup = api.applyPlan('claude-code', [api.planned(settings, '{"model":"selected"}'), { ...api.planned(onboarding, installed), ownedJson: 'claude-onboarding-v1' }]);
+    const externalFields = JSON.stringify({ hasCompletedOnboarding: true, note: '' });
+    const nearLimit = externalFields.replace('""', '"' + 'a'.repeat(4 * 1024 * 1024 - Buffer.byteLength(externalFields)) + '"');
+    write(onboarding, nearLimit);
+    assert.throws(() => api.restorePlan('claude-code', backup, [settings, onboarding]), /4 MiB/);
+    assert.equal(read(settings), '{"model":"selected"}');
+    assert.equal(read(onboarding), nearLimit);
+  });
+  check('A dangling configuration link is never treated as a missing file during setup', () => {
+    const f = fixture(1), file = path.join(f.root, 'broken-link'), missing = path.join(f.root, 'missing-dir');
+    fs.symlinkSync(missing, file, process.platform === 'win32' ? 'junction' : 'dir');
+    assert(!fs.existsSync(file));
+    assert.throws(() => api.planned(file, '{}'), /普通文件/);
+    assert(fs.lstatSync(file).isSymbolicLink());
+  });
   check('Codex desktop pipe rotation is tolerated, but every other byte remains protected', () => {
     const root = path.join(scratch, `runtime-${++sequence}`), file = path.join(root, 'config.toml');
     const first = 'model = "fixture-model"\n[mcp_servers.node_repl.env]\nSKY_CUA_NATIVE_PIPE_DIRECTORY = \'\\\\.\\pipe\\codex-computer-use-11111111-1111-4111-8111-111111111111\'\nOTHER = "keep"\n';

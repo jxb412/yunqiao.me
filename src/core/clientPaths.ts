@@ -7,6 +7,11 @@ export interface ClientPathContext {
   isolated?: boolean;
 }
 
+/** GEMINI_CLI_HOME replaces the user's home; Gemini adds .gemini beneath it. */
+export function geminiCliHome(home: string, override?: string): string {
+  return path.resolve(override || home);
+}
+
 export function environmentValue(ctx: ClientPathContext, name: string): string | undefined {
   if (ctx.environment[name] !== undefined || ctx.platform !== 'win32') return ctx.environment[name];
   // Windows worker_threads receive a case-sensitive copy of process.env.

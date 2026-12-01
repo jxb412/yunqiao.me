@@ -187,7 +187,7 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
     if (modelIssue) throw new Error(modelIssue);
     if (manualModel && providerId !== 'official' && provider && !provider.models.some(m => m.id === chosenModel)) {
       if (!window.aurora) throw new Error('请在电脑端先保存此模型 ID');
-      await call('provider.save', { id: provider.id, models: [...provider.models, { id: chosenModel }] });
+      await call('provider.model.add', { providerId: provider.id, modelId: chosenModel });
       await reload();
     }
   }

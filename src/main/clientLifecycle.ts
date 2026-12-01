@@ -6,6 +6,7 @@ import { execFile, spawn } from 'node:child_process';
 import { getAdapter, type AgentDetection } from '../core/agents/adapters.js';
 import { additionalDesktops, isEditorExtension } from '../core/manualClientDetection.js';
 import { copilotCliPaths } from '../core/agents/copilotCli.js';
+import { geminiCliHome } from '../core/clientPaths.js';
 import { createMacClientLifecycle, MacLifecycleError } from './clientLifecycleMac.js';
 
 export type ClientKind = 'desktop' | 'cli' | 'service';
@@ -103,6 +104,7 @@ try {
   if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { throw 'Terminal handles are redirected' }
   Set-Location -LiteralPath $inputData.workingDirectory
   if ($inputData.copilotHome) { $env:COPILOT_HOME = $inputData.copilotHome; $env:COPILOT_PROVIDERS_CONFIG = $inputData.copilotProviders }
+  if ($inputData.geminiHome) { $env:GEMINI_CLI_HOME = $inputData.geminiHome }
   if (!(Test-Path -LiteralPath $inputData.executable -PathType Leaf)) { throw 'Client executable is unavailable' }
   $reply = @{ nonce = $inputData.nonce; pid = $PID; ready = $true } | ConvertTo-Json -Compress
   [IO.File]::WriteAllText($inputData.reply, $reply, (New-Object Text.UTF8Encoding($false)))
@@ -123,7 +125,8 @@ async function openWindowsTerminal(target: ClientTarget, workingDirectory: strin
   try {
     const isolated = process.env.AURORA_CLIENT_HOME;
     const paths = target.agentId === 'copilot-cli' ? copilotCliPaths(isolated || os.homedir(), isolated ? {} : process.env) : undefined;
-    const source = input({ executable: target.executable, workingDirectory, reply, nonce, ...(paths ? { copilotHome: path.dirname(paths[1]), copilotProviders: paths[0] } : {}) }) + terminalReadyScript;
+    const geminiHome = target.agentId === 'gemini-cli' ? geminiCliHome(isolated || os.homedir(), isolated ? undefined : process.env.GEMINI_CLI_HOME) : undefined;
+    const source = input({ executable: target.executable, workingDirectory, reply, nonce, geminiHome, ...(paths ? { copilotHome: path.dirname(paths[1]), copilotProviders: paths[0] } : {}) }) + terminalReadyScript;
     let started: { pid?: number };
     try { started = await script(openTerminalScript, { shell: powershell(), command: encoded(source), workingDirectory }); }
     catch { throw new LifecycleError('Windows 未能打开交互终端，请从开始菜单打开终端后重试'); }

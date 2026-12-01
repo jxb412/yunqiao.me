@@ -8,6 +8,9 @@ import type { ProtocolName } from './types.js';
 import { atomicWrite, readText } from './agents/configFiles.js';
 import { CLAUDE_DESKTOP_PROFILE, resolveClaudeDesktopConfig } from './claudeDesktopPaths.js';
 import { isValidContextWindow } from './modelContext.js';
+import { environmentValue, geminiCliHome } from './clientPaths.js';
+import { readGeminiSettings } from './agents/geminiSettings.js';
+import { parse as parseDotenv } from 'dotenv';
 
 export type LocalSourceStatus = 'imported' | 'updated' | 'unchanged' | 'linked' | 'modified' | 'ignored' | 'missing-key' | 'unsupported' | 'missing-file';
 export interface LocalClientSource {
@@ -141,9 +144,9 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
       return readText(file);
     } catch { warnings.push(`${label}：配置不是可安全读取的普通文件，已跳过。`); return undefined; }
   };
-  const json = (file: string, label: string): Record<string, any> | undefined => {
+  const json = (file: string, label: string, parse: (text: string) => unknown = JSON.parse): Record<string, any> | undefined => {
     const raw = read(file, label); if (raw === undefined) return undefined;
-    try { const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')); if (!object(parsed)) throw new Error(); return parsed; }
+    try { const parsed = parse(raw.replace(/^\uFEFF/, '')); if (!object(parsed)) throw new Error(); return parsed; }
     catch { warnings.push(`${label}：JSON 配置无效，已跳过；没有改写源文件。`); return undefined; }
   };
   const add = (s: LocalClientSource, name: string, format: ProtocolName, base: unknown, key: unknown, models: unknown[], context?: Candidate['context']): void => {
@@ -280,9 +283,10 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
       return values;
     } catch { warnings.push(`${label}：环境文件包含重复、复杂或不明确的值，已跳过。`); return undefined; }
   };
-  const geminiDir = path.join(ctx.home, '.gemini'), geminiEnvFile = path.join(geminiDir, '.env');
-  const geminiEnv = envFile(geminiEnvFile, 'Gemini CLI');
-  const geminiSettings = json(path.join(geminiDir, 'settings.json'), 'Gemini CLI 设置');
+  const geminiDir = path.join(geminiCliHome(ctx.home, environmentValue(ctx, 'GEMINI_CLI_HOME')), '.gemini'), geminiEnvFile = path.join(geminiDir, '.env');
+  const geminiEnvText = read(geminiEnvFile, 'Gemini CLI');
+  const geminiEnv = geminiEnvText === undefined ? undefined : parseDotenv(geminiEnvText);
+  const geminiSettings = json(path.join(geminiDir, 'settings.json'), 'Gemini CLI 设置', readGeminiSettings);
   if (geminiEnv) add(source('gemini-cli', 'Gemini CLI · 本机环境配置', geminiEnvFile), 'Gemini CLI · 本机配置', 'gemini', geminiEnv.GOOGLE_GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com', geminiEnv.GEMINI_API_KEY, [geminiEnv.GEMINI_MODEL ?? geminiSettings?.model?.name]);
   const geminiOauthFile = path.join(geminiDir, 'oauth_creds.json'), geminiOauth = json(geminiOauthFile, 'Gemini 官方登录记录');
   if (geminiOauth && (geminiOauth.access_token || geminiOauth.refresh_token)) account('gemini', 'Google 官方账号（Gemini CLI）', geminiOauthFile, 'gemini', geminiOauth.access_token ?? geminiOauth.refresh_token, geminiOauth);
