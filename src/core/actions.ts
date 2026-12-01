@@ -726,6 +726,8 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
       if (preview.ok && offlineReminder) preview.warnings.push(offlineReminder);
       if (action === 'agent.preview' || !preview.ok) return preview;
       if (action === 'agent.parameters') return { ok: true, ...connectionParameters(context, adapter.protocol), script: exportEnvScript(context, adapter.protocol), note: adapter.supportNote };
+      // Coexistence routes the user's existing official-account traffic through this gateway too.
+      if (authMode === 'coexist' && offlineReminder) return { ok: false, message: '官方账号共存需要运行中的本地网关，请启动网关后再应用配置。' };
       if (context.expectedRevision && context.expectedRevision !== preview.revision && !acceptedCatalogDowngrade) return { ok: false, message: '配置或连接参数在预览后已变化，请重新预览再应用' };
       // The adapter independently checks only its client-file plan.
       context.expectedRevision = clientRevision;
