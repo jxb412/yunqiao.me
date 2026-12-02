@@ -17,7 +17,7 @@ await build({ stdin: { contents: [
 ].map((file) => `export * from ${JSON.stringify(path.join(root, file).replaceAll('\\', '/'))};`).join('\n'),
   resolveDir: root, loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle });
 const { AuroraStore, GatewayServer, Router, fetchCloudCatalog, validateCloudCatalog, importCloudProviders, applyMiddleware, parseClientRequest,
-  encodeAnthropicRequest, createEncoder, buildUpstreamHttp, parseUpstreamJson, buildClientJson } = createRequire(import.meta.url)(bundle);
+  encodeAnthropicRequest, createDecoder, createEncoder, buildUpstreamHttp, parseUpstreamJson, buildClientJson } = createRequire(import.meta.url)(bundle);
 let checks = 0;
 const check = (name, assertion) => { assertion(); checks++; console.log(`PASS ${name}`); };
 let requests = [];
@@ -39,6 +39,19 @@ const upstream = http.createServer(async (req, res) => {
   for await (const chunk of req) chunks.push(chunk);
   const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
   requests.push({ body, key: req.headers.authorization });
+  if (req.url.startsWith('/v1beta/models/') && req.url.endsWith(':generateContent')) {
+    // A strict generateContent endpoint checks the first tool call of the current turn.
+    const latest = body.contents.at(-1);
+    const callStep = body.contents.at(-2)?.parts?.find(part => part.functionCall);
+    res.setHeader('content-type', 'application/json');
+    if (latest?.parts?.some(part => part.functionResponse) && !callStep?.thoughtSignature) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: { message: 'Current tool call is missing a thought signature' } }));
+    } else {
+      res.end(JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'OK' }] }, finishReason: 'STOP' }] }));
+    }
+    return;
+  }
   if (body.model === 'header-error' || body.model === 'header-stream-error') {
     const message = ['Rejected', req.headers.authorization, String(req.headers.authorization).replace(/^Bearer\s+/i, ''),
       req.headers['x-vendor-secret'], req.headers['x-custom-auth'], String(req.headers['x-custom-auth']).replace(/^Basic\s+/i, ''), req.headers['x-short']].join(' ');
@@ -318,6 +331,40 @@ try {
   check('native thinking signatures are preserved', () => assert.ok(signatureEvent.includes('authentic-signature')));
 
   const eventsFrom = (text) => text.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
+  check('Responses to Chat streams each lookup once and completes missing arguments per call', () => {
+    const decoder = createDecoder('openai-responses');
+    const encoder = createEncoder('openai-chat', { requestId: 'lookup-test', model: 'model', clientModel: 'model' });
+    const lookup = (id, term) => ({ type: 'function_call', id, call_id: 'call-' + id, name: 'lookup', arguments: JSON.stringify({ term }) });
+    const first = lookup('one', 'alpha'), second = lookup('two', 'beta'), third = lookup('three', 'gamma');
+    const custom = { type: 'custom_tool_call', id: 'four', call_id: 'call-four', name: 'lookup_text', input: 'delta' };
+    let wire = '';
+    function send(event) {
+      const chunks = decoder.decode({ event: event.type, data: JSON.stringify(event) }).map(part => encoder.push(part)).join('');
+      wire += chunks;
+      return chunks;
+    }
+    send({ type: 'response.output_item.added', output_index: 0, item: { ...first, arguments: '' } });
+    send({ type: 'response.output_item.added', output_index: 1, item: { ...second, arguments: '' } });
+    // Interleave references by item ID and output index, and check the first arguments arrive before completion.
+    const live = send({ type: 'response.function_call_arguments.delta', output_index: 1, delta: second.arguments });
+    assert.equal(eventsFrom(live)[0].choices[0].delta.tool_calls[0].function.arguments, second.arguments);
+    send({ type: 'response.function_call_arguments.delta', item_id: first.id, delta: '{"term":' });
+    send({ type: 'response.function_call_arguments.done', output_index: 0, arguments: first.arguments });
+    send({ type: 'response.output_item.done', output_index: 1, item: second });
+    // One call arrives only in response.completed. Another sends arguments before its header.
+    send({ type: 'response.custom_tool_call_input.done', output_index: 3, input: custom.input });
+    send({ type: 'response.output_item.done', output_index: 3, item: custom });
+    send({ type: 'response.completed', response: { output: [first, second, third, custom] } });
+    const choices = eventsFrom((wire + encoder.end()).replace('data: [DONE]', '')).flatMap(chunk => chunk.choices);
+    const calls = choices.flatMap(choice => choice.delta.tool_calls ?? []);
+    assert.deepEqual(calls.filter(call => call.id).map(call => call.id), [first.call_id, second.call_id, custom.call_id, third.call_id]);
+    for (const item of [first, second, third, custom]) {
+      const header = calls.find(call => call.id === item.call_id);
+      assert.equal(header.function.name, item.name);
+      assert.equal(calls.filter(call => call.index === header.index).map(call => call.function.arguments).join(''), item.arguments ?? item.input);
+    }
+    assert.equal(choices.at(-1).finish_reason, 'tool_calls');
+  });
   const responsesEncoder = createEncoder('openai-responses', { requestId: 'resp-test', model: 'model', clientModel: 'model' });
   let responseEvents = responsesEncoder.push({ type: 'start', id: 'upstream', model: 'model' });
   responseEvents += responsesEncoder.push({ type: 'start', id: 'duplicate', model: 'model' });
@@ -378,6 +425,64 @@ try {
   response = await post('/v1/responses', { ...nativeInput, stream: true });
   const nativeStream = await response.text();
   check('native SSE forwards opaque vendor events without data loss', () => assert.ok(nativeStream.includes('preserve-this') && nativeStream.includes('opaque-encrypted-state')));
+  store.saveProvider({ name: 'Gemini tool media', enabled: true, format: 'gemini', baseUrl: upstreamUrl,
+    apiKeys: [{ id: 'local', label: 'local', key: '', enabled: true, weight: 1 }],
+    models: [...['gemini-3.1-pro', 'gemini-4-neon', 'gemini-2.5-flash', 'unversioned-gemini'].map(id => ({ id })),
+      { id: 'gemini-3-text-only', capabilities: { vision: false } }] });
+  const media = { type: 'image', source: { type: 'base64', media_type: 'image/png',
+    data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMBAAZf6zIAAAAASUVORK5CYII=' } };
+  const imageResult = { type: 'tool_result', tool_use_id: 'read-file', content: [
+    media, { type: 'text', text: 'second view' }, media,
+  ] };
+  const mediaHistory = [
+    { role: 'user', content: 'Read the screenshots' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'read-file', name: 'read', input: {} }] },
+    { role: 'user', content: [imageResult] },
+  ];
+  const sendHistory = (model, messages) => post('/v1/messages', { model, messages, max_tokens: 32 });
+  response = await sendHistory('gemini-4-neon', [...mediaHistory, { role: 'assistant', content: 'Read them.' }, { role: 'user', content: 'Compare them.' }]);
+  const carried = requests.at(-1).body.contents[2].parts[0].functionResponse;
+  check('translated Gemini tool history carries both image bytes in order with their text', () => {
+    assert.equal(response.status, 200);
+    assert.equal(carried.name, 'read');
+    const names = carried.parts.map(({ inlineData }) => {
+      assert.equal(inlineData.mimeType, 'image/png'); assert.equal(inlineData.data, media.source.data); return inlineData.displayName;
+    });
+    assert.equal(new Set(names).size, 2);
+    assert.deepEqual(carried.response.output, [{ $ref: names[0] }, 'second view', { $ref: names[1] }]);
+  });
+  response = await sendHistory('gemini-3.1-pro', mediaHistory);
+  const rejectedCurrent = await response.json();
+  check('Gemini signature rejection reaches the client for a translated current tool turn', () => {
+    assert.equal(response.status, 400); assert.match(rejectedCurrent.error.message, /thought signature/);
+    assert.equal('thoughtSignature' in requests.at(-1).body.contents[1].parts[0], false);
+  });
+  for (const [model, attachment] of [
+    ['gemini-2.5-flash', media], ['unversioned-gemini', media], ['gemini-3-text-only', media],
+    ['gemini-4-neon', { type: 'image', source: { type: 'url', url: upstreamUrl + '/never-fetch' } }],
+    ['gemini-4-neon', { ...media, source: { ...media.source, media_type: 'image/gif' } }],
+  ]) {
+    const before = requests.length;
+    response = await sendHistory(model, [...mediaHistory.slice(0, 2), { role: 'user', content: [{ ...imageResult, content: [attachment] }] }]);
+    assert.equal(response.status, 400); assert.match((await response.json()).error.message, /图片/);
+    assert.equal(requests.length, before, 'Unsupported tool images must not be forwarded or fetched');
+  }
+  const textResult = { ...imageResult, content: 'text result' };
+  const textHistory = [...mediaHistory.slice(0, 2), { role: 'user', content: [textResult] },
+    { role: 'assistant', content: 'OK' }, { role: 'user', content: 'Continue' }];
+  response = await sendHistory('gemini-2.5-flash', textHistory);
+  check('earlier Gemini models retain the text-only function response shape', () => {
+    assert.equal(response.status, 200);
+    assert.deepEqual(requests.at(-1).body.contents[2].parts[0], { functionResponse: { name: 'read', response: { result: 'text result' } } });
+  });
+  const nativeGemini = { contents: [
+    { role: 'model', parts: [{ functionCall: { name: 'read', args: {} }, thoughtSignature: 'b3BhcXVl' }] },
+    { role: 'user', parts: [{ functionResponse: carried }] },
+  ] };
+  response = await post('/v1beta/models/gemini-4-neon:generateContent', nativeGemini);
+  check('native Gemini tool media and a supplied thought signature survive the gateway unchanged', () => {
+    assert.equal(response.status, 200); assert.deepEqual(requests.at(-1).body, nativeGemini);
+  });
   console.log(`\n${checks} gateway/cloud/plugin regressions passed.`);
 } finally {
   await gateway.stop();

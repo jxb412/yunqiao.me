@@ -255,10 +255,43 @@ export function parseResponsesResponse(json: any): IRResponse {
 
 export class ResponsesStreamDecoder {
   private started = false;
-  private itemToIndex = new Map<string, number>();
+  private tools = new Map<string | number, { index?: number; arguments: string }>();
   private nextIndex = 0;
   private textIndex: number | null = null;
   private hasTools = false;
+
+  private readToolEvent(event: any): StreamEvent[] {
+    const item = event.item;
+    if (item && item.type !== 'function_call' && item.type !== 'custom_tool_call') return [];
+    // The same call can be addressed by item_id in deltas, output_index alone, or call_id in the final item.
+    const keys: (string | number)[] = [];
+    const itemId = item?.id ?? event.item_id ?? item?.call_id;
+    if (typeof itemId === 'string' && itemId) keys.push('item:' + itemId);
+    if (typeof item?.call_id === 'string' && item.call_id) keys.push('call:' + item.call_id);
+    if (Number.isInteger(event.output_index) && event.output_index >= 0) keys.push(event.output_index);
+    const tool = keys.map(key => this.tools.get(key)).find(state => state !== undefined) ?? { arguments: '' };
+    for (const key of keys) this.tools.set(key, tool);
+
+    const delta = event.type.endsWith('.delta');
+    const value = delta ? event.delta : item?.arguments ?? item?.input ?? event.arguments ?? event.input;
+    let fragment = '';
+    if (typeof value === 'string') {
+      // A terminal snapshot repeats the whole input. Only the missing suffix can be appended to a live Chat stream.
+      if (delta) fragment = value;
+      else if (value.startsWith(tool.arguments)) fragment = value.slice(tool.arguments.length);
+      tool.arguments += fragment;
+    }
+    const out: StreamEvent[] = [];
+    if (tool.index === undefined) {
+      if (!item) return out; // Retain early arguments until the call's name and ID arrive.
+      tool.index = this.nextIndex++;
+      this.hasTools = true;
+      out.push({ type: 'tool_start', index: tool.index, id: item.call_id ?? item.id ?? responsesCallId(), name: item.name ?? 'tool' });
+      fragment = tool.arguments;
+    }
+    if (fragment) out.push({ type: 'tool_delta', index: tool.index, json: fragment });
+    return out;
+  }
 
   push(_event: string | undefined, data: string): StreamEvent[] {
     if (!data || data === '[DONE]') return [];
@@ -276,28 +309,21 @@ export class ResponsesStreamDecoder {
       return out;
     }
     switch (t) {
-      case 'response.output_item.added': {
+      case 'response.output_item.added':
+      case 'response.output_item.done': {
         const item = j.item ?? {};
         if (item.type === 'function_call' || item.type === 'custom_tool_call') {
-          this.hasTools = true;
-          const idx = this.nextIndex++;
-          this.itemToIndex.set(item.id ?? item.call_id ?? String(idx), idx);
-          out.push({
-            type: 'tool_start',
-            index: idx,
-            id: item.call_id ?? item.id ?? responsesCallId(),
-            name: item.name ?? 'tool',
-          });
-        } else if (item.type === 'message') {
+          out.push(...this.readToolEvent(j));
+        } else if (t === 'response.output_item.added' && item.type === 'message') {
           this.textIndex = this.textIndex ?? this.nextIndex++;
         }
         break;
       }
       case 'response.function_call_arguments.delta':
-      case 'response.custom_tool_call_input.delta': {
-        const key = j.item_id ?? '';
-        const idx = this.itemToIndex.get(key);
-        if (idx != null) out.push({ type: 'tool_delta', index: idx, json: j.delta ?? '' });
+      case 'response.custom_tool_call_input.delta':
+      case 'response.function_call_arguments.done':
+      case 'response.custom_tool_call_input.done': {
+        out.push(...this.readToolEvent(j));
         break;
       }
       case 'response.output_text.delta': {
@@ -313,6 +339,12 @@ export class ResponsesStreamDecoder {
       }
       case 'response.completed': {
         const r = j.response ?? {};
+        if (Array.isArray(r.output)) {
+          for (const [index, item] of r.output.entries()) {
+            if (item?.type === 'function_call' || item?.type === 'custom_tool_call')
+              out.push(...this.readToolEvent({ type: t, output_index: index, item }));
+          }
+        }
         if (r.usage)
           out.push({
             type: 'usage',

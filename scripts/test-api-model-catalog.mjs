@@ -94,9 +94,14 @@ try {
       { id: 'untagged' },
       { id: 'uncertain', supported_endpoint_types: ['openai-video', 'vendor-custom'] },
       { id: 'invalid id', supported_endpoint_types: ['openai'] },
+      { id: 'chat-only', supported_endpoints: ['/v1/chat/completions'] },
+      { id: 'text-image-input', supported_endpoints: ['/v1/responses'], input_modalities: ['image'], output_modalities: ['text'] },
+      { id: 'image-output', supported_endpoints: ['/v1/responses'], architecture: { output_modalities: ['image'] } },
     ];
     const catalog = api.buildGatewayModelCatalog({ ...f.provider, models }, models.map(m => native(m.id)));
-    assert.deepEqual(catalog?.models.map(m => m.slug), ['mixed-image', 'untagged', 'uncertain'].map(id => `${f.provider.id}/${id}`));
+    assert.deepEqual(catalog?.models.map(m => m.slug), ['untagged', 'uncertain', 'text-image-input'].map(id => `${f.provider.id}/${id}`));
+    const chat = api.buildGatewayModelCatalog({ ...f.provider, format: 'openai-chat', models }, models.map(m => native(m.id)));
+    assert.deepEqual(chat?.models.map(m => m.slug), ['mixed-image', 'untagged', 'uncertain', 'chat-only'].map(id => `${f.provider.id}/${id}`));
   });
   await check('缺少原生资料或客户端运行中时继续保存配置与 90% 压缩阈值', async () => {
     for (const options of [{ noMetadata: true }, { busy: true }]) {

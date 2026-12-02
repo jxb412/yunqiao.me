@@ -12,6 +12,7 @@ import {
   buildUpstreamHttp,
   createDecoder,
   createEncoder,
+  GeminiToolImageError,
   parseClientRequest,
   parseUpstreamJson,
 } from '../protocol/index.js';
@@ -621,7 +622,14 @@ export class GatewayServer {
         thinkingField: cand.providerModel.thinkingField,
         extraHeaders: cand.provider.headers,
       };
-      const httpReq = buildUpstreamHttp(ir, target, proto);
+      let httpReq;
+      try {
+        httpReq = buildUpstreamHttp(ir, target, proto);
+      } catch (error) {
+        if (!(error instanceof GeminiToolImageError)) throw error;
+        lastErr = { status: 400, message: error.message };
+        continue;
+      }
       // Native protocols carry opaque tool/reasoning fields that a generic IR cannot recreate.
       const native = cand.provider.format === proto && !settings.maskSecrets && !store.listPlugins().some((plugin) => plugin.enabled);
       if (native) httpReq.body = JSON.stringify(proto === 'gemini' ? body : { ...body, model: cand.model });
