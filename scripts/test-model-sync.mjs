@@ -20,8 +20,8 @@ const server = http.createServer((_request, response) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const endpoint = `http://127.0.0.1:${server.address().port}`;
 const store = new AuroraStore(path.join(scratch, 'data'));
-async function check(name, mutate, verify, response = { data: [{ id: 'existing', context_window: 999 }, { id: 'remove-me' }, { id: 'discovered', context_window: 128000 }] }) {
-  const provider = store.saveProvider({ name: 'before', baseUrl: endpoint, format: 'openai-chat', models: [{ id: 'existing', inputPrice: 2 }, { id: 'remove-me' }], apiKeys: [{ id: 'fixture', key: 'test-only-not-a-secret', enabled: true, weight: 1, label: 'test' }] });
+async function check(name, mutate, verify, response = { data: [{ id: 'existing', context_window: 999 }, { id: 'remove-me' }, { id: 'discovered', context_window: 128000 }] }, format = 'openai-chat') {
+  const provider = store.saveProvider({ name: 'before', baseUrl: endpoint, format, models: [{ id: 'existing', inputPrice: 2 }, { id: 'remove-me' }], apiKeys: [{ id: 'fixture', key: 'test-only-not-a-secret', enabled: true, weight: 1, label: 'test' }] });
   const ready = new Promise(resolve => { received = resolve; });
   const pending = fetchProviderModels({ store }, { providerId: provider.id });
   await ready;
@@ -126,6 +126,47 @@ try {
     assert.deepEqual(current.models.map(model => model.id), ['existing']);
     assert.equal(current.models[0].displayName, 'Manually edited');
   }, { data: [{ id: 'seedance', supported_endpoint_types: ['openai-video'] }] });
+  const declaredCatalog = { data: [
+    { id: 'existing', supported_endpoints: ['/v1/embeddings'], vision: true },
+    { id: 'response-only', supported_endpoints: ['/v1/responses'] },
+    { id: 'chat-only', supported_endpoints: ['/v1/chat/completions'] },
+    { id: 'messages-only', supported_endpoints: ['/v1/messages'] },
+    { id: 'genai-only', supported_endpoints: ['/v1beta/models/gemini:generateContent'] },
+    { id: 'two-protocols', supported_endpoints: ['/v1/responses', '/v1/chat/completions'] },
+    { id: 'secondary-chat', supported_endpoint_types: ['openai-response', 'openai'] },
+    { id: 'video-only', supported_endpoints: ['/v1/videos'] },
+    { id: 'transcriber', supported_endpoints: ['/v1/audio/transcriptions'], architecture: { output_modalities: ['text'] } },
+    { id: 'chat-image-output', supported_endpoints: ['/v1/chat/completions'], architecture: { output_modalities: ['image'] } },
+    { id: 'video-output', output_modalities: ['video'] },
+    { id: 'speech-output', modalities: { output: ['audio'] } },
+    { id: 'vision-chat', input_modalities: ['text', 'image'], architecture: { output_modalities: ['text'] } },
+    { id: 'text-and-image', output_modalities: ['image', 'text'] },
+    { id: 'unknown-path', supported_endpoints: ['/vendor/custom-responses'] },
+    { id: 'unknown-alternative', supported_endpoints: ['/v1/videos', '/vendor/future'] },
+    { id: 'unknown-output', output_modalities: ['future'] },
+    { id: 'malformed', supported_endpoints: 'responses', output_modalities: [null] },
+  ] };
+  for (const [format, expected] of [
+    ['openai-chat', ['chat-only', 'two-protocols', 'secondary-chat']],
+    ['openai-responses', ['response-only', 'two-protocols', 'secondary-chat']],
+    ['anthropic', ['messages-only']],
+    ['gemini', ['genai-only']],
+  ]) {
+    await check('Discovery respects declared endpoints and text output for ' + format, () => {}, (result, current) => {
+      assert.equal(result.ok, true);
+      assert.deepEqual(current.models.map(model => model.id), ['existing', 'remove-me', ...expected, 'vision-chat',
+        'text-and-image', 'unknown-path', 'unknown-alternative', 'unknown-output', 'malformed']);
+      assert.equal(current.models[0].inputPrice, 2);
+      assert.equal(current.models[0].capabilities, undefined);
+      assert.equal(current.models.find(model => model.id === 'vision-chat').capabilities.vision, true);
+    }, declaredCatalog, format);
+  }
+  await check('Gemini model discovery honors declared native methods', () => {}, (result, current) => {
+    assert.equal(result.ok, true);
+    assert.deepEqual(current.models.map(model => model.id), ['existing', 'remove-me', 'multimethod', 'future']);
+  }, { models: [{ name: 'models/embedding', supportedGenerationMethods: ['embedContent', 'countTokens'] },
+    { name: 'models/multimethod', supportedGenerationMethods: ['countTokens', 'generateContent'] },
+    { name: 'models/future', supportedGenerationMethods: ['futureMethod'] }] }, 'gemini');
   assert.equal(requests, passed);
   const observed = [];
   const destination = http.createServer((request, response) => {

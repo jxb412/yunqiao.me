@@ -27,16 +27,59 @@ export function isCodexTextModel(model: ProviderModel): boolean {
     && !/(?:^|\/)(?:dall-e|sora|stable-diffusion|flux)(?:[-_.:/]|$)/i.test(model.id);
 }
 
-const nonChatEndpoints = new Set(['image-generation', 'openai-video', 'embedding', 'embeddings']);
-const chatEndpoints = new Set(['openai', 'openai-response', 'chat/completions', 'responses']);
+interface ListedModel {
+  supported_endpoint_types?: unknown;
+  supported_endpoints?: unknown;
+  supportedGenerationMethods?: unknown;
+  output_modalities?: unknown;
+  architecture?: { output_modalities?: unknown };
+  modalities?: { output?: unknown };
+}
 
-function isGatewayChatCandidate(model: ProviderModel & { supported_endpoint_types?: unknown }): boolean {
-  const endpoints = model.supported_endpoint_types;
-  if (Array.isArray(endpoints) && endpoints.length) {
-    if (endpoints.every(type => nonChatEndpoints.has(type))) return false;
-    if (endpoints.some(type => chatEndpoints.has(type))) return isValidCatalogId(model.id);
-  }
-  return isCodexTextModel(model);
+const nonTextOutputs = new Set(['image', 'audio', 'video', 'embedding', 'embeddings']);
+const nonChatEndpoints = new Set(['image-generation', 'openai-video', 'embedding', 'embeddings', 'jina-rerank', 'rerank',
+  'images/generations', 'images/edits', 'images/variations', 'videos', 'audio/transcriptions', 'audio/translations',
+  'audio/speech', 'moderations', 'decisions', 'embedcontent', 'batchembedcontents', 'counttokens']);
+
+function endpointProtocol(value: unknown): Provider['format'] | 'non-chat' | undefined {
+  if (typeof value !== 'string') return undefined;
+  const name = value.trim().toLowerCase().replace(/^\/?(?:v\d+(?:beta|alpha)?\/)?/, '').replace(/\/$/, '');
+  if (name === 'openai' || name === 'openai-chat' || name === 'chat/completions') return 'openai-chat';
+  if (name === 'openai-response' || name === 'openai-responses' || name === 'responses') return 'openai-responses';
+  if (name === 'anthropic' || name === 'messages') return 'anthropic';
+  const method = name.replace(/^models\/[^/:]+:/, '');
+  if (method === 'gemini' || method === 'generatecontent' || method === 'streamgeneratecontent') return 'gemini';
+  if (nonChatEndpoints.has(method)) return 'non-chat';
+  return undefined;
+}
+
+function endpointSupport(values: unknown, format: Provider['format']): boolean | undefined {
+  if (!Array.isArray(values) || !values.length) return undefined;
+  const protocols = values.map(endpointProtocol);
+  if (protocols.includes(format)) return true;
+  return protocols.includes(undefined) ? undefined : false;
+}
+
+function declaredChatSupport(model: ListedModel, format: Provider['format']): boolean | undefined {
+  const outputs = [model.output_modalities, model.architecture?.output_modalities, model.modalities?.output];
+  if (outputs.some(list => Array.isArray(list) && list.length && list.every(item =>
+    typeof item === 'string' && nonTextOutputs.has(item.trim().toLowerCase())))) return false;
+  const declarations = [endpointSupport(model.supported_endpoints, format), endpointSupport(model.supported_endpoint_types, format)];
+  if (format === 'gemini') declarations.push(endpointSupport(model.supportedGenerationMethods, format));
+  if (declarations.includes(false)) return false;
+  return declarations.includes(true) ? true : undefined;
+}
+
+export function isDiscoverableChatModel(model: ListedModel, format: Provider['format']): boolean {
+  // New API puts the primary product first. An image generator can also have a chat facade.
+  const types = model.supported_endpoint_types;
+  return !(Array.isArray(types) && endpointProtocol(types[0]) === 'non-chat')
+    && declaredChatSupport(model, format) !== false;
+}
+
+function isGatewayChatCandidate(model: ProviderModel & ListedModel, format: Provider['format']): boolean {
+  const declared = declaredChatSupport(model, format);
+  return declared === undefined ? isCodexTextModel(model) : declared && isValidCatalogId(model.id);
 }
 
 export function gatewayProviderAvailable(provider: Provider): boolean {
@@ -55,7 +98,7 @@ export function buildGatewayModelCatalog(provider: Provider, templates: readonly
   }
   const seen = new Set<string>();
   let incomplete = false;
-  const models = gatewayProviderAvailable(provider) ? provider.models.filter(isGatewayChatCandidate).flatMap(model => {
+  const models = gatewayProviderAvailable(provider) ? provider.models.filter(model => isGatewayChatCandidate(model, provider.format)).flatMap(model => {
     const slug = `${provider.id}/${model.id}`;
     if (seen.has(slug)) return [];
     seen.add(slug);

@@ -87,7 +87,38 @@ function hashFirst(messages: Message[]): string | undefined {
   return first ? stableHash(blocksToText(first.blocks).slice(0, 400)) : undefined;
 }
 
-export function encodeGeminiRequest(ir: IRRequest, opt: { model: string; maxTokens?: number }): any {
+export class GeminiToolImageError extends Error {}
+
+interface GeminiTarget { model: string; maxTokens?: number; supportsImages?: boolean }
+
+function geminiToolResponse(block: Extract<Block, { type: 'tool_result' }>, name: string | undefined,
+  target: GeminiTarget, partPrefix: string) {
+  if (!block.content.some(part => part.type === 'image'))
+    return { name: name ?? 'tool', response: { result: blocksToText(block.content) } };
+
+  const version = /^(?:google\/|models\/)?gemini-(\d+)(?:[.-]|$)/i.exec(target.model);
+  if (target.supportsImages === false || !version || Number(version[1]) < 3)
+    throw new GeminiToolImageError('工具返回了图片，请选择支持视觉的 Gemini 3 或更新版本，并使用包含版本号的上游模型 ID。');
+  if (!name) throw new GeminiToolImageError('图片工具结果缺少对应的工具调用记录。');
+
+  // generateContent nests media in FunctionResponse.parts. References preserve the order of mixed text and images.
+  const parts: Array<{ inlineData: { displayName: string; mimeType: string; data: string } }> = [];
+  const result: Array<string | { $ref: string }> = [];
+  for (const part of block.content) {
+    if (part.type !== 'image') {
+      result.push(blocksToText([part]));
+      continue;
+    }
+    if (part.source !== 'base64' || !part.data || !['image/png', 'image/jpeg', 'image/webp'].includes(part.mediaType))
+      throw new GeminiToolImageError('Gemini 工具结果需要内嵌的 PNG、JPEG 或 WebP 图片。');
+    const displayName = `${partPrefix}-${parts.length + 1}`;
+    parts.push({ inlineData: { displayName, mimeType: part.mediaType, data: part.data } });
+    result.push({ $ref: displayName });
+  }
+  return { name, response: { [block.isError ? 'error' : 'output']: result }, parts };
+}
+
+export function encodeGeminiRequest(ir: IRRequest, opt: GeminiTarget): any {
   const contents: any[] = [];
   const nameById = new Map<string, string>();
 
@@ -107,12 +138,7 @@ export function encodeGeminiRequest(ir: IRRequest, opt: { model: string; maxToke
         );
       else if (b.type === 'tool_use') parts.push({ functionCall: { name: b.name, args: b.input ?? {} } });
       else if (b.type === 'tool_result')
-        parts.push({
-          functionResponse: {
-            name: nameById.get(b.toolUseId) ?? 'tool',
-            response: { result: blocksToText(b.content) },
-          },
-        });
+        parts.push({ functionResponse: geminiToolResponse(b, nameById.get(b.toolUseId), opt, `image-${contents.length}-${parts.length}`) });
       else if (b.type === 'thinking' && b.text) parts.push({ text: b.text });
     }
     if (parts.length) contents.push({ role: m.role === 'assistant' ? 'model' : 'user', parts });

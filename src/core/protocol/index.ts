@@ -113,7 +113,7 @@ export function buildUpstreamHttp(
       const prefix = hasVersionSuffix(base) ? base : `${base}/v1beta`;
       url = `${prefix}/models/${encodeURIComponent(target.model)}:${action}`;
       if (target.apiKey.trim()) headers['x-goog-api-key'] = target.apiKey;
-      body = encodeGeminiRequest(ir, { model: target.model, maxTokens });
+      body = encodeGeminiRequest(ir, { model: target.model, maxTokens, supportsImages: target.supportsImages });
       break;
     }
     case 'openai-chat':

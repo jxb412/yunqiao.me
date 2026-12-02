@@ -9,7 +9,7 @@ import { applyContextDefaults, isChatgptTextModel, isValidContextWindow } from '
 import { readText, atomicWrite, digest, expectedPlanFiles, planned, restorePlanSnapshot, type PlannedFile } from './agents/configFiles.js';
 import { runPermissionAction } from './agents/permissions.js';
 import { getCoexistCatalog } from './gateway/coexist.js';
-import { buildGatewayModelCatalog } from './agents/modelCatalog.js';
+import { buildGatewayModelCatalog, isDiscoverableChatModel } from './agents/modelCatalog.js';
 import { planGatewayModelCatalog, serializeGatewayModelCatalog } from './agents/catalogStorage.js';
 import { readHistoryModelCoverage } from './agents/historyModelCoverage.js';
 import { runExtensionAction } from './extensions/index.js';
@@ -302,15 +302,13 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
       if (!catalog) continue;
       if ('error' in catalog) return { ok: false, models: deps.store.getProvider(p.id)?.models || [], message: catalog.error };
       const list = catalog.records;
-      const nonChatEndpoints = new Set(['image-generation', 'openai-video', 'embeddings', 'jina-rerank']);
       let skippedNonChat = false;
       const models = list.flatMap((x: any) => {
         const rawId = x?.id ?? x?.name;
         if (typeof rawId !== 'string') return [];
         const id = rawId.replace(/^models\//, '').trim();
         if (!id || id.length > 512 || /[\s\u0000-\u001f]/.test(id)) return [];
-        // New API lists the primary endpoint first, including for image generators that also expose a chat facade.
-        if (Array.isArray(x.supported_endpoint_types) && nonChatEndpoints.has(x.supported_endpoint_types[0])) {
+        if (!isDiscoverableChatModel(x, p.format)) {
           skippedNonChat = true;
           return [];
         }
@@ -329,7 +327,7 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
         const current = deps.store.getProvider(p.id);
         if (!current) return { ok: false, models: [], message: '供应商已删除，本次同步结果已丢弃' };
         if (connection(current) !== startedConnection) return { ok: false, models: current.models, message: '供应商连接配置已变化，请重新同步模型' };
-        if (!models.length) return { ok: false, models: current.models, message: '供应商返回的列表中没有可同步的对话模型' };
+        if (!models.length) return { ok: false, models: current.models, message: '供应商返回的列表中没有适用于当前协议的对话模型' };
         const merged = [...current.models];
         const modelIndex = new Map(merged.map((model, index) => [model.id, index]));
         for (const m of models) {

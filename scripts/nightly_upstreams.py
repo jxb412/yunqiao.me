@@ -74,7 +74,7 @@ def retryable_read_error(exc):
     status = re.search(r'\bhttp (\d{3})\b', error)
     if status:
         return int(status[1]) in RETRYABLE_HTTP
-    return any(marker in error for marker in (
+    return bool(re.search(r'\bstream error: stream id \d+; (?:cancel|refused_stream|internal_error)\b', error)) or any(marker in error for marker in (
         'tls handshake timeout', 'i/o timeout', 'context deadline exceeded', 'connection timed out',
         'connection reset by peer', 'connection refused', 'forcibly closed', 'temporary failure in name resolution',
     )) or error.rstrip().endswith(' eof')
@@ -169,7 +169,7 @@ def releases(github, repo, since, until):
         query = '''query($owner:String!, $name:String!, $cursor:String) {
           repository(owner:$owner, name:$name) {
             releases(first:100, after:$cursor, orderBy:{field:CREATED_AT,direction:DESC}) {
-              nodes { id tagName name publishedAt isDraft isPrerelease url description }
+              nodes { id tagName name publishedAt isDraft isPrerelease url }
               pageInfo { hasNextPage endCursor }
             }
           }
@@ -179,7 +179,7 @@ def releases(github, repo, since, until):
             date = event_time(since, until, row['publishedAt'])
             if date and not row['isDraft']:
                 yield record(row['id'], date, row['url'], row['name'] or row['tagName'],
-                             row['description'], tag=row['tagName'], prerelease=row['isPrerelease'])
+                             '', tag=row['tagName'], prerelease=row['isPrerelease'])
     else:
         for row in github.pages(repo, 'releases'):
             date = event_time(since, until, row['published_at'])
@@ -301,6 +301,30 @@ def unavailable(url, message, *, disabled=False):
     return result
 
 
+def release_sample(github, repo, since, until, url):
+    result = sample(releases(github, repo, since, until), url)
+    if not github.gh or not result['items'] or result['status'] != 'ok':
+        return result
+    # The history of large repositories contains thousands of long release notes.
+    # Count every publication but only fetch the bodies retained in the report.
+    query = '''query($ids:[ID!]!) {
+      nodes(ids:$ids) { ... on Release { id description } }
+    }'''
+    ids = [item['id'] for item in result['items']]
+    try:
+        response = github.api('graphql', dict(query=query, variables=dict(ids=ids)))
+        if response.get('errors'):
+            raise RuntimeError(excerpt(str(response['errors'])))
+        notes = {row['id']: row['description'] for row in response['data']['nodes'] if row}
+        if set(notes) != set(ids):
+            raise ValueError('GitHub did not return all selected releases')
+        for item in result['items']:
+            item['excerpt'] = excerpt(notes[item['id']])
+    except (OSError, IncompleteRead, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        result.update(status='error', error=excerpt(str(exc), 300))
+    return result
+
+
 def collect_repo(github, repo, since, until):
     base = 'https://github.com/' + repo
     sources = {}
@@ -315,7 +339,7 @@ def collect_repo(github, repo, since, until):
         result['observed_head_sha'] = branch['commit']['sha']
     except (OSError, IncompleteRead, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         result['metadata_error'] = excerpt(str(exc), 300)
-    sources['releases'] = sample(releases(github, repo, since, until), urls['releases'])
+    sources['releases'] = release_sample(github, repo, since, until, urls['releases'])
     head_sha = result['observed_head_sha']
     sources['commits'] = (sample(commits(github, repo, since, until, head_sha), urls['commits'])
                           if head_sha else unavailable(urls['commits'], result['metadata_error']))
