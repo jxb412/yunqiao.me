@@ -3,7 +3,9 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -179,6 +181,45 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(runner.read_json(self.pending_path), state)
         self.assertEqual(runner.read_json(self.cursor_path), self.initial_cursor)
         self.env.assert_not_called()
+
+
+class CheckoutTests(unittest.TestCase):
+    def test_interrupted_clone_retries_in_an_independent_empty_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = []
+            def clone(cwd, *args):
+                self.assertIn('--depth=1', args)
+                path = Path(args[-1])
+                self.assertEqual(list(path.iterdir()), [])
+                paths.append(path)
+                if len(paths) == 1:
+                    (path / 'partial').write_text('incomplete')
+                    raise subprocess.TimeoutExpired('git clone', 300)
+            with patch.object(runner, 'git', side_effect=clone):
+                result = runner.checkout(root, 'nightly')
+            self.assertEqual(len(paths), 2)
+            self.assertFalse(paths[0].exists())
+            self.assertEqual(result, paths[1])
+
+    def test_configured_proxy_and_user_bypass_take_precedence(self):
+        with patch.object(runner.sys, 'platform', 'win32'), patch.dict(os.environ, {}, clear=True), \
+             patch.object(runner, 'proxy_bypass') as bypass, patch.object(runner, 'getproxies') as proxies, \
+             patch.object(runner.subprocess, 'run') as run:
+            proxies.return_value = {'https': 'http://127.0.0.1:12345'}
+            bypass.return_value = True
+            runner.configure_git_proxy()
+            run.assert_not_called()
+            bypass.return_value = False
+            run.return_value.returncode = 0
+            runner.configure_git_proxy()
+            self.assertNotIn('GIT_CONFIG_COUNT', os.environ)
+            run.return_value.returncode = 1
+            os.environ['GIT_CONFIG_COUNT'] = '1'
+            runner.configure_git_proxy()
+            self.assertEqual(os.environ['GIT_CONFIG_KEY_1'], 'http.' + runner.REPO + '.proxy')
+            self.assertEqual(os.environ['GIT_CONFIG_VALUE_1'], proxies.return_value['https'])
+            self.assertEqual(os.environ['GIT_CONFIG_COUNT'], '2')
 
 
 class EvidenceTests(unittest.TestCase):

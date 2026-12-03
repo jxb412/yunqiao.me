@@ -6,6 +6,7 @@ import {
   AnthropicStreamDecoder,
   AnthropicStreamEncoder,
   encodeAnthropicRequest,
+  encodeAnthropicUsage,
   parseAnthropicRequest,
   parseAnthropicResponse,
 } from './anthropic.js';
@@ -247,10 +248,7 @@ export function buildClientJson(
           .filter((b: any) => b.type !== 'text' || b.text),
         stop_reason: res.stopReason,
         stop_sequence: null,
-        usage: {
-          input_tokens: res.usage.inputTokens,
-          output_tokens: res.usage.outputTokens,
-        },
+        usage: { input_tokens: 0, ...encodeAnthropicUsage(res.usage, ctx.upstreamFormat) },
       };
     case 'openai-responses':
       return buildResponsesResponse(res, ctx);

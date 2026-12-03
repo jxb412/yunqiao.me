@@ -6,8 +6,9 @@
  *  - 部分上游只认 role:system 单条，不接受 system 数组
  *  - reasoning_content / reasoning 两种字段名都要吃
  */
-import type { Block, IRRequest, IRResponse, Message, StreamEvent, ToolChoice } from '../types.js';
+import type { Block, IRRequest, IRResponse, Message, ProtocolName, StreamEvent, ToolChoice, Usage } from '../types.js';
 import { blocksToText, msgId, openaiToolCallId, stableHash } from '../util.js';
+import { mergeUsage, openAIUsage } from './openaiUsage.js';
 
 /* ============================ 入站解析 ============================ */
 
@@ -23,14 +24,16 @@ export function parseOpenAIChatRequest(body: any): IRRequest {
       continue;
     }
     if (m.role === 'tool') {
-      const text = contentToText(m.content);
+      const content = Array.isArray(m.content) && m.content.some((part: any) => part?.type === 'image_url')
+        ? contentToBlocks(m.content)
+        : [{ type: 'text' as const, text: contentToText(m.content) }];
       messages.push({
         role: 'user',
         blocks: [
           {
             type: 'tool_result',
             toolUseId: m.tool_call_id,
-            content: [{ type: 'text', text }],
+            content,
           },
         ],
       });
@@ -116,6 +119,7 @@ function contentToBlocks(content: any): Block[] {
   if (!Array.isArray(content)) return [{ type: 'text', text: JSON.stringify(content) }];
   const out: Block[] = [];
   for (const p of content) {
+    if (p == null) continue;
     if (typeof p === 'string') {
       out.push({ type: 'text', text: p });
       continue;
@@ -150,13 +154,26 @@ export interface ChatEncodeOptions {
   dropImages?: boolean;
 }
 
+const OMITTED_IMAGE = '[图片已省略：该供应商不支持图像输入]';
+
+function chatImagePart(image: Extract<Block, { type: 'image' }>) {
+  return { type: 'image_url', image_url: { url: image.source === 'url' ? image.data : `data:${image.mediaType};base64,${image.data}` } };
+}
+
 export function encodeOpenAIChatRequest(ir: IRRequest, opt: ChatEncodeOptions): any {
   const messages: any[] = [];
   const translatedCallIds = new Map<string, string>();
+  // Chat accepts only text in a tool response. Keep parallel responses adjacent before emitting their images.
+  const toolImages: any[] = [];
+  const flushUser = (parts: any[] = []) => {
+    const content = toolImages.splice(0).concat(parts);
+    if (content.length) messages.push({ role: 'user', content: content.length === 1 && content[0].type === 'text' ? content[0].text : content });
+  };
   if (ir.system) messages.push({ role: 'system', content: ir.system });
 
   for (const m of ir.messages) {
     if (m.role === 'assistant') {
+      if (toolImages.length) flushUser();
       const textParts: string[] = [];
       const toolCalls: any[] = [];
       let reasoning: string | undefined;
@@ -184,32 +201,31 @@ export function encodeOpenAIChatRequest(ir: IRRequest, opt: ChatEncodeOptions): 
     const parts: any[] = [];
     for (const b of m.blocks) {
       if (b.type === 'tool_result') {
+        const callId = translatedCallIds.get(b.toolUseId) ?? b.toolUseId;
+        let imageNumber = 0;
+        const content = b.content.map(part => {
+          if (part.type !== 'image') return blocksToText([part]);
+          if (opt.dropImages) return OMITTED_IMAGE;
+          const label = `[Image ${++imageNumber} from tool call ${callId}]`;
+          toolImages.push({ type: 'text', text: label }, chatImagePart(part));
+          return label;
+        }).join('');
         toolMsgs.push({
           role: 'tool',
-          tool_call_id: translatedCallIds.get(b.toolUseId) ?? b.toolUseId,
-          content: blocksToText(b.content) || '(no output)',
+          tool_call_id: callId,
+          content: content || '(no output)',
         });
         translatedCallIds.delete(b.toolUseId);
       } else if (b.type === 'text') {
         parts.push({ type: 'text', text: b.text });
       } else if (b.type === 'image') {
-        if (opt.dropImages) parts.push({ type: 'text', text: '[图片已省略：该供应商不支持图像输入]' });
-        else
-          parts.push({
-            type: 'image_url',
-            image_url: {
-              url: b.source === 'url' ? b.data : `data:${b.mediaType};base64,${b.data}`,
-            },
-          });
+        parts.push(opt.dropImages ? { type: 'text', text: OMITTED_IMAGE } : chatImagePart(b));
       }
     }
     messages.push(...toolMsgs);
-    if (parts.length)
-      messages.push({
-        role: 'user',
-        content: parts.length === 1 && parts[0].type === 'text' ? parts[0].text : parts,
-      });
+    if (parts.length) flushUser(parts);
   }
+  if (toolImages.length) flushUser();
 
   const body: any = { model: opt.model, messages };
   if (ir.tools.length)
@@ -340,8 +356,8 @@ export class OpenAIChatStreamDecoder {
       out.push({
         type: 'usage',
         usage: {
-          inputTokens: j.usage.prompt_tokens ?? 0,
-          outputTokens: j.usage.completion_tokens ?? 0,
+          inputTokens: j.usage.prompt_tokens,
+          outputTokens: j.usage.completion_tokens,
           cacheReadTokens: j.usage.prompt_tokens_details?.cached_tokens ?? j.usage.prompt_cache_hit_tokens,
           cacheWriteTokens: j.usage.cache_creation_input_tokens,
         },
@@ -369,10 +385,10 @@ export class OpenAIChatStreamEncoder {
   private toolIdx = new Map<number, number>();
   private nextTool = 0;
   private finish: string | null = null;
-  private usage: any = null;
+  private usage?: Partial<Usage>;
   private sentRole = false;
 
-  constructor(private ctx: { requestId: string; model: string; clientModel: string }) {}
+  constructor(private ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName }) {}
 
   private chunk(delta: any, finish: string | null = null): string {
     const payload = {
@@ -381,7 +397,7 @@ export class OpenAIChatStreamEncoder {
       created: this.created,
       model: this.ctx.clientModel || this.ctx.model,
       choices: [{ index: 0, delta, finish_reason: finish }],
-      ...(this.usage ? { usage: this.usage } : {}),
+      ...(this.usage ? { usage: openAIUsage(this.usage, this.ctx.upstreamFormat, 'openai-chat') } : {}),
     };
     return `data: ${JSON.stringify(payload)}\n\n`;
   }
@@ -425,11 +441,7 @@ export class OpenAIChatStreamEncoder {
         return this.chunk({ tool_calls: [{ index: idx, function: { arguments: e.json } }] });
       }
       case 'usage':
-        this.usage = {
-          prompt_tokens: e.usage.inputTokens ?? 0,
-          completion_tokens: e.usage.outputTokens ?? 0,
-          total_tokens: (e.usage.inputTokens ?? 0) + (e.usage.outputTokens ?? 0),
-        };
+        this.usage = mergeUsage(this.usage, e.usage);
         return '';
       case 'stop':
         this.finish =
@@ -449,7 +461,7 @@ export class OpenAIChatStreamEncoder {
   }
 }
 
-export function buildOpenAIChatResponse(res: IRResponse, ctx: { requestId: string; model: string; clientModel: string }): any {
+export function buildOpenAIChatResponse(res: IRResponse, ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName }): any {
   const text = res.blocks.filter((b) => b.type === 'text').map((b: any) => b.text).join('');
   const thinking = res.blocks.filter((b) => b.type === 'thinking').map((b: any) => b.text).join('\n');
   const toolCalls = res.blocks
@@ -476,10 +488,6 @@ export function buildOpenAIChatResponse(res: IRResponse, ctx: { requestId: strin
         finish_reason: res.stopReason === 'tool_use' ? 'tool_calls' : res.stopReason === 'max_tokens' ? 'length' : 'stop',
       },
     ],
-    usage: {
-      prompt_tokens: res.usage.inputTokens,
-      completion_tokens: res.usage.outputTokens,
-      total_tokens: res.usage.inputTokens + res.usage.outputTokens,
-    },
+    usage: openAIUsage(res.usage, ctx.upstreamFormat, 'openai-chat'),
   };
 }
