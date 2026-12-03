@@ -6,8 +6,9 @@
  *  - `reasoning` 项必须带 encrypted_content 或 summary，否则部分上游 400
  *  - function_call_output 必须用 call_id 关联，不能用 item id
  */
-import type { Block, IRRequest, IRResponse, Message, StreamEvent, ToolChoice } from '../types.js';
+import type { Block, IRRequest, IRResponse, Message, ProtocolName, StreamEvent, ToolChoice, Usage } from '../types.js';
 import { blocksToText, msgId, responsesCallId, stableHash, newId } from '../util.js';
+import { mergeUsage, openAIUsage } from './openaiUsage.js';
 
 /* ============================ 入站解析 ============================ */
 
@@ -246,6 +247,7 @@ export function parseResponsesResponse(json: any): IRResponse {
       inputTokens: u.input_tokens ?? 0,
       outputTokens: u.output_tokens ?? 0,
       cacheReadTokens: u.input_tokens_details?.cached_tokens,
+      cacheWriteTokens: u.cache_creation_input_tokens,
       reasoningTokens: u.output_tokens_details?.reasoning_tokens ?? 0,
     },
   };
@@ -345,15 +347,6 @@ export class ResponsesStreamDecoder {
               out.push(...this.readToolEvent({ type: t, output_index: index, item }));
           }
         }
-        if (r.usage)
-          out.push({
-            type: 'usage',
-            usage: {
-              inputTokens: r.usage.input_tokens ?? 0,
-              outputTokens: r.usage.output_tokens ?? 0,
-              cacheReadTokens: r.usage.input_tokens_details?.cached_tokens,
-            },
-          });
         out.push({ type: 'stop', stopReason: this.hasTools ? 'tool_use' : 'end_turn' });
         break;
       }
@@ -366,6 +359,13 @@ export class ResponsesStreamDecoder {
         break;
       default:
         break;
+    }
+    if (j.response?.usage && (t === 'response.completed' || t === 'response.incomplete' || t === 'response.failed')) {
+      const usage = j.response.usage;
+      out.unshift({ type: 'usage', usage: {
+        inputTokens: usage.input_tokens, outputTokens: usage.output_tokens,
+        cacheReadTokens: usage.input_tokens_details?.cached_tokens, cacheWriteTokens: usage.cache_creation_input_tokens,
+      } });
     }
     return out;
   }
@@ -383,9 +383,9 @@ export class ResponsesStreamEncoder {
   private completed = false;
   private started = false;
   private incomplete = false;
-  private usage: any = null;
+  private usage?: Partial<Usage>;
 
-  constructor(private ctx: { requestId: string; model: string; clientModel: string }) {}
+  constructor(private ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName }) {}
 
   private ev(obj: any): string {
     this.seq++;
@@ -402,7 +402,7 @@ export class ResponsesStreamEncoder {
       output: this.output,
       parallel_tool_calls: true,
       tool_choice: 'auto',
-      ...(this.usage ? { usage: this.usage } : {}),
+      ...(this.usage ? { usage: openAIUsage(this.usage, this.ctx.upstreamFormat, 'openai-responses') } : {}),
     };
   }
 
@@ -497,12 +497,7 @@ export class ResponsesStreamEncoder {
         // Foreign reasoning is not an OpenAI encrypted reasoning item; native streams bypass this encoder.
         return '';
       case 'usage':
-        this.usage = {
-          input_tokens: e.usage.inputTokens ?? this.usage?.input_tokens ?? 0,
-          output_tokens: e.usage.outputTokens ?? this.usage?.output_tokens ?? 0,
-          input_tokens_details: { cached_tokens: e.usage.cacheReadTokens ?? this.usage?.input_tokens_details?.cached_tokens ?? 0 },
-        };
-        this.usage.total_tokens = this.usage.input_tokens + this.usage.output_tokens;
+        this.usage = mergeUsage(this.usage, e.usage);
         return '';
       case 'stop':
         this.incomplete = e.stopReason === 'max_tokens';
@@ -575,7 +570,7 @@ export class ResponsesStreamEncoder {
 
 export function buildResponsesResponse(
   res: IRResponse,
-  ctx: { requestId: string; model: string; clientModel: string },
+  ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName },
 ): any {
   const output: any[] = [];
   for (const b of res.blocks) {
@@ -605,10 +600,6 @@ export function buildResponsesResponse(
     ...(res.stopReason === 'max_tokens' ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
     model: ctx.clientModel || ctx.model,
     output,
-    usage: {
-      input_tokens: res.usage.inputTokens,
-      output_tokens: res.usage.outputTokens,
-      total_tokens: res.usage.inputTokens + res.usage.outputTokens,
-    },
+    usage: openAIUsage(res.usage, ctx.upstreamFormat, 'openai-responses'),
   };
 }

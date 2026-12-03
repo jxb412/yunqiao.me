@@ -12,6 +12,7 @@ import type {
   IRRequest,
   IRResponse,
   Message,
+  ProtocolName,
   StreamEvent,
   ToolChoice,
   ToolDef,
@@ -294,7 +295,8 @@ export class AnthropicStreamDecoder {
           out.push({
             type: 'usage',
             usage: {
-              inputTokens: j.message.usage.input_tokens ?? 0,
+              inputTokens: j.message.usage.input_tokens,
+              outputTokens: j.message.usage.output_tokens,
               cacheReadTokens: j.message.usage.cache_read_input_tokens,
               cacheWriteTokens: j.message.usage.cache_creation_input_tokens,
             },
@@ -333,7 +335,12 @@ export class AnthropicStreamDecoder {
         if (j.usage)
           out.push({
             type: 'usage',
-            usage: { outputTokens: j.usage.output_tokens ?? 0 },
+            usage: {
+              inputTokens: j.usage.input_tokens,
+              outputTokens: j.usage.output_tokens,
+              cacheReadTokens: j.usage.cache_read_input_tokens,
+              cacheWriteTokens: j.usage.cache_creation_input_tokens,
+            },
           });
         break;
       case 'message_stop':
@@ -350,17 +357,37 @@ export class AnthropicStreamDecoder {
 
 /* ============================ 流式编码（写给 Anthropic 客户端） ============================ */
 
+function isTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Anthropic reports uncached input separately. OpenAI and Gemini include caches in the input total. */
+export function encodeAnthropicUsage(usage: Partial<Usage>, upstreamFormat?: ProtocolName) {
+  const input = isTokenCount(usage.inputTokens) ? usage.inputTokens : undefined;
+  const read = isTokenCount(usage.cacheReadTokens) ? usage.cacheReadTokens : undefined;
+  const write = isTokenCount(usage.cacheWriteTokens) ? usage.cacheWriteTokens : undefined;
+  const inclusive = upstreamFormat === 'openai-chat' || upstreamFormat === 'openai-responses' || upstreamFormat === 'gemini';
+  const cached = (read ?? 0) + (write ?? 0);
+  // A contradictory breakdown cannot be distributed while preserving the reported total.
+  const validBreakdown = !inclusive || input === undefined || cached <= input;
+  return {
+    ...(input !== undefined ? { input_tokens: inclusive && validBreakdown ? input - cached : input } : {}),
+    ...(validBreakdown && read !== undefined ? { cache_read_input_tokens: read } : {}),
+    ...(validBreakdown && write !== undefined ? { cache_creation_input_tokens: write } : {}),
+    output_tokens: isTokenCount(usage.outputTokens) ? usage.outputTokens : 0,
+  };
+}
+
 export class AnthropicStreamEncoder {
   private nextIndex = 0;
   private open = new Map<number, number>(); // IR index → anthropic index
   private kinds = new Map<number, string>();
-  private inputTokens = 0;
-  private outputTokens = 0;
+  private usage: Partial<Usage> = {};
   private started = false;
   private stopReason: IRResponse['stopReason'] = 'end_turn';
   private thinkingBuf = new Map<number, string>();
 
-  constructor(private ctx: { requestId: string; model: string; clientModel: string; preserveThinking?: boolean }) {}
+  constructor(private ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName; preserveThinking?: boolean }) {}
 
   private ev(name: string, obj: any): string {
     return `event: ${name}\ndata: ${JSON.stringify(obj)}\n\n`;
@@ -381,7 +408,7 @@ export class AnthropicStreamEncoder {
             content: [],
             stop_reason: null,
             stop_sequence: null,
-            usage: { input_tokens: 0, output_tokens: 1 },
+            usage: { input_tokens: 0, output_tokens: 0 },
           },
         });
       case 'text_delta': {
@@ -431,8 +458,10 @@ export class AnthropicStreamEncoder {
         return out;
       }
       case 'usage':
-        if (e.usage.inputTokens) this.inputTokens = e.usage.inputTokens;
-        if (e.usage.outputTokens) this.outputTokens = e.usage.outputTokens;
+        for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const) {
+          const value = e.usage[key];
+          if (isTokenCount(value)) this.usage[key] = value;
+        }
         return '';
       case 'stop':
         this.stopReason = e.stopReason;
@@ -468,7 +497,7 @@ export class AnthropicStreamEncoder {
     out += this.ev('message_delta', {
       type: 'message_delta',
       delta: { stop_reason: this.stopReason, stop_sequence: null },
-      usage: { output_tokens: this.outputTokens || 1 },
+      usage: encodeAnthropicUsage(this.usage, this.ctx.upstreamFormat),
     });
     out += this.ev('message_stop', { type: 'message_stop' });
     return out;

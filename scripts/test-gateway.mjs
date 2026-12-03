@@ -75,6 +75,16 @@ const upstream = http.createServer(async (req, res) => {
       return;
     }
   }
+  if (body.model === 'tool-images' || body.model === 'tool-text-only') {
+    res.setHeader('content-type', 'application/json');
+    if (body.messages.some(message => message.role === 'tool' && typeof message.content !== 'string')) {
+      res.statusCode = 422;
+      res.end(JSON.stringify({ error: { message: 'This Chat backend accepts only a string in tool.content' } }));
+    } else {
+      res.end(JSON.stringify({ id: 'chat', model: body.model, choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }] }));
+    }
+    return;
+  }
   if (req.url === '/v1/responses') {
     const nativeResponse = { id: 'resp-native', status: 'completed', model: body.model,
       output: [{ id: 'ctc-native', type: 'custom_tool_call', call_id: 'call-native', name: 'apply_patch', input: '*** Begin Patch' },
@@ -331,6 +341,30 @@ try {
   check('native thinking signatures are preserved', () => assert.ok(signatureEvent.includes('authentic-signature')));
 
   const eventsFrom = (text) => text.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
+  check('Chat and Responses clients receive cache-inclusive input and preserve split usage counters', () => {
+    for (const target of ['openai-chat', 'openai-responses']) {
+      for (const source of ['anthropic', 'openai-chat', 'openai-responses']) {
+        const ctx = { requestId: 'usage', model: 'fixture', clientModel: 'fixture', upstreamFormat: source };
+        // OpenAI input already includes its cache. Anthropic's ordinary input excludes reads and writes.
+        const inputTokens = source === 'anthropic' ? 10 : 100;
+        const usage = { inputTokens, outputTokens: 3, cacheReadTokens: 70, cacheWriteTokens: 20 };
+        const expected = target === 'openai-chat'
+          ? { prompt_tokens: 100, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 70 } }
+          : { input_tokens: 100, output_tokens: 3, input_tokens_details: { cached_tokens: 70 } };
+        Object.assign(expected, { total_tokens: 103, cache_creation_input_tokens: 20 });
+        const json = buildClientJson(target, { id: 'usage', model: 'fixture', blocks: [], stopReason: 'end_turn', usage }, ctx);
+        assert.deepEqual(json.usage, expected);
+        const encoder = createEncoder(target, ctx);
+        for (const portion of [{ inputTokens, cacheReadTokens: 70, cacheWriteTokens: 20 },
+          { inputTokens, outputTokens: 1 }, { outputTokens: 3 }]) {
+          encoder.push({ type: 'usage', usage: portion });
+        }
+        encoder.push({ type: 'stop', stopReason: 'end_turn' });
+        const last = eventsFrom(encoder.end().replace('data: [DONE]', '')).at(-1);
+        assert.deepEqual(target === 'openai-chat' ? last.usage : last.response.usage, expected);
+      }
+    }
+  });
   check('Responses to Chat streams each lookup once and completes missing arguments per call', () => {
     const decoder = createDecoder('openai-responses');
     const encoder = createEncoder('openai-chat', { requestId: 'lookup-test', model: 'model', clientModel: 'model' });
@@ -482,6 +516,145 @@ try {
   response = await post('/v1beta/models/gemini-4-neon:generateContent', nativeGemini);
   check('native Gemini tool media and a supplied thought signature survive the gateway unchanged', () => {
     assert.equal(response.status, 200); assert.deepEqual(requests.at(-1).body, nativeGemini);
+  });
+  store.saveProvider({ name: 'Strict Chat tool images', enabled: true, format: 'openai-chat', baseUrl: upstreamUrl,
+    apiKeys: [{ id: 'local', label: 'local', key: '', enabled: true, weight: 1 }],
+    models: [{ id: 'tool-images', capabilities: { vision: true } }, { id: 'tool-text-only', capabilities: { vision: false } }] });
+  const gif = { type: 'image', source: { type: 'base64', media_type: 'image/gif', data: 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==' } };
+  const imageUrl = part => 'data:' + part.source.media_type + ';base64,' + part.source.data;
+  const parallelHistory = [
+    mediaHistory[0],
+    { role: 'assistant', content: ['file-a', 'file-b'].map(id => ({ type: 'tool_use', id, name: 'read', input: {} })) },
+    { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'file-a', content: [media, { type: 'text', text: 'aside' }, gif] },
+      { type: 'tool_result', tool_use_id: 'file-b', content: [gif] }, { type: 'text', text: 'Compare them.' },
+    ] },
+  ];
+  response = await sendHistory('tool-images', parallelHistory);
+  check('Messages to Chat keeps parallel tool replies adjacent and names each following image by the translated call ID', () => {
+    assert.equal(response.status, 200);
+    const sent = requests.at(-1).body.messages;
+    assert.deepEqual(sent.map(m => m.role), ['user', 'assistant', 'tool', 'tool', 'user']);
+    assert.deepEqual(sent.slice(2, 4).map(m => m.tool_call_id), sent[1].tool_calls.map(c => c.id));
+    const [first, second] = sent.slice(2, 4);
+    assert.equal(typeof first.content, 'string'); assert.ok(first.content.includes('aside'));
+    const [labelA, imageA, labelB, imageB, labelC, imageC, prompt] = sent[4].content;
+    assert.ok(first.content.includes(labelA.text) && first.content.includes(labelB.text));
+    assert.ok(second.content.includes(labelC.text));
+    assert.notEqual(labelA.text, labelB.text); assert.notEqual(labelA.text, labelC.text);
+    assert.deepEqual([imageA, imageB, imageC].map(p => p.image_url.url), [media, gif, gif].map(imageUrl));
+    assert.equal(prompt.text, 'Compare them.');
+  });
+  response = await sendHistory('tool-text-only', parallelHistory);
+  check('a non-vision Chat model gets a text omission inside tool results', () => {
+    assert.equal(response.status, 200);
+    const sent = requests.at(-1).body.messages;
+    assert.match(sent[2].content, /图片已省略/); assert.equal(sent[4].content, 'Compare them.');
+    assert.equal(JSON.stringify(sent).includes('data:image/'), false);
+  });
+  const chatToolBody = { model: 'tool-images', messages: [
+    { role: 'assistant', tool_calls: ['call_a', 'call_b'].map(id => ({ type: 'function', id, function: { name: 'read', arguments: '{}' } })) },
+    ...[media, gif].map((part, i) => ({ role: 'tool', tool_call_id: ['call_a', 'call_b'][i],
+      content: [{ type: 'image_url', image_url: { url: imageUrl(part) } }] })),
+  ] };
+  response = await post('/v1/chat/completions', chatToolBody);
+  check('native Chat keeps provider-specific tool input transparent, including a strict backend rejection', () => {
+    assert.equal(response.status, 422); assert.deepEqual(requests.at(-1).body, chatToolBody);
+  });
+  store.saveSettings({ maskSecrets: true });
+  response = await post('/v1/chat/completions', chatToolBody);
+  check('re-encoded Chat moves images after all parallel tool messages even with no following prompt', () => {
+    assert.equal(response.status, 200);
+    const sent = requests.at(-1).body.messages;
+    assert.deepEqual(sent.map(m => m.role), ['assistant', 'tool', 'tool', 'user']);
+    assert.deepEqual(sent[3].content.filter(p => p.type === 'image_url').map(p => p.image_url.url), [media, gif].map(imageUrl));
+  });
+  store.saveSettings({ maskSecrets: false });
+  // Anthropic client usage when the OpenAI provider delivers token counts with the final frame.
+  let sendTerminal;
+  const usageSource = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { model, stream } = JSON.parse(Buffer.concat(chunks));
+    const isChat = req.url === '/v1/chat/completions';
+    const cached = { cached_tokens: 80 };
+    const usage = isChat ? { prompt_tokens: 120, completion_tokens: 7, prompt_tokens_details: cached }
+      : { input_tokens: 120, output_tokens: 7, input_tokens_details: cached };
+    const answer = isChat ? { id: 'chat', model, choices: [{ message: { content: 'hello' }, finish_reason: 'stop' }], usage }
+      : { id: 'resp', model, status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'hello' }] }], usage };
+    if (!stream) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(answer));
+      return;
+    }
+    const frame = obj => 'data: ' + JSON.stringify(obj) + '\n\n';
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (isChat) {
+      res.write(frame({ choices: [{ delta: { content: 'hello' }, finish_reason: 'stop' }] }));
+      sendTerminal = () => res.end(frame({ choices: [], usage: { prompt_tokens: 120, prompt_tokens_details: cached } })
+        + frame({ choices: [], usage: { completion_tokens: 7 } }) + 'data: [DONE]\n\n');
+    } else {
+      res.write(frame({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'item', call_id: 'call', name: 'lookup' } })
+        + frame({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'item', call_id: 'call', name: 'lookup', arguments: '{}' } }));
+      sendTerminal = () => res.end(frame({ type: 'response.incomplete', response: { status: 'incomplete', usage } }));
+    }
+  });
+  await new Promise(resolve => usageSource.listen(0, '127.0.0.1', resolve));
+  try {
+    for (const format of ['openai-chat', 'openai-responses']) {
+      const model = 'usage-' + format;
+      store.saveProvider({ name: model, enabled: true, format, baseUrl: 'http://127.0.0.1:' + usageSource.address().port + '/v1',
+        models: [{ id: model }], apiKeys: [{ id: 'key', key: 'fixture', enabled: true, weight: 1, label: '' }] });
+      const expected = { input_tokens: 40, cache_read_input_tokens: 80, output_tokens: 7 };
+      const message = { model, max_tokens: 32, messages: [{ role: 'user', content: 'hello' }] };
+      const result = await post('/v1/messages', message);
+      assert.equal(result.status, 200);
+      const jsonUsage = (await result.json()).usage;
+      const stream = await call('/v1/messages', { method: 'POST', body: JSON.stringify({ ...message, stream: true }), signal: AbortSignal.timeout(5000) });
+      assert.equal(stream.status, 200);
+      let text = '';
+      const decoder = new TextDecoder(), reader = stream.body.getReader();
+      while (!text.includes('event: content_block_delta')) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        text += decoder.decode(chunk.value, { stream: true });
+      }
+      assert(!text.includes('event: content_block_stop'));
+      sendTerminal();
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        text += decoder.decode(chunk.value, { stream: true });
+      }
+      const events = (text + decoder.decode()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+      const records = store.readUsage().filter(record => record.model === model);
+      check(format + ' sends split input/cache usage to Messages JSON and final SSE without changing the gateway total', () => {
+        assert.deepEqual(jsonUsage, expected);
+        assert.deepEqual(events.slice(-3).map(e => e.type), ['content_block_stop', 'message_delta', 'message_stop']);
+        assert.deepEqual(events.at(-2).usage, expected);
+        if (format === 'openai-responses') assert.equal(events.at(-2).delta.stop_reason, 'max_tokens');
+        assert.equal(records.length, 2);
+        assert(records.every(record => record.inputTokens === 120 && record.cacheRead === 80 && record.outputTokens === 7));
+      });
+    }
+  } finally {
+    usageSource.closeAllConnections();
+    await new Promise(resolve => usageSource.close(resolve));
+  }
+  check('Anthropic output preserves reported zero, optional cache creation, and original Anthropic input semantics', () => {
+    const shape = (usage, upstreamFormat = 'openai-chat') => buildClientJson('anthropic', { id: 'x', model: 'x', blocks: [], stopReason: 'end_turn', usage },
+      { requestId: 'x', model: 'x', clientModel: 'x', upstreamFormat }).usage;
+    assert.deepEqual(shape({ inputTokens: 12, outputTokens: 0 }), { input_tokens: 12, output_tokens: 0 });
+    assert.deepEqual(shape({ inputTokens: 12, outputTokens: 0, cacheReadTokens: 0 }), { input_tokens: 12, cache_read_input_tokens: 0, output_tokens: 0 });
+    assert.deepEqual(shape({ inputTokens: 12, outputTokens: 2, cacheReadTokens: 4, cacheWriteTokens: 3 }),
+      { input_tokens: 5, cache_read_input_tokens: 4, cache_creation_input_tokens: 3, output_tokens: 2 });
+    assert.deepEqual(shape({ inputTokens: 5, outputTokens: 2, cacheReadTokens: 4, cacheWriteTokens: 3 }, 'anthropic'),
+      { input_tokens: 5, cache_read_input_tokens: 4, cache_creation_input_tokens: 3, output_tokens: 2 });
+    assert.deepEqual(shape({ inputTokens: 12, outputTokens: 2, cacheReadTokens: 17 }), { input_tokens: 12, output_tokens: 2 });
+    const encoder = createEncoder('anthropic', { requestId: 'x', model: 'x', clientModel: 'x', upstreamFormat: 'openai-chat' });
+    encoder.push({ type: 'usage', usage: { outputTokens: 0 } });
+    const final = encoder.end().split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+    assert.deepEqual(final.find(event => event.type === 'message_delta').usage, { output_tokens: 0 });
   });
   console.log(`\n${checks} gateway/cloud/plugin regressions passed.`);
 } finally {

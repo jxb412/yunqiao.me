@@ -10,7 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import uuid
+from urllib.parse import urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 import nightly_candidate
 import nightly_upstreams
@@ -76,11 +77,41 @@ def git(cwd, *args):
     return command(['git', '-c', 'core.hooksPath=' + os.devnull, *args], cwd)
 
 
+def configure_git_proxy():
+    # Git for Windows does not automatically inherit the interactive user's system proxy.
+    # Keep this process-only setting specific to this repository, including the later push.
+    if sys.platform != 'win32' or any(os.environ.get(key) for key in
+                                      ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy')):
+        return
+    if proxy_bypass('github.com'):
+        return
+    proxy = getproxies().get('https')
+    if not proxy:
+        return
+    parsed = urlsplit(proxy)
+    if parsed.scheme not in ('http', 'https') or parsed.hostname not in ('localhost', '127.0.0.1', '::1') or parsed.username or parsed.password:
+        return
+    configured = subprocess.run(['git', 'config', '--get-urlmatch', 'http.proxy', REPO],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    if configured.returncode == 1:  # An explicitly configured empty proxy means direct access.
+        count = int(os.environ.get('GIT_CONFIG_COUNT', '0'))
+        os.environ.update({f'GIT_CONFIG_KEY_{count}': 'http.' + REPO + '.proxy',
+                           f'GIT_CONFIG_VALUE_{count}': proxy, 'GIT_CONFIG_COUNT': str(count + 1)})
+
+
 def checkout(root, stamp):
-    path = root / 'checkouts' / (stamp + '-' + uuid.uuid4().hex[:8])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    git(root, 'clone', '--no-tags', '--single-branch', '--branch', 'main', REPO, str(path))
-    return path
+    directory = (root / 'checkouts').resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    for attempt in range(2):
+        path = Path(tempfile.mkdtemp(prefix=stamp + '-', dir=directory))
+        try:
+            git(root, 'clone', '--depth=1', '--no-tags', '--single-branch', '--branch', 'main', REPO, str(path))
+            return path
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if path.exists() and path.resolve().parent == directory and not path.is_symlink():
+                shutil.rmtree(path, onexc=remove_readonly)
+            if attempt or not isinstance(exc, subprocess.TimeoutExpired):
+                raise
 
 
 def release_env(root):
@@ -252,6 +283,7 @@ def main():
     parser.add_argument('--preview', action='store_true', help='Review live evidence without publishing or advancing the cursor')
     parser.add_argument('--check-runtime', action='store_true', help='Verify the scheduled account and publication dependencies without writing to GitHub or the website')
     args = parser.parse_args()
+    configure_git_proxy()
     root = args.state_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     for key in DEPLOY_KEYS:
