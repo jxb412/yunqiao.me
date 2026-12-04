@@ -6,6 +6,7 @@ import { cliCandidates, environmentValue, type ClientPathContext } from './clien
 import { resolveMacApplication, type MacApplicationOptions } from './desktopDetection.js';
 
 export const additionalDesktops: Record<string, { name: string; bundleId: string; binaries: string[] }> = {
+  'antigravity-ide': { name: 'Antigravity IDE', bundleId: 'com.google.antigravity-ide', binaries: ['Antigravity IDE'] },
   'copilot-app': { name: 'GitHub Copilot', bundleId: 'com.github.githubapp', binaries: ['github'] },
   'trae-cn': { name: 'Trae CN', bundleId: 'cn.trae.app', binaries: ['Trae CN'] },
   'qoder-desktop': { name: 'Qoder', bundleId: 'com.qoder.app', binaries: ['Qoder'] },
@@ -168,7 +169,10 @@ export function detectAdditionalClient(id: string, ctx: ClientPathContext, macOp
         const expected = path.join(fs.realpathSync.native(root), desktop.name, binary + '.exe');
         if (real.toLowerCase() !== expected.toLowerCase()) continue;
       } catch { continue; }
-      if (id === 'qoder-desktop') {
+      if (id === 'antigravity-ide') {
+        const product = readJson(path.join(folder, 'resources', 'app', 'product.json'));
+        if (product?.applicationName !== 'antigravity-ide' || product?.win32AppUserModelId !== 'Google.AntigravityIDE') continue;
+      } else if (id === 'qoder-desktop') {
         const product = readJson(path.join(folder, 'resources', 'product.json'));
         if (product?.appId !== desktop.bundleId || product?.productId !== 'qoder') continue;
       } else if (id === 'trae-cn') {

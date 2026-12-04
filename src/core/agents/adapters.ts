@@ -477,6 +477,7 @@ const manualSpecs: AdapterSpec[] = [
   { id: 'zcode-desktop', name: 'ZCode 桌面版', vendor: 'Z.ai', category: 'desktop', protocol: 'openai-chat', support: 'manual', desktop: 'ZCode', description: '在 ZCode 桌面版添加自定义供应商和对话模型。', supportNote: '按下方指南在 ZCode 中添加供应商，保存后在对话中选择模型。', docsUrl: 'https://zcode.z.ai/cn/docs' },
   { id: 'zcode', name: 'ZCode CLI', vendor: 'Z.ai', category: 'cli', protocol: 'openai-chat', support: 'manual', command: 'zcode', description: '为 ZCode 命令行客户端提供标准 API 连接参数。', supportNote: '该客户端版本和配置格式尚未验证，云桥只生成参数，不自动改写配置。', docsUrl: 'https://zcode.z.ai/cn/docs' },
   { id: 'antigravity', name: 'Antigravity', vendor: 'Google', category: 'desktop', protocol: 'gemini', support: 'unsupported', desktop: 'Antigravity', description: 'Google 编程产品。', supportNote: '尚未验证其第三方网关配置机制，不能把 Gemini CLI 环境变量当作该产品支持的配置。', docsUrl: 'https://antigravity.google/' },
+  { id: 'antigravity-ide', name: 'Antigravity IDE', vendor: 'Google', category: 'desktop', protocol: 'gemini', support: 'unsupported', description: 'Google 的编程编辑器。', supportNote: '支持检测和启动编辑器。第三方模型网关配置尚未验证。', docsUrl: 'https://antigravity.google/' },
 ];
 export const AGENT_ADAPTERS: AgentAdapter[] = [claudeCode, claudeDesktop, codexCli, codexDesktop, geminiCli, copilotCli, ...manualSpecs.map(makeAdapter)];
 export function getAdapter(id: string): AgentAdapter | undefined { return AGENT_ADAPTERS.find(a => a.id === (id === 'codex-desktop' ? 'chatgpt-desktop' : id)); }

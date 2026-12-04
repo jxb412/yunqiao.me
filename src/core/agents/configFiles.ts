@@ -114,25 +114,34 @@ function onboardingObject(text: string): Record<string, any> {
   } catch { throw new Error('Claude 引导配置不是有效的 JSON 对象，已停止修改'); }
 }
 function withoutOnboarding(value: Record<string, any>): Record<string, any> { const { hasCompletedOnboarding: _, ...rest } = value; return rest; }
-/** Ignore only the desktop-generated pipe UUID, never other TOML bytes or MCP fields. */
-export function codexRuntimeHash(file: string, text: string): string | undefined {
+/** Verify the source span before masking or replacing the desktop-managed pipe value. */
+function codexRuntimePipe(file: string, text: string) {
   if (path.basename(file) !== 'config.toml') return undefined;
   try {
     const parsed: any = parseToml(text.replace(/^\uFEFF/, ''));
     const value = parsed.mcp_servers?.node_repl?.env?.SKY_CUA_NATIVE_PIPE_DIRECTORY;
     const prefix = '\\\\.\\pipe\\codex-computer-use-';
     if (typeof value !== 'string' || !value.startsWith(prefix) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value.slice(prefix.length))) return undefined;
-    let section = '', count = 0;
-    const normalized = text.split(/(?<=\n)/).map(line => {
-      if (/^\s*\[/.test(line)) section = line.trim();
-      if (section !== '[mcp_servers.node_repl.env]') return line;
-      return line.replace(/^(\s*SKY_CUA_NATIVE_PIPE_DIRECTORY\s*=\s*)(["'])([^\r\n]*?)\2(?=\s*(?:#.*)?\r?\n?$)/, (_match, start, quote) => {
-        count++; return start + quote + '__CODEX_RUNTIME_PIPE_UUID__' + quote;
-      });
-    }).join('');
-    if (count !== 1 || (parseToml(normalized) as any).mcp_servers?.node_repl?.env?.SKY_CUA_NATIVE_PIPE_DIRECTORY !== '__CODEX_RUNTIME_PIPE_UUID__') return undefined;
-    return digest(normalized);
+    const scan = tomlLineScanner(), envTable = JSON.stringify(['mcp_servers', 'node_repl', 'env']);
+    let inEnv = false, offset = 0;
+    for (const line of text.split(/(?<=\n)/)) {
+      const lineStart = offset, { table, array, key } = scan(line);
+      offset += line.length;
+      if (table !== undefined) inEnv = !array && table === envTable;
+      if (!inEnv || key !== 'SKY_CUA_NATIVE_PIPE_DIRECTORY') continue;
+      const match = /^([^=]+=\s*)(["'])([^\r\n]*?)\2(?=\s*(?:#.*)?\r?\n?$)/.exec(line);
+      if (!match) return undefined;
+      const start = lineStart + match[1].length + 1, end = start + match[3].length;
+      // Keep the normalization used by existing backup manifests.
+      const normalized = text.slice(0, start) + '__CODEX_RUNTIME_PIPE_UUID__' + text.slice(end);
+      if ((parseToml(normalized) as any).mcp_servers?.node_repl?.env?.SKY_CUA_NATIVE_PIPE_DIRECTORY !== '__CODEX_RUNTIME_PIPE_UUID__') return undefined;
+      return { value, normalized, start, end };
+    }
   } catch { return undefined; }
+}
+export function codexRuntimeHash(file: string, text: string): string | undefined {
+  const pipe = codexRuntimePipe(file, text);
+  return pipe && digest(pipe.normalized);
 }
 const desktopPreferenceKeys = ['preferences', 'coworkUserFilesPath'] as const;
 function claudePreferencesHash(text: string): string | undefined {
@@ -165,6 +174,13 @@ function desktopSealedConflict(agentId: string, file: string, current: string): 
 function restoredContent(entry: BackupEntry, current: string): string | null {
   const originalText = entry.backup ? readText(entry.backup) : null;
   if (entry.originalHash && digest(originalText!) !== entry.originalHash) throw new Error('原始配置备份校验失败，已停止恢复');
+  if (entry.codexRuntimeHash && originalText !== null) {
+    const original = codexRuntimePipe(entry.path, originalText), live = codexRuntimePipe(entry.path, current);
+    if (original && live && original.value !== live.value) {
+      const value = originalText[original.start - 1] === '"' ? JSON.stringify(live.value).slice(1, -1) : live.value;
+      return originalText.slice(0, original.start) + value + originalText.slice(original.end);
+    }
+  }
   if (entry.claudePreferencesHash) {
     const original = originalText === null ? {} : JSON.parse(originalText.replace(/^\uFEFF/, ''));
     const latest = JSON.parse(current);

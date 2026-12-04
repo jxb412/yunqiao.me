@@ -238,11 +238,13 @@ export function parseResponsesResponse(json: any): IRResponse {
     }
   }
   const u = json?.usage ?? {};
+  let stopReason: IRResponse['stopReason'] = blocks.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn';
+  if (json?.status === 'incomplete' && json.incomplete_details?.reason === 'max_output_tokens') stopReason = 'max_tokens';
   return {
     id: json?.id ?? msgId(),
     model: json?.model ?? '',
     blocks,
-    stopReason: blocks.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn',
+    stopReason,
     usage: {
       inputTokens: u.input_tokens ?? 0,
       outputTokens: u.output_tokens ?? 0,

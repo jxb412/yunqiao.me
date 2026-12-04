@@ -37,7 +37,9 @@ export function cliCandidates(command: string, ctx: ClientPathContext): string[]
       folders.push('/opt/homebrew/bin', '/usr/local/bin');
     }
   }
-  const extensions = ctx.platform === 'win32' ? ['', '.exe', '.cmd', '.bat'] : [''];
+  // npm also installs an extensionless POSIX shim on Windows. The native
+  // launcher can use the sibling .cmd file or a binary later on PATH.
+  const extensions = ctx.platform === 'win32' ? ['.exe', '.cmd', '.bat'] : [''];
   const seen = new Set<string>();
   return folders.flatMap(folder => {
     // Windows PATH entries may be quoted. Empty/relative entries must not make
@@ -58,11 +60,15 @@ export function desktopCandidates(names: readonly string[], ctx: ClientPathConte
   const paths = ctx.platform === 'win32' ? path.win32 : path.posix;
   const local = !ctx.isolated && environmentValue(ctx, 'LOCALAPPDATA') || paths.join(ctx.home, 'AppData', 'Local');
   const roaming = !ctx.isolated && environmentValue(ctx, 'APPDATA') || paths.join(ctx.home, 'AppData', 'Roaming');
+  const sharedRoots = ctx.platform === 'win32' && !ctx.isolated
+    ? ['ProgramFiles', 'ProgramFiles(x86)'].map(key => environmentValue(ctx, key)).filter((dir): dir is string => !!dir && paths.isAbsolute(dir))
+    : [];
   return desktopNames.flatMap(name => ctx.platform === 'win32' ? [
     paths.join(local, 'Programs', name, `${name}.exe`), paths.join(local, name, `${name}.exe`),
     ...(name.toLowerCase() === 'claude' ? [paths.join(local, 'AnthropicClaude', 'claude.exe')] : []),
     paths.join(local, 'OpenAI', name, `${name}.exe`), paths.join(local, 'Microsoft', 'WindowsApps', `${name}.exe`),
     paths.join(roaming, 'Microsoft', 'Windows', 'Start Menu', 'Programs', `${name}.lnk`),
+    ...sharedRoots.map(root => paths.join(root, name, `${name}.exe`)),
   ] : ctx.platform === 'darwin' ? [
     ...(!ctx.isolated ? [paths.join('/Applications', `${name}.app`)] : []), paths.join(ctx.home, 'Applications', `${name}.app`),
   ] : [paths.join(ctx.home, '.local', 'bin', name.toLowerCase())]);

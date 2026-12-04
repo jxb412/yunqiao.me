@@ -61,7 +61,7 @@ export async function fileHash(file: string): Promise<string> {
   return hash.digest('hex');
 }
 export function valueHash(value: unknown): string { return createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex'); }
-export const repairRoot = (ctx: HistoryContext) => path.join(ctx.home, '.aurora-history-repair');
+export const repairRoot = (ctx: Pick<HistoryContext, 'home'>) => path.join(ctx.home, '.aurora-history-repair');
 export function saveJournal(file: string, value: unknown): void { atomicWrite(file, JSON.stringify(value, null, 2) + '\n'); }
 export async function assertClientsStopped(ctx: HistoryContext): Promise<void> {
   const processes = ctx.blockingProcesses ? await ctx.blockingProcesses() : await runningClients();

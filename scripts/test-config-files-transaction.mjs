@@ -120,6 +120,8 @@ try {
     const first = 'model = "fixture-model"\n[mcp_servers.node_repl.env]\nSKY_CUA_NATIVE_PIPE_DIRECTORY = \'\\\\.\\pipe\\codex-computer-use-11111111-1111-4111-8111-111111111111\'\nOTHER = "keep"\n';
     write(file, first);
     const installed = first.replace('fixture-model', 'selected-model');
+    assert.equal(api.codexRuntimeHash(file, installed), api.digest(installed.replace(/'[^']+codex-computer-use-[^']+'/,
+      "'__CODEX_RUNTIME_PIPE_UUID__'")));
     const backup = api.applyPlan('codex-cli', [api.planned(file, installed)]);
     const rotated = installed.replace('11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222');
     write(file, rotated);
@@ -135,6 +137,39 @@ try {
     }
     assert.equal(api.codexRuntimeHash(file, 'not valid = ['), undefined);
     assert.equal(api.codexRuntimeHash(path.join(root, 'other.toml'), rotated), undefined);
+  });
+
+  check('Codex restore keeps the current desktop pipe after switching while restoring all other original bytes', () => {
+    const root = path.join(scratch, 'runtime-restore'), file = path.join(root, 'config.toml');
+    const initialId = '11111111-1111-4111-8111-111111111111', liveId = '22222222-2222-4222-8222-222222222222';
+    const original = '\uFEFFmodel = "original"\r\n# untouched ' + initialId + '\r\n[mcp_servers.node_repl.env]\r\n' +
+      'SKY_CUA_NATIVE_PIPE_DIRECTORY = ' + JSON.stringify('\\\\.\\pipe\\codex-computer-use-' + initialId) + ' # runtime\r\n';
+    const expected = original.replace('codex-computer-use-' + initialId, 'codex-computer-use-' + liveId);
+    write(file, original);
+    const backup = api.applyPlan('codex-cli', [api.planned(file, original.replace('"original"', '"first"'))]);
+    const storedOriginal = JSON.parse(read(backup)).files[0].backup;
+    write(file, expected.replace('"original"', '"first"'));
+    assert.equal(api.restorePlanSnapshot('codex-cli', backup, [file]).files[0].after, expected);
+    const switched = api.applyPlan('codex-cli', [api.planned(file, expected.replace('"original"', '"second"'))], backup);
+    assert.equal(api.restorePlanSnapshot('codex-cli', switched, [file]).files[0].after, expected);
+    api.restorePlan('codex-cli', switched, [file]);
+    assert.equal(read(file), expected);
+    assert.equal(read(storedOriginal), original);
+  });
+
+  check('Codex pipe rotation recognizes quoted TOML paths and preserves unrelated string contents', () => {
+    const file = path.join(scratch, 'runtime-quoted', 'config.toml');
+    const previous = '11111111-1111-4111-8111-111111111111', live = '22222222-2222-4222-8222-222222222222';
+    const env = '["mcp_servers".node_repl. "env"] # native desktop\n';
+    const original = 'notes = """\n' + env + 'SKY_CUA_NATIVE_PIPE_DIRECTORY = "example"\n"""\n' +
+      env + "'SKY_CUA_NATIVE_PIPE_DIRECTORY' = '\\\\.\\pipe\\codex-computer-use-" + previous + "'\n";
+    write(file, original);
+    const backup = api.applyPlan('codex-cli', [api.planned(file, 'model = "selected"\n' + original)]);
+    const expected = original.replace(previous, live);
+    write(file, 'model = "selected"\n' + expected);
+    assert(api.inspectAppliedPlan('codex-cli', backup, [file]).unchanged);
+    api.restorePlan('codex-cli', backup, [file]);
+    assert.equal(read(file), expected);
   });
 
   check('Apply failure restores earlier existing/new files and retains every original backup', () => {

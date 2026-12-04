@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWrite } from '../core/agents/configFiles.js';
+import { codexHome } from '../core/codex.js';
+import { repairRoot } from '../core/historyRepairIO.js';
 import type { AuroraStore } from '../core/store/index.js';
 
 // The desktop process parses the complete JSON in memory. Apply the same byte
@@ -39,7 +41,7 @@ export function writeManualConfigBackup(file: string, store: AuroraStore, protec
   const ignoreCase = process.platform === 'win32' || (upperSettings && lowerSettings && upperSettings.ino === lowerSettings.ino && upperSettings.dev === lowerSettings.dev);
   const name = ignoreCase ? relative.toLowerCase() : relative;
   const reserved = storeFiles.has(name) || /^(?:catalog-[\da-f]{20}|codex-api-model-catalog(?:-\d+)?|models_[a-z\d]{8}|before-import-\d+(?:-[\da-f-]+)?)\.json$/i.test(name);
-  const directories = ['usage', 'extensions', 'codex-plus-plugin-market'];
+  const directories = ['usage', 'extensions', 'codex-plus-plugin-market', 'client-configuration-switches', 'client-history-switches', 'client-configuration-locks'];
   const candidates = [...protectedFiles, ...Array.from(storeFiles, name => path.join(storeRoot, name))];
   const selectedStat = fs.statSync(absolute, { throwIfNoEntry: false });
   const isManagedFile = candidates.some(candidate => {
@@ -53,9 +55,13 @@ export function writeManualConfigBackup(file: string, store: AuroraStore, protec
     }
     catch { return false; } // An inaccessible optional client directory must not block exports elsewhere.
   });
-  const backupDir = protectedFiles.some(candidate => {
+  const backupDirectories = [
+    repairRoot({ home: codexHome() }),
+    ...protectedFiles.map(candidate => path.resolve(path.dirname(candidate), '.aurora-backups')),
+  ];
+  const backupDir = backupDirectories.some(candidate => {
     try {
-      const directory = canonicalPath(path.resolve(path.dirname(candidate), '.aurora-backups'));
+      const directory = canonicalPath(path.resolve(candidate));
       const nested = path.relative(directory, destination);
       return nested === '' || (nested !== '..' && !nested.startsWith('..' + path.sep) && !path.isAbsolute(nested));
     } catch { return false; }
