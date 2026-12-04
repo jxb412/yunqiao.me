@@ -692,7 +692,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
             } catch { /* Optional history evidence selects the ordinary configuration path. */ }
             if (compatibleHistory) {
               catalogPlan = snapshot?.catalog ? planned(snapshot.catalog.path, serializeGatewayModelCatalog(candidate))
-                : planGatewayModelCatalog(store.dir, candidate, configuration, { reuseManagedCurrent: !!context.previousBackup });
+                : planGatewayModelCatalog(store.dir, candidate, configuration, { configPath, reuseManagedCurrent: !!context.previousBackup });
               nativeCatalog = candidate;
               context.modelCatalogPath = catalogPlan.path;
               context.gatewayModelCatalog = true;

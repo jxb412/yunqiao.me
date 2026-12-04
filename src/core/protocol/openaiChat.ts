@@ -4,13 +4,18 @@
  * 已知坑位：
  *  - assistant 的 tool_calls 必须与内容同一条消息，tool 结果必须紧跟其后（Codex++ #327）
  *  - 部分上游只认 role:system 单条，不接受 system 数组
- *  - reasoning_content / reasoning 两种字段名都要吃
+ *  - DeepSeek、兼容供应商和 Copilot 返回的文字摘要字段名不同
  */
 import type { Block, IRRequest, IRResponse, Message, ProtocolName, StreamEvent, ToolChoice, Usage } from '../types.js';
 import { blocksToText, msgId, openaiToolCallId, stableHash } from '../util.js';
 import { mergeUsage, openAIUsage } from './openaiUsage.js';
 
 /* ============================ 入站解析 ============================ */
+
+function reasoningText(message: Record<string, unknown>): string | undefined {
+  return [message.reasoning_content, message.reasoning, message.reasoning_text]
+    .find((value): value is string => typeof value === 'string' && value.length > 0);
+}
 
 export function parseOpenAIChatRequest(body: any): IRRequest {
   const raw = body ?? {};
@@ -41,8 +46,8 @@ export function parseOpenAIChatRequest(body: any): IRRequest {
     }
     if (m.role === 'assistant') {
       const blocks: Block[] = [];
-      const reasoning = m.reasoning_content ?? m.reasoning;
-      if (typeof reasoning === 'string' && reasoning) blocks.push({ type: 'thinking', text: reasoning });
+      const reasoning = reasoningText(m);
+      if (reasoning) blocks.push({ type: 'thinking', text: reasoning });
       const text = contentToText(m.content);
       if (text) blocks.push({ type: 'text', text });
       for (const tc of m.tool_calls ?? []) {
@@ -265,7 +270,7 @@ export function parseOpenAIChatResponse(json: any): IRResponse {
   const choice = json?.choices?.[0] ?? {};
   const msg = choice.message ?? {};
   const blocks: Block[] = [];
-  const reasoning = msg.reasoning_content ?? msg.reasoning;
+  const reasoning = reasoningText(msg);
   if (reasoning) blocks.push({ type: 'thinking', text: reasoning });
   if (msg.content) blocks.push({ type: 'text', text: contentToText(msg.content) });
   for (const tc of msg.tool_calls ?? [])
@@ -330,8 +335,8 @@ export class OpenAIChatStreamDecoder {
     }
     const choice = j.choices?.[0];
     const delta = choice?.delta ?? {};
-    const reasoning = delta.reasoning_content ?? delta.reasoning;
-    if (typeof reasoning === 'string' && reasoning)
+    const reasoning = reasoningText(delta);
+    if (reasoning)
       out.push({ type: 'thinking_delta', index: THINK_IDX, text: reasoning });
     if (typeof delta.content === 'string' && delta.content)
       out.push({ type: 'text_delta', index: TEXT_IDX, text: delta.content });
