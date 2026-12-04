@@ -110,6 +110,7 @@ export type AgentId =
   | 'zcode'
   | 'zcode-desktop'
   | 'antigravity'
+  | 'antigravity-ide'
   | 'generic';
 
 export interface AgentState {

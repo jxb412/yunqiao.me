@@ -41,7 +41,12 @@ try {
         }
         const app = path.join(installs, desktop.name), exe = path.join(app, desktop.binaries[0] + '.exe'); write(exe);
         assert.equal(detect(id).installed, false, id);
-        if (id === 'qoder-desktop') {
+        if (id === 'antigravity-ide') {
+          const file = path.join(app, 'resources', 'app', 'product.json');
+          json(file, { applicationName: 'antigravity', win32AppUserModelId: 'Google.Antigravity' });
+          assert.equal(detect(id).installed, false);
+          json(file, { applicationName: 'antigravity-ide', win32AppUserModelId: 'Google.AntigravityIDE' });
+        } else if (id === 'qoder-desktop') {
           const file = path.join(app, 'resources', 'product.json');
           json(file, { appId: 'com.qoder.ide', productId: 'qoder' }); assert.equal(detect(id).installed, false);
           json(file, { appId: 'com.qoder.app', productId: 'qoder' });
@@ -106,7 +111,7 @@ try {
     const ctx = { platform, home, environment: { PATH: custom } };
     check(`${platform}: explicit PATH keeps priority and uses native extensions`, () => {
       const candidates = api.cliCandidates('codex', ctx);
-      assert.equal(candidates[0], p.join(custom, 'codex'));
+      assert.equal(candidates[0], p.join(custom, windows ? 'codex.exe' : 'codex'));
       assert.equal(candidates.includes(p.join(custom, 'codex.cmd')), windows);
       assert.equal(candidates.includes('/opt/homebrew/bin/codex'), !windows);
       assert.equal(candidates.includes('/usr/local/bin/codex'), !windows);
@@ -144,7 +149,7 @@ try {
     assert(!api.cliCandidates('gemini', { ...ctx, platform: 'darwin', home: '/Users/fixture', isolated: true, environment: { Path: '/mixed-case' } }).includes('/mixed-case/gemini'));
   });
   check('PATH ignores empty/relative entries and deduplicates Windows directories case-insensitively', () => {
-    assert.deepEqual(api.cliCandidates('codex', { platform: 'win32', home: 'C:\\Users\\a', environment: { PATH: ';.;relative;"C:\\Tools";c:\\tools;' } }), ['C:\\Tools\\codex', 'C:\\Tools\\codex.exe', 'C:\\Tools\\codex.cmd', 'C:\\Tools\\codex.bat']);
+    assert.deepEqual(api.cliCandidates('codex', { platform: 'win32', home: 'C:\\Users\\a', environment: { PATH: ';.;relative;"C:\\Tools";c:\\tools;' } }), ['C:\\Tools\\codex.exe', 'C:\\Tools\\codex.cmd', 'C:\\Tools\\codex.bat']);
     const candidates = api.cliCandidates('codex', { platform: 'darwin', home: '/Users/a', isolated: true, environment: { PATH: ':.:relative:/custom/bin:/custom/bin:' } });
     assert.equal(candidates.filter(value => value === '/custom/bin/codex').length, 1);
     assert(candidates.every(value => value.startsWith('/')));
@@ -177,6 +182,36 @@ try {
   process.env.CLAUDE_CONFIG_DIR = path.join(scratch, 'foreign-claude');
   process.env.LOCALAPPDATA = path.join(scratch, 'foreign-local');
   process.env.APPDATA = path.join(scratch, 'foreign-roaming');
+  if (process.platform === 'win32') {
+    check('a Git Bash shim left on PATH cannot hide a runnable Windows CLI in the next folder', () => {
+      const first = path.join(scratch, 'old npm'), second = path.join(scratch, 'new npm');
+      write(path.join(first, 'gemini'));
+      const previousPath = process.env.PATH;
+      try {
+        process.env.PATH = [first, second].join(path.delimiter);
+        const adapter = api.getAdapter('gemini-cli');
+        assert.equal(adapter.detect().installed, false);
+        const command = path.join(second, 'gemini.cmd');
+        write(command);
+        assert.equal(adapter.detect().command, command);
+      } finally { process.env.PATH = previousPath; }
+    });
+    check('a machine-wide installation can be detected without a user shortcut', () => {
+      const root = path.join(scratch, 'shared applications'), command = path.join(root, 'ZCode', 'ZCode.exe');
+      const originalRoot = process.env.ProgramFiles;
+      write(command);
+      try {
+        process.env.ProgramFiles = root;
+        assert.equal(api.getAdapter('zcode-desktop').detect().installed, false);
+        delete process.env.AURORA_CLIENT_HOME;
+        assert(api.desktopCandidates(['ZCode'], { platform: 'win32', home: scratch, environment: { programfiles: root } }).includes(command));
+        assert.equal(api.getAdapter('zcode-desktop').detect().command, command);
+      } finally {
+        process.env.AURORA_CLIENT_HOME = scratch;
+        if (originalRoot === undefined) delete process.env.ProgramFiles; else process.env.ProgramFiles = originalRoot;
+      }
+    });
+  }
   check('native isolated adapter paths ignore ambient profile environment variables', () => {
     assert.equal(api.getAdapter('codex-cli').configPaths()[0], path.join(scratch, '.codex', 'config.toml'));
     assert.equal(api.getAdapter('claude-code').configPaths()[0], path.join(scratch, '.claude', 'settings.json'));

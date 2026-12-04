@@ -570,6 +570,34 @@ try {
     assert.deepEqual(sent[3].content.filter(p => p.type === 'image_url').map(p => p.image_url.url), [media, gif].map(imageUrl));
   });
   store.saveSettings({ maskSecrets: false });
+  check('Responses output-token limits reach Messages and Chat with their partial output and usage', () => {
+    const ctx = { requestId: 'cut', model: 'fixture', clientModel: 'fixture', upstreamFormat: 'openai-responses' };
+    const usage = { input_tokens: 15, output_tokens: 3 };
+    const partialText = { type: 'message', content: [{ type: 'output_text', text: 'unfinished' }] };
+    const partialCall = { type: 'function_call', call_id: 'call_1', name: 'lookup', arguments: '{"query":' };
+    for (const item of [partialText, partialCall]) {
+      const response = { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [item], usage };
+      const parsed = parseUpstreamJson('openai-responses', response);
+      const message = buildClientJson('anthropic', parsed, ctx);
+      const chat = buildClientJson('openai-chat', parsed, ctx);
+      assert.equal(message.stop_reason, 'max_tokens');
+      assert.equal(chat.choices[0].finish_reason, 'length');
+      assert.equal(message.usage.output_tokens, 3);
+      assert.equal(chat.usage.total_tokens, 18);
+      if (item === partialText) {
+        assert.equal(message.content[0].text, 'unfinished');
+        assert.equal(chat.choices[0].message.content, 'unfinished');
+      } else {
+        assert.equal(message.content[0].name, 'lookup');
+        assert.equal(chat.choices[0].message.tool_calls[0].function.name, 'lookup');
+      }
+      const terminal = { type: 'response.incomplete', response };
+      const events = createDecoder('openai-responses').decode({ data: JSON.stringify(terminal) });
+      assert.equal(events.find(e => e.type === 'stop').stopReason, parsed.stopReason);
+    }
+    const other = parseUpstreamJson('openai-responses', { status: 'incomplete', incomplete_details: { reason: 'content_filter' }, output: [partialText] });
+    assert.notEqual(other.stopReason, 'max_tokens');
+  });
   // Anthropic client usage when the OpenAI provider delivers token counts with the final frame.
   let sendTerminal;
   const usageSource = http.createServer(async (req, res) => {

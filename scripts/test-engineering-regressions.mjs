@@ -162,6 +162,31 @@ try {
     writeManualConfigBackup(elsewhere, store, managed);
     assert.equal(readConfigBackup(elsewhere).version, 1);
   });
+  await check('Manual exports keep client switch journals, locks and native history backups recoverable', () => {
+    const store = fresh();
+    const clientHome = path.join(process.env.AURORA_CLIENT_HOME, '.codex');
+    const historyRoot = path.join(clientHome, '.aurora-history-repair');
+    fs.mkdirSync(historyRoot, { recursive: true });
+    const alias = path.join(scratch, 'history-link');
+    fs.symlinkSync(historyRoot, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const journal = 'switch-1733123456789-aabbccddeeff.json';
+    for (const file of [
+      path.join(store.dir, 'client-configuration-switches', 'client', journal),
+      path.join(store.dir, 'client-history-switches', 'client', journal),
+      path.join(store.dir, 'client-configuration-locks', '.aurora-history-repair', 'repair.lock'),
+      path.join(alias, 'provider-backups', 'provider-123-aabbccddeeff', 'manifest.json'),
+      path.join(historyRoot, 'index-backups', 'index-123-aabbccddeeff', 'journal.json'),
+    ]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const original = Buffer.from('{"status":"prepared"}\n');
+      fs.writeFileSync(file, original);
+      assert.throws(() => writeManualConfigBackup(file, store, []), /另选备份/);
+      assert.deepEqual(fs.readFileSync(file), original);
+    }
+    const ordinary = path.join(store.dir, 'client-history-switches-archive', 'personal.json');
+    writeManualConfigBackup(ordinary, store, []);
+    assert.equal(readConfigBackup(ordinary).version, 1);
+  });
   await check('Import rollback continues to restore other files when one rollback write also fails', () => {
     const store = fresh(), p = provider(store), originalSettings = store.getSettings();
     store.saveGroup({ name: 'Existing group' });

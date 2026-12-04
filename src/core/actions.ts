@@ -157,6 +157,7 @@ const AGENT_DOWNLOADS: Record<string, { win?: string; winAlt?: string; mac?: str
   deepseek: { win: 'https://platform.deepseek.com', mac: 'https://platform.deepseek.com', note: '先去开放平台拿 API Key' },
   'kimi-code': { win: 'https://platform.moonshot.cn', mac: 'https://platform.moonshot.cn' },
   antigravity: { win: 'https://antigravity.google', mac: 'https://antigravity.google' },
+  'antigravity-ide': { win: 'https://antigravity.google', mac: 'https://antigravity.google' },
 };
 
 function downloadsFor(id: string) {
