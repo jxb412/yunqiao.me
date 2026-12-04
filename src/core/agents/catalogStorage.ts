@@ -53,7 +53,7 @@ export function planGatewayModelCatalog(
   dataDir: string,
   catalog: GatewayModelCatalog,
   configurationText: string,
-  options: { reuseManagedCurrent?: boolean } = {},
+  options: { configPath: string; reuseManagedCurrent?: boolean },
 ): PlannedFile {
   const root: any = parse(configurationText.replace(/^\uFEFF/, ''));
   const profile = typeof root.profile === 'string' ? root.profiles?.[root.profile] : undefined;
@@ -63,9 +63,10 @@ export function planGatewayModelCatalog(
   if (managed) return { path: current, before: managed.text, after, existed: true };
 
   // Protect every original profile pointer too, including a temporarily missing catalog.
+  const configDir = path.dirname(options.configPath);
   const referenced = new Set([root.model_catalog_json, ...Object.values(root.profiles ?? {}).map((value: any) => value?.model_catalog_json)]
     .filter((value): value is string => typeof value === 'string')
-    .map(value => location(path.isAbsolute(value) ? value : path.resolve(dataDir, value))));
+    .map(value => location(path.resolve(configDir, value))));
   for (let index = 1; index <= 256; index++) {
     const file = path.join(dataDir, index === 1 ? CODEX_API_MODEL_CATALOG_FILE : `codex-api-model-catalog-${index}.json`);
     if (referenced.has(location(file))) continue;

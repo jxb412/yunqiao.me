@@ -16,6 +16,7 @@ try {
   const catalog = providerId => ({ models: [{ slug: providerId + '/fixture-model', base_instructions: 'fixture' }], yunqiao: { kind: 'yunqiao-api-gateway-v1', providerId } });
   const check = (name, run) => { run(); count++; console.log('PASS', name); };
   const data = name => { const dir = path.join(scratch, name); fs.mkdirSync(dir); return dir; };
+  const configPath = path.join(scratch, 'client home', '.codex', 'config.toml');
 
   check('首次挂载使用独立文件，保护旧共存目录和所有 profile 引用', () => {
     const dir = data('first'), legacy = path.join(dir, 'codex-model-catalog.json');
@@ -23,10 +24,22 @@ try {
     const original = '{"models":[{"slug":"original-model"}],"external":true}';
     fs.writeFileSync(legacy, original);
     const config = `model_catalog_json = ${JSON.stringify(legacy)}\n[profiles.work]\nmodel_catalog_json = ${JSON.stringify(reserved)}\n`;
-    const plan = api.planGatewayModelCatalog(dir, catalog('a'), config);
+    const plan = api.planGatewayModelCatalog(dir, catalog('a'), config, { configPath });
     assert.equal(plan.path, path.join(dir, 'codex-api-model-catalog-2.json'));
     assert.equal(plan.existed, false); assert.equal(plan.before, '');
     assert.equal(read(legacy), original); assert(!fs.existsSync(reserved));
+  });
+
+  check('为主配置和未启用的 profile 保留相对于 config.toml 的模型目录路径', () => {
+    const dir = data('shared models');
+    const reserved = [api.CODEX_API_MODEL_CATALOG_FILE, 'codex-api-model-catalog-2.json'].map(name => path.join(dir, name));
+    const [main, profile] = reserved.map(file => path.relative(path.dirname(configPath), file).split(path.sep).join('/'));
+    const source = 'model_catalog_json = ' + JSON.stringify(main) + '\n[profiles.work]\nmodel_catalog_json = ' + JSON.stringify(profile) + '\n';
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, source);
+    const plan = api.planGatewayModelCatalog(dir, catalog('a'), read(configPath), { configPath });
+    assert.equal(plan.path, path.join(dir, 'codex-api-model-catalog-3.json'));
+    assert(reserved.every(file => !fs.existsSync(file)));
   });
 
   check('接入前已有签名目录仍保留，只有现有受管连接允许复用', () => {
@@ -34,9 +47,9 @@ try {
     const original = api.serializeGatewayModelCatalog(catalog('old'));
     fs.writeFileSync(existing, original);
     const config = `model_catalog_json = ${JSON.stringify(existing)}\n`;
-    const fresh = api.planGatewayModelCatalog(dir, catalog('next'), config);
+    const fresh = api.planGatewayModelCatalog(dir, catalog('next'), config, { configPath });
     assert.notEqual(fresh.path, existing); assert.equal(read(existing), original);
-    const again = api.planGatewayModelCatalog(dir, catalog('next'), config, { reuseManagedCurrent: true });
+    const again = api.planGatewayModelCatalog(dir, catalog('next'), config, { configPath, reuseManagedCurrent: true });
     assert.equal(again.path, existing); assert.equal(again.before, original); assert.equal(again.existed, true);
   });
 
@@ -47,7 +60,7 @@ try {
     const original = JSON.stringify(edited);
     fs.writeFileSync(existing, original);
     assert.equal(api.readManagedGatewayModelCatalog(existing, dir), undefined);
-    const plan = api.planGatewayModelCatalog(dir, catalog('a'), `model_catalog_json = ${JSON.stringify(existing)}\n`, { reuseManagedCurrent: true });
+    const plan = api.planGatewayModelCatalog(dir, catalog('a'), `model_catalog_json = ${JSON.stringify(existing)}\n`, { configPath, reuseManagedCurrent: true });
     assert.notEqual(plan.path, existing); assert.equal(read(existing), original);
   });
 
@@ -69,7 +82,7 @@ try {
     assert(!api.isGatewayCatalogPath('../codex-api-model-catalog.json', dir));
     fs.writeFileSync(path.join(dir, api.CODEX_API_MODEL_CATALOG_FILE), 'foreign content');
     fs.mkdirSync(path.join(dir, 'codex-api-model-catalog-2.json'));
-    const plan = api.planGatewayModelCatalog(dir, catalog('a'), '');
+    const plan = api.planGatewayModelCatalog(dir, catalog('a'), '', { configPath });
     assert.equal(plan.path, path.join(dir, 'codex-api-model-catalog-3.json'));
   });
 

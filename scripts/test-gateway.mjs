@@ -341,6 +341,28 @@ try {
   check('native thinking signatures are preserved', () => assert.ok(signatureEvent.includes('authentic-signature')));
 
   const eventsFrom = (text) => text.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
+  check('Chat history, JSON and stream conversion retain the first available text summary', () => {
+    const ctx = { requestId: 'copilot', model: 'fixture', clientModel: 'fixture' };
+    for (const [fields, expected] of [
+      [{ reasoning_text: 'Copilot summary', reasoning_opaque: 'opaque-fixture' }, 'Copilot summary'],
+      [{ reasoning_content: 'primary', reasoning: 'legacy', reasoning_text: 'fallback' }, 'primary'],
+      [{ reasoning_content: '', reasoning: 'legacy', reasoning_text: 'fallback' }, 'legacy'],
+      [{ reasoning_text: { data: 'invalid' }, reasoning_opaque: 'opaque-fixture' }, undefined],
+    ]) {
+      const message = { role: 'assistant', content: 'Answer', ...fields };
+      const history = parseClientRequest('openai-chat', { messages: [message] }).messages[0].blocks;
+      assert.deepEqual(history.filter(b => b.type === 'thinking').map(b => b.text), expected ? [expected] : []);
+      const result = parseUpstreamJson('openai-chat', { choices: [{ message, finish_reason: 'stop' }] });
+      const encoded = buildClientJson('openai-chat', result, ctx).choices[0].message;
+      assert.equal(encoded.reasoning_content, expected);
+      assert.equal(encoded.content, 'Answer');
+      const delta = createDecoder('openai-chat').decode({ data: JSON.stringify({ choices: [{ delta: message }] }) });
+      const encoder = createEncoder('openai-chat', ctx);
+      const chunks = eventsFrom(delta.map(event => encoder.push(event)).join('')).map(frame => frame.choices[0].delta);
+      assert.deepEqual(chunks.flatMap(d => d.reasoning_content ? [d.reasoning_content] : []), expected ? [expected] : []);
+      assert.equal(chunks.at(-1).content, 'Answer');
+    }
+  });
   check('Chat and Responses clients receive cache-inclusive input and preserve split usage counters', () => {
     for (const target of ['openai-chat', 'openai-responses']) {
       for (const source of ['anthropic', 'openai-chat', 'openai-responses']) {
