@@ -193,7 +193,11 @@ export default function Usage({ state }: PageProps) {
                         {r.requestModel}
                         {r.requestModel !== r.model ? ` → ${r.model}` : ''}
                       </div>
-                      {r.error && <div style={{ fontSize: 10.5, color: 'var(--danger)' }}>{r.error.slice(0, 120)}</div>}
+                      {r.error && (
+                        <div style={{ fontSize: 10.5, color: 'var(--danger)', maxWidth: 260, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                          {r.error}
+                        </div>
+                      )}
                     </td>
                     <td className="ellipsis">{r.providerName}</td>
                     <td className="mono">{fmtNum(r.inputTokens)}</td>
