@@ -66,11 +66,17 @@ def single_run(root):
 def command(args, cwd, env=None, timeout=300, allow_pending=False):
     result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, encoding='utf-8',
                             errors='replace', timeout=timeout)
-    if result.returncode == 0 or (allow_pending and result.returncode == 2):
-        return result.stdout.strip()
-    # Git/HTTP diagnostics can carry private local configuration.
+    output = result.stdout.strip()
+    # Command arguments and raw stderr can contain private local configuration.
     op = args[1:3] if args[0] == sys.executable else args[:2]
-    raise RuntimeError(f'{Path(op[0]).name} {op[1]} exited with {result.returncode}')
+    operation = f'{Path(op[0]).name} {op[1]}'
+    if result.returncode and not (allow_pending and result.returncode == 2):
+        raise RuntimeError(f'{operation} exited with {result.returncode}')
+    if allow_pending and not output:
+        if result.returncode == 2 and result.stderr.lstrip().startswith('usage:'):
+            raise RuntimeError(f'{operation} rejected its command arguments (exit 2)')
+        raise RuntimeError(f'{operation} returned no status (exit {result.returncode})')
+    return output
 
 
 def git(cwd, *args):

@@ -36,6 +36,24 @@ def sample_jobs():
 
 
 class NightlyMergeTests(unittest.TestCase):
+    def test_checkout_suffixes_and_legacy_branches_require_the_owned_nightly_ref(self):
+        prefix = "nightly/upstream-20261205"
+        def owned(branch):
+            pr = sample_pr()
+            pr["head"]["ref"] = branch
+            return nightly.pr_identity(pr, branch, LOGIN)
+
+        for suffix in ("", "-review-one", "-n9_epp8k", "-_23__ab_"):
+            with self.subTest(suffix=suffix):
+                self.assertTrue(owned(prefix + suffix))
+        for branch in ("main", "user/upstream-20261205-n9_epp8k", prefix + "-bad/ref",
+                       prefix + "-UPPER", prefix + "-../main", prefix + "--suffix"):
+            with self.subTest(branch=branch):
+                self.assertFalse(owned(branch))
+        pr = sample_pr()
+        pr["head"]["ref"] = prefix + "-n9_epp8k"
+        self.assertFalse(nightly.pr_identity(pr, pr["head"]["ref"], "someone-else"))
+
     def status(self, runs, jobs=None):
         jobs = sample_jobs() if jobs is None else jobs
         with patch.object(nightly, "repo_api", side_effect=[{"workflow_runs": runs},

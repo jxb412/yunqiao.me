@@ -92,6 +92,37 @@ function hashConversationStart(messages: any[]): string {
   return stableHash(text.slice(0, 400));
 }
 
+function documentText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0');
+}
+
+function parseDocument(block: any): Block[] {
+  const source = block.source;
+  let parts: Block[];
+  if (source?.type === 'text' && source.media_type === 'text/plain' && documentText(source.data)) {
+    parts = [{ type: 'text', text: source.data }];
+  } else if (source?.type === 'content' && documentText(source.content)) {
+    parts = [{ type: 'text', text: source.content }];
+  } else if (source?.type === 'content' && Array.isArray(source.content)) {
+    // ContentBlockSource admits text and images only, never tools, nested documents or references.
+    parts = parseAnthropicContent(source.content.filter((part: any) => {
+      if (part?.type === 'text') return documentText(part.text);
+      if (part?.type !== 'image') return false;
+      const image = part.source;
+      if (image?.type === 'url') return documentText(image.url);
+      return image?.type === 'base64' && ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(image.media_type) && documentText(image.data);
+    }));
+  } else return [];
+  if (!parts.length) return [];
+  // Keep document metadata at the same message role as the content. All text goes through privacy masking.
+  const metadata = [];
+  if (documentText(block.title)) metadata.push('Document title: ' + block.title);
+  if (documentText(block.filename) && block.filename !== block.title) metadata.push('Filename: ' + block.filename);
+  if (documentText(block.context)) metadata.push('Document context: ' + block.context);
+  if (metadata.length) parts.unshift({ type: 'text', text: metadata.join('\n') });
+  return parts;
+}
+
 export function parseAnthropicContent(content: any): Block[] {
   if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : [];
   if (!Array.isArray(content)) return [];
@@ -99,15 +130,12 @@ export function parseAnthropicContent(content: any): Block[] {
   for (const b of content) {
     if (!b || typeof b !== 'object') continue;
     switch (b.type) {
+      case 'document':
+        for (const part of parseDocument(b)) out.push(part);
+        break;
       case 'text':
         if (typeof b.text === 'string' && b.text.length) out.push({ type: 'text', text: b.text });
         break;
-      case 'document': {
-        if (b.source?.type !== 'text' || typeof b.source.data !== 'string') break;
-        const name = [b.filename, b.title].find((s) => typeof s === 'string' && s.trim());
-        out.push({ type: 'text', text: name ? `${name}\n${b.source.data}` : b.source.data });
-        break;
-      }
       case 'image':
         if (b.source?.type === 'base64')
           out.push({

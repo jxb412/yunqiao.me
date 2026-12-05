@@ -20,7 +20,8 @@ REPO = "jxb412/yunqiao.me"
 BASE = "main"
 WORKFLOW = ".github/workflows/pull-request.yml"
 JOBS = {"Core checks (Windows x64)", "Core checks (macOS arm64)", "Core checks (macOS x64)"}
-BRANCH = re.compile(r"nightly/upstream-[0-9]{8}(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?")
+# tempfile.mkdtemp supplies the checkout suffix, which can start or end with "_".
+BRANCH = re.compile(r"nightly/upstream-[0-9]{8}(?:-[a-z0-9_]+)*")
 MARK = re.compile(r"^<!-- yunqiao-nightly-head: ([0-9a-f]{40}) -->$", re.MULTILINE)
 ALLOWED_ORIGINS = {url + suffix for url in (
     f"https://github.com/{REPO}", f"git@github.com:{REPO}", f"ssh://git@github.com/{REPO}"
@@ -255,7 +256,7 @@ def main(argv=None):
             sub.add_argument("--body-file", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.branch and not BRANCH.fullmatch(args.branch):
-        parser.error("expected nightly/upstream-YYYYMMDD with an optional lowercase suffix")
+        parser.error("expected nightly/upstream-YYYYMMDD with an optional lowercase, digit or underscore suffix")
     if not 0 <= args.timeout <= 10800:
         parser.error("timeout must be between 0 and 10800 seconds")
     try:

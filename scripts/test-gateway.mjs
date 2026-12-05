@@ -39,6 +39,13 @@ const upstream = http.createServer(async (req, res) => {
   for await (const chunk of req) chunks.push(chunk);
   const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
   requests.push({ body, key: req.headers.authorization });
+  if (body.model === 'document-fixture' && ['/v1/messages', '/v1/chat/completions'].includes(req.url)) {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(req.url === '/v1/messages'
+      ? { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'OK' }], stop_reason: 'end_turn' }
+      : { choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }] }));
+    return;
+  }
   if (req.url.startsWith('/v1beta/models/') && req.url.endsWith(':generateContent')) {
     // A strict generateContent endpoint checks the first tool call of the current turn.
     const latest = body.contents.at(-1);
@@ -487,6 +494,49 @@ try {
       { id: 'gemini-3-text-only', capabilities: { vision: false } }] });
   const media = { type: 'image', source: { type: 'base64', media_type: 'image/png',
     data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMBAAZf6zIAAAAASUVORK5CYII=' } };
+  const documentProvider = store.saveProvider({ name: 'Document fixtures', enabled: true, format: 'anthropic', baseUrl: upstreamUrl,
+    apiKeys: [{ id: 'local', label: 'local', key: '', enabled: true, weight: 1 }], models: [{ id: 'document-fixture', capabilities: { vision: true } }] });
+  const plain = '  日志\r\nreader@example.test\n';
+  const doc = (source, metadata = {}) => ({ type: 'document', ...metadata, source });
+  const text = text => ({ type: 'text', text });
+  const content = [text('before'),
+    doc({ type: 'text', media_type: 'text/plain', data: plain },
+      { title: 'errors@example.test.log', context: 'trace from qa@example.test', citations: { enabled: true } }),
+    doc({ type: 'content', content: 'string source' }, { filename: 'output.log' }),
+    doc({ type: 'content', content: [text('first'), media, text('second'),
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: '' } }] }),
+    ...[{ type: 'url', url: 'https://example.invalid/unread' }, { type: 'file', file_id: 'unused' },
+      { type: 'base64', media_type: 'application/pdf', data: 'JVBERg==' },
+      { type: 'text', media_type: 'application/pdf', data: 'binary-ish' },
+      { type: 'text', media_type: 'text/plain', data: 'a\0b' }, { type: 'text', media_type: 'text/plain', data: ' \r\n' },
+      { type: 'content', content: [{ type: 'tool_use', name: 'illegal' }] }
+    ].map(source => doc(source, { title: 'omit unsupported source' })), text('after')];
+  const documentRequest = { model: 'document-fixture', max_tokens: 16, messages: [{ role: 'user', content }] };
+  for (const format of ['anthropic', 'openai-chat', 'openai-responses', 'gemini']) {
+    store.saveProvider({ id: documentProvider.id, format });
+    for (const masked of [false, true]) {
+      store.saveSettings({ maskSecrets: masked });
+      response = await post('/v1/messages', documentRequest);
+      check(format + ' document conversion, privacy ' + masked, () => {
+        assert.equal(response.status, 200, format + ' document fixture');
+        const sent = requests.at(-1).body;
+        if (format === 'anthropic' && !masked) return assert.deepEqual(sent.messages, documentRequest.messages);
+        const parts = format === 'gemini' ? sent.contents[0].parts : format === 'openai-responses' ? sent.input[0].content : sent.messages[0].content;
+        const image = parts.find(part => part.inlineData || part.image_url || part.type === 'image');
+        assert.ok(image && JSON.stringify(image).includes(media.source.data), 'nested document image survived');
+        const rows = parts.map(part => part.text ?? '<image>');
+        assert.deepEqual(rows.slice(-6), ['Filename: output.log', 'string source', 'first', '<image>', 'second', 'after']);
+        assert.equal(rows[0], 'before');
+        const prefix = rows.slice(1, -6).join('\n');
+        if (masked) {
+          assert.ok(!JSON.stringify(sent).includes('example.test'));
+          assert.match(prefix, /Document title: \{\{EMAIL_\w+\}\}\nDocument context: trace from \{\{EMAIL_\w+\}\}\n  日志\r\n\{\{EMAIL_\w+\}\}\n/);
+        } else assert(prefix.includes('errors@example.test.log') && prefix.includes('qa@example.test') && prefix.endsWith(plain));
+        assert.ok(!rows.some(row => row.includes('omit unsupported source')));
+      });
+    }
+  }
+  store.saveSettings({ maskSecrets: false });
   const imageResult = { type: 'tool_result', tool_use_id: 'read-file', content: [
     media, { type: 'text', text: 'second view' }, media,
   ] };
