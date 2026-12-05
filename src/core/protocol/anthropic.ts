@@ -102,6 +102,12 @@ export function parseAnthropicContent(content: any): Block[] {
       case 'text':
         if (typeof b.text === 'string' && b.text.length) out.push({ type: 'text', text: b.text });
         break;
+      case 'document': {
+        if (b.source?.type !== 'text' || typeof b.source.data !== 'string') break;
+        const name = [b.filename, b.title].find((s) => typeof s === 'string' && s.trim());
+        out.push({ type: 'text', text: name ? `${name}\n${b.source.data}` : b.source.data });
+        break;
+      }
       case 'image':
         if (b.source?.type === 'base64')
           out.push({
