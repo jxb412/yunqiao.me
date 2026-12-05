@@ -183,6 +183,26 @@ class MaintenanceTests(unittest.TestCase):
         self.env.assert_not_called()
 
 
+class CommandTests(unittest.TestCase):
+    def test_cli_usage_error_cannot_pass_as_pending_or_disclose_command_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = [runner.sys.executable, str(runner.SCRIPTS / 'nightly_merge.py'),
+                    'resume', '--unrecognized-fixture-private-value']
+            with self.assertRaises(RuntimeError) as failure:
+                runner.command(args, Path(directory), allow_pending=True)
+        self.assertEqual(str(failure.exception), 'nightly_merge.py resume rejected its command arguments (exit 2)')
+
+    def test_pending_status_is_retained_and_empty_status_never_exposes_stderr(self):
+        args = [runner.sys.executable, 'nightly_release.py', 'publish']
+        status = '{"status":"needs_review"}'
+        with patch.object(runner.subprocess, 'run', return_value=subprocess.CompletedProcess(args, 2, status, '')):
+            self.assertEqual(runner.command(args, '.', allow_pending=True), status)
+        with patch.object(runner.subprocess, 'run', return_value=subprocess.CompletedProcess(args, 0, ' ', 'fixture-private-value')):
+            with self.assertRaises(RuntimeError) as failure:
+                runner.command(args, '.', allow_pending=True)
+        self.assertEqual(str(failure.exception), 'nightly_release.py publish returned no status (exit 0)')
+
+
 class CheckoutTests(unittest.TestCase):
     def test_interrupted_clone_retries_in_an_independent_empty_directory(self):
         with tempfile.TemporaryDirectory() as directory:
