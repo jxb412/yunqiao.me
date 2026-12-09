@@ -2,25 +2,25 @@
 
 云桥 AI 是独立的桌面工具。请先安装你要使用的 Claude、ChatGPT、Codex 或其他客户端，再用云桥连接自己的模型服务。
 
-本说明更新于 **2026 年 12 月 5 日**，对应 **0.6.26**。Windows 与 macOS 安装包可从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.26)直接下载。
+本说明更新于 **2026 年 12 月 9 日**，对应 **0.6.27**。Windows 与 macOS 安装包可从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.27)直接下载。
 
-[打开 0.6.26 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.26) · [使用指南](USER-GUIDE.md) · [返回介绍](README.md)
+[打开 0.6.27 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.27) · [使用指南](USER-GUIDE.md) · [返回介绍](README.md)
 
 ## 获取安装文件
 
-打开 [0.6.26 发布页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.26)，展开 **Assets**，选择与你的系统一致的文件；也可直接点击下表下载。这里提供可使用的安装文件，通常无需登录 GitHub。不要将 GitHub 自动生成的 **Source code** 压缩包当作客户端安装包。
+打开 [0.6.27 发布页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.27)，展开 **Assets**，选择与你的系统一致的文件；也可直接点击下表下载。这里提供可使用的安装文件，通常无需登录 GitHub。不要将 GitHub 自动生成的 **Source code** 压缩包当作客户端安装包。
 
-| 系统与用途 | 0.6.26 安装文件 |
+| 系统与用途 | 0.6.27 安装文件 |
 | --- | --- |
-| Windows x64 安装版 | [YunQiaoAI-0.6.26-win-x64-setup.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.26/YunQiaoAI-0.6.26-win-x64-setup.exe) |
-| Windows x64 免安装版 | [YunQiaoAI-0.6.26-win-x64-portable.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.26/YunQiaoAI-0.6.26-win-x64-portable.exe) |
-| Windows x64 完整解压版 | [YunQiaoAI-0.6.26-win-x64.zip](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.26/YunQiaoAI-0.6.26-win-x64.zip) |
-| macOS Apple M 系列 | [YunQiaoAI-0.6.26-mac-arm64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.26/YunQiaoAI-0.6.26-mac-arm64.dmg) |
-| macOS Intel | [YunQiaoAI-0.6.26-mac-x64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.26/YunQiaoAI-0.6.26-mac-x64.dmg) |
+| Windows x64 安装版 | [YunQiaoAI-0.6.27-win-x64-setup.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.27/YunQiaoAI-0.6.27-win-x64-setup.exe) |
+| Windows x64 免安装版 | [YunQiaoAI-0.6.27-win-x64-portable.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.27/YunQiaoAI-0.6.27-win-x64-portable.exe) |
+| Windows x64 完整解压版 | [YunQiaoAI-0.6.27-win-x64.zip](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.27/YunQiaoAI-0.6.27-win-x64.zip) |
+| macOS Apple M 系列 | [YunQiaoAI-0.6.27-mac-arm64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.27/YunQiaoAI-0.6.27-mac-arm64.dmg) |
+| macOS Intel | [YunQiaoAI-0.6.27-mac-x64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.27/YunQiaoAI-0.6.27-mac-x64.dmg) |
 
-更新内容见 [0.6.26 版本说明](docs/RELEASE-0.6.26.md)。
+更新内容见 [0.6.27 版本说明](docs/RELEASE-0.6.27.md)。
 
-macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.26/YunQiaoAI-0.6.26-mac-arm64.zip) 和 [Intel ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.26/YunQiaoAI-0.6.26-mac-x64.zip)，可完整解压后将 `YunQiaoAI.app` 放入“应用程序”；一般优先使用 DMG。[SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.26/SHA256SUMS.txt) 可用于核对下载文件是否完整。
+macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.27/YunQiaoAI-0.6.27-mac-arm64.zip) 和 [Intel ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.27/YunQiaoAI-0.6.27-mac-x64.zip)，可完整解压后将 `YunQiaoAI.app` 放入“应用程序”；一般优先使用 DMG。[SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.27/SHA256SUMS.txt) 可用于核对下载文件是否完整。
 
 需要体验开发构建时，打开 [GitHub Actions 的 build 页面](https://github.com/jxb412/yunqiao.me/actions/workflows/build.yml)，选择对应平台已成功完成的构建，在 **Artifacts** 中下载；通常需要登录 GitHub，下载后先解压外层压缩包。开发构建可能包含尚未正式发布的改动。
 
@@ -107,7 +107,7 @@ xattr -cr "/Applications/YunQiaoAI.app"
 打开 PowerShell，进入准备存放项目的目录，依次执行：
 
 ```powershell
-git clone --branch v0.6.26 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
+git clone --branch v0.6.27 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
 cd yunqiao.me
 npm.cmd install --include=dev
 npm.cmd start
@@ -120,7 +120,7 @@ npm.cmd start
 打开“终端”，进入准备存放项目的目录，依次执行：
 
 ```bash
-git clone --branch v0.6.26 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
+git clone --branch v0.6.27 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
 cd yunqiao.me
 npm install --include=dev
 npm start
