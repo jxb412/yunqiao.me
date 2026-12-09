@@ -20,5 +20,18 @@ check('Failed and interrupted responses do not invent a final answer',()=>{for(c
 check('Fragmented SSE retains the completed message and terminal event',()=>{const s=new ResponsePhaseStream();const input=event(message())+completed;let out='';for(const ch of input)out+=s.push(ch);out+=s.end();assert.ok(out.includes('final_answer'));assert.ok(out.includes('response.completed'));});
 check('A terminal sentinel keeps pending messages before DONE without inventing success',()=>{const s=new ResponsePhaseStream();const raw=event(message());assert.equal(s.push(raw),'');assert.equal(s.push('data: [DONE]\n\n'),raw+'data: [DONE]\n\n');assert.equal(s.end(),'');});
 check('JSON response preserves known phases and marks only the final assistant item',()=>{const r=fillResponsePhases({status:'completed',output:[{...message().item,id:'early'},message().item]});assert.equal(r.output[0].phase,'commentary');assert.equal(r.output[1].phase,'final_answer');assert.equal(fillResponsePhases({status:'incomplete',output:[message().item]}).output[0].phase,undefined);});
+check('Only standalone browser markers override the inferred final phase',()=>{
+  const marker='::browser-complete{title="页面检查完成"}';
+  for(const [text,phase,expected] of [[marker,undefined,'commentary'],['说明：'+marker,undefined,'final_answer'],['```text\n'+marker+'\n```',undefined,'final_answer'],[marker.slice(0,-1),undefined,'final_answer'],[marker,'final_answer','final_answer']]){
+    const done=message(phase);done.item.content[0].text=text;
+    const response={status:'completed',output:[done.item]};
+    assert.equal(fillResponsePhases(response).output[0].phase,expected);
+    const s=new ResponsePhaseStream();
+    const raw=s.push(event(done))+s.push(event({type:'response.completed',response}))+s.end();
+    const events=raw.split('\n').filter(l=>l.startsWith('data:')).map(l=>JSON.parse(l.slice(5)));
+    assert.equal(events[0].item.phase,expected);
+    assert.equal(events[1].response.output[0].phase,expected);
+  }
+});
 console.log(`${checks} response phase checks passed.`);
 }finally{fs.rmSync(dir,{recursive:true,force:true});}

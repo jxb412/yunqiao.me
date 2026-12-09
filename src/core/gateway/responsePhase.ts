@@ -1,10 +1,16 @@
 // Ported from CodexPlusPlus MessagePhaseFill, commit 75d25e0. AGPL-3.0-only.
 // Preserve native phases; delay only a completed assistant item until its role is known.
 const toolTypes = new Set(['function_call', 'custom_tool_call', 'local_shell_call', 'tool_search_call']);
+function isBrowserComplete(item: any): boolean {
+  const parts = item.content;
+  if (!Array.isArray(parts) || !parts.length || !parts.every(p => p?.type === 'output_text' && typeof p.text === 'string')) return false;
+  const text = parts.map(p => p.text).join('').trim();
+  return /^::browser-complete\{title="(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*"\}$/.test(text);
+}
 export function fillResponsePhases(response: any): any {
   if (response?.status !== 'completed' || !Array.isArray(response.output)) return response;
   const hasTool = response.output.some((item: any) => toolTypes.has(item.type));
-  return { ...response, output: response.output.map((item: any, index: number) => item.type === 'message' && item.role === 'assistant' && item.phase == null ? { ...item, phase: !hasTool && index === response.output.length - 1 ? 'final_answer' : 'commentary' } : item) };
+  return { ...response, output: response.output.map((item: any, index: number) => item.type === 'message' && item.role === 'assistant' && item.phase == null ? { ...item, phase: !hasTool && index === response.output.length - 1 && !isBrowserComplete(item) ? 'final_answer' : 'commentary' } : item) };
 }
 export class ResponsePhaseStream {
   private buffer = '';
@@ -42,7 +48,7 @@ export class ResponsePhaseStream {
       if (['response.output_item.added', 'response.output_item.done'].includes(type) && toolTypes.has(value.item?.type)) this.sawTool = true;
       if (this.pending) {
         if (['response.output_item.added', 'response.output_item.done'].includes(type)) out += this.release('commentary');
-        else if (type === 'response.completed') out += this.release(this.sawTool ? 'commentary' : 'final_answer');
+        else if (type === 'response.completed') out += this.release(this.sawTool || isBrowserComplete(this.pending.value.item) ? 'commentary' : 'final_answer');
         else if (['response.failed', 'response.incomplete', 'error'].includes(type)) out += this.release();
       }
       if (type === 'response.output_item.done' && value.item?.type === 'message' && value.item.role === 'assistant' && value.item.phase == null) this.pending = { raw, value };
