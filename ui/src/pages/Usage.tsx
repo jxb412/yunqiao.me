@@ -73,6 +73,7 @@ export default function Usage({ state }: PageProps) {
       <div className="grid cols-4" style={{ marginBottom: 14 }}>
         <div className="card">
           <Stat k="已知价格估算" v={summary ? fmtCost(summary.totals.cost) : '—'} />
+          <p className="hint">金额按本地配置的 API 价格折算，不代表订阅额度消耗。请以服务商账单或额度页为准。</p>
         </div>
         <div className="card">
           <Stat k="总 tokens" v={summary ? fmtNum(summary.totals.inputTokens + summary.totals.outputTokens) : '—'} />
