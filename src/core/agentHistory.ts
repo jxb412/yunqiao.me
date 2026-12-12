@@ -28,7 +28,18 @@ function validateSlice(value: unknown): asserts value is StateSlice {
 }
 export const clientHistoryContext = (deps: Deps) => normalizeHistoryContext(deps.historyContext ?? historyContext());
 export function clientConnectionRevision(deps: Deps): string {
-  return digest(JSON.stringify([deps.store.providers.revision(deps.store.providers.read()), deps.store.settings.revision(deps.store.settings.read()), identity(slice(deps.store.readAgentSnapshot().states))]));
+  const { providers, settings } = deps.store;
+  const currentProviders = providers.read(), currentSettings = settings.read();
+  // Verify the cached inputs against disk before using them to approve the plan.
+  providers.revision(currentProviders);
+  settings.revision(currentSettings);
+  // The router updates these key statistics even on a successful unrelated request.
+  const configuredProviders = currentProviders.map(provider => ({
+    ...provider, apiKeys: provider.apiKeys.map(({ lastUsedAt, lastError, cooldownUntil, ...config }) => config),
+  }));
+  const { gatewayHost, gatewayPort, gatewayToken, proxy, lanShare, maskSecrets, autoTrimContext } = currentSettings;
+  return digest(JSON.stringify([configuredProviders, { gatewayHost, gatewayPort, gatewayToken, proxy, lanShare, maskSecrets, autoTrimContext },
+    identity(slice(deps.store.readAgentSnapshot().states))]));
 }
 const trusted = (configurationText?: string, onPrepared?: (info: ClientHistoryBackup) => Promise<void>, reservation?: ClientHistoryBackup) => ({
   ...(configurationText === undefined ? {} : { configurationText }), backupAll: true, includeSubagents: true, requireAll: true, preserveMissingSourceIndexes: true, preserveUnrepairableHistory: true,
@@ -182,6 +193,7 @@ export async function applyClientHistory<T extends { ok: boolean; message: strin
   });
   detectReset();
   if (!switched.ok) return { ok: false, code: switched.code, message: switched.message,
+    ...(switched.canRebaseConfigBackup ? { canRebaseConfigBackup: true as const } : {}),
     ...(committed?.backup ? { backup: committed.backup } : {}), rolledBack: switched.rolledBack,
     recoveryRequired: switched.recoveryRequired, ...(switched.journalPath ? { recoveryPath: switched.journalPath } : {}) };
   return { ...switched.result!, message: '客户端配置已保存，重新启动客户端后生效。', history: await optionalHistory(deps, prepared) };

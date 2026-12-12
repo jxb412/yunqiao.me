@@ -148,6 +148,25 @@ try {
     const child = spawnSync(process.execPath, [import.meta.filename, '--crash-worker', bundle, f.root, 'configuration-commit'], { windowsHide: true, timeout: 10000, encoding: 'utf8' }); assert.equal(child.status, 74, child.stderr);
     assert.equal(read(f.config), afterConfig); const recovered = await api.recoverClientHistorySwitches({ ...f.recovery, configurationOnly: true }); assert(recovered.ok, recovered.message); assert.equal(recovered.recovered, 1); f.original(); assert(!f.events.includes('history-restore')); assert.equal(decode(path.join(f.home, '.aurora-history-repair', 'repair.lock')).nonce, 'unrelated-history-writer');
   });
+  await check('Configuration-only commit reports the safe reason and the actual recovery outcome', async () => {
+    const f = make({ noHistory: true });
+    const options = { ...f.options, configurationOnly: true,
+      commit: async () => ({ ok: false, message: '配置在上次接入后有外部修改，请先处理冲突：private-test-path', canRebaseConfigBackup: true }) };
+    const result = await api.runClientHistorySwitch(options);
+    assert.equal(result.rolledBack, true); assert.equal(result.canRebaseConfigBackup, true);
+    assert.match(result.message, /上次接入后修改了配置/); assert.match(result.message, /已撤回/);
+    assert.doesNotMatch(result.message, /private-test-path|正在恢复|历史/); f.original();
+    const broken = await api.runClientHistorySwitch({ ...options, rollbackConfig: async () => ({ ok: false }) });
+    assert.equal(broken.recoveryRequired, true); assert.equal(broken.canRebaseConfigBackup, undefined);
+    assert.match(broken.message, /自动恢复尚未完成/); assert.doesNotMatch(broken.message, /private-test-path|已撤回/);
+  });
+  await check('Unknown adapter errors stay private and never offer a backup reset', async () => {
+    const f = make({ noHistory: true });
+    const result = await api.runClientHistorySwitch({ ...f.options, configurationOnly: true,
+      commit: async () => ({ ok: false, message: 'invalid TOML: fixture-private-token' }) });
+    assert.equal(result.canRebaseConfigBackup, undefined); assert.equal(result.rolledBack, true);
+    assert.doesNotMatch(result.message, /fixture-private-token/); assert.match(result.message, /已撤回/);
+  });
   await check('Commit failure restores history before config and never exposes secrets from callbacks or snapshots', async () => {
     const f = make({ failCommit: true }), result = await api.runClientHistorySwitch(f.options);
     assert.equal(result.ok, false); assert.equal(result.rolledBack, true); clean(result); f.original();

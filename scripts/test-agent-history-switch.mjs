@@ -29,7 +29,7 @@ try {
   await build({ stdin: { contents: [
     "export * from './src/core/store/index.ts';", "export * from './src/core/actions.ts';",
     "export * from './src/core/agents/adapters.ts';", "export * from './src/core/agents/configFiles.ts';",
-    "export * from './src/core/agents/historyProviders.ts';",
+    "export * from './src/core/agents/historyProviders.ts';", "export * from './src/core/gateway/router.ts';",
   ].join('\n'), resolveDir: workspace, loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   for (const [input, output] of [['src/core/readOnlyWorker.ts', 'read-only-worker.cjs'], ['src/core/agents/detectionWorker.ts', 'detection-worker.cjs']]) {
     await build({ entryPoints: [path.join(workspace, input)], outfile: path.join(scratch, output), bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
@@ -460,6 +460,19 @@ try {
     if (arrival === 'session') f.add(120, { provider: 'arrived-after-empty-preview' });
     const before = snapshot(f), result = await f.call('agent.connect', { revision: preview.revision });
     assert(result.ok, result.message); assert.equal(result.history.status, 'completed'); assert.equal(effective(read(f.config)), 'yunqiao'); assert.equal(result.history.indexBackedUp, 1);
+  });
+
+  await check('Gateway traffic and a theme change keep a reviewed connection applicable', async () => {
+    const f = fixture('active-gateway', originalConfig, { noDatabase: true });
+    const preview = await f.preview(), router = new api.Router(f.store);
+    assert(preview.ok, preview.message);
+    router.markKeySuccess(f.provider.id, f.provider.apiKeys[0].id);
+    assert(f.store.getProvider(f.provider.id).apiKeys[0].lastUsedAt);
+    f.store.saveSettings({ theme: 'dark' });
+    const result = await f.call('agent.connect', { revision: preview.revision });
+    assert(result.ok, result.message);
+    assert.equal(effective(read(f.config)), 'yunqiao');
+    assert.equal(f.store.getSettings().theme, 'dark');
   });
 
   for (const setting of ['provider', 'settings']) await check(`Stale cached ${setting} data is rejected after an external disk edit, and refreshed preview applies the new credentials`, async () => {

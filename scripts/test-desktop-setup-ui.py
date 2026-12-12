@@ -27,9 +27,9 @@ FIXTURE = """() => {
    if(action==='agent.test.cancel')return {ok:true,canceled:true};
    if(action==='agent.preview'){
      if(window.previewFailure)return {ok:false,message:window.previewFailure};
-     return {ok:true,revision:'reviewed-revision-'+window.calls.length,files:[{path:'C:/Fixture/.codex/config.toml',before:'old',after:'new'}],warnings:[],requiresRestart:true};
+     return {ok:true,revision:'reviewed-revision-'+window.calls.length,files:[{path:'C:/Fixture/.codex/config.toml',before:'old',after:'new'}],warnings:payload.backupRecoveryToken?['保存时另建恢复点，保留旧备份文件。']:[],requiresRestart:true};
    }
-   if(action==='agent.connect')return window.connectFailure?{ok:false,message:window.connectFailure}:{ok:true,message:'隔离配置已应用'};
+   if(action==='agent.connect')return window.connectFailure?{ok:false,message:window.connectFailure,backupRecoveryToken:window.recoveryToken}:{ok:true,message:'隔离配置已应用'};
    if(action==='agent.desktop.select'){
      if(window.holdSelect)await new Promise(resolve=>window.pending.push(resolve));
      if(window.selectCanceled)return {ok:false,canceled:true};
@@ -355,9 +355,20 @@ window.renderAgents();"""
             expect(dialog.get_by_role('alert')).to_contain_text('请重新预览')
             expect(dialog.get_by_role('combobox', name='选择模型')).to_have_value('gpt-5.4-codex')
             expect(dialog.get_by_text('测试通过，供应商 API 可用', exact=False)).to_be_visible()
-            page.evaluate("window.connectFailure=''")
+            recovery_button = dialog.get_by_role('button', name='备份当前配置并重新预览', exact=True)
+            expect(recovery_button).to_have_count(0)
             dialog.get_by_role('button', name='预览配置 →', exact=True).click()
+            page.evaluate("window.connectFailure='原配置已由其他程序编辑，本次修改已自动撤回';window.recoveryToken='fixture-reviewed'")
             dialog.get_by_role('button', name='保存配置', exact=True).click()
+            expect(recovery_button).to_be_visible()
+            before_recovery = count('agent.connect')
+            recovery_button.click()
+            expect(dialog.get_by_text('保存时另建恢复点，保留旧备份文件。', exact=True)).to_be_visible()
+            assert count('agent.connect') == before_recovery
+            assert page.evaluate("window.calls.filter(c=>c.action==='agent.preview').at(-1).payload.backupRecoveryToken") == 'fixture-reviewed'
+            page.evaluate("window.connectFailure='';delete window.recoveryToken")
+            dialog.get_by_role('button', name='保存配置', exact=True).click()
+            assert page.evaluate("window.calls.filter(c=>c.action==='agent.connect').at(-1).payload.backupRecoveryToken") == 'fixture-reviewed'
             expect(dialog.get_by_role('heading', name='配置已保存，重启客户端后生效', exact=True)).to_be_visible()
             passed('Application conflicts return to the same choices for a new preview and successful retry')
 
