@@ -129,7 +129,8 @@ try {
     const next = api.applyPlan('codex-cli', [api.planned(file, rotated)], backup);
     assert.equal(read(file), rotated);
     assert.equal(JSON.parse(read(next)).files[0].backup, JSON.parse(read(backup)).files[0].backup);
-    for (const changed of [rotated.replace('selected-model', 'external-model'), rotated.replace('OTHER = "keep"', 'OTHER = "changed"'), rotated + '# unrelated edit\n', rotated.replace('codex-computer-use-', 'untrusted-pipe-')]) {
+    for (const changed of [rotated.replace('selected-model', 'external-model'), rotated.replace('OTHER = "keep"', 'OTHER = "changed"'), rotated + '# unrelated edit\n', rotated.replace('codex-computer-use-', 'untrusted-pipe-'),
+      rotated.replace(/'[^']+codex-computer-use-[^']+'/, "'__CODEX_RUNTIME_PIPE_UUID__'") + '\n[projects."C:/project"]\ntrust_level = "trusted"\n']) {
       write(file, changed);
       assert(!api.inspectAppliedPlan('codex-cli', next, [file]).unchanged);
       assert.throws(() => api.applyPlan('codex-cli', [api.planned(file, rotated)], next));
@@ -170,6 +171,111 @@ try {
     assert(api.inspectAppliedPlan('codex-cli', backup, [file]).unchanged);
     api.restorePlan('codex-cli', backup, [file]);
     assert.equal(read(file), expected);
+  });
+
+  for (const legacy of [false, true]) check('Codex project trust survives switching and disconnect, legacy=' + legacy, () => {
+    const file = path.join(scratch, 'codex-trust-' + legacy, 'config.toml');
+    const initial = '\uFEFF# original\r\nmodel = "original"\r\napproval_policy = "on-request"\r\n' +
+      '\r\n[projects."C:/old"]\r\ntrust_level = \'trusted\'\r\n';
+    const more = '\n[projects."D:/项目.#二"]\ntrust_level = "trusted"\n';
+    const installed = initial.replace('"original"', '"first"').replaceAll('\r\n', '\n');
+    write(file, initial);
+    const first = api.applyPlan('codex-cli', [api.planned(file, installed)]);
+    const manifest = JSON.parse(read(first)), stored = manifest.files[0].backup;
+    if (legacy) { delete manifest.files[0].codexProjectTrustHash; write(first, JSON.stringify(manifest)); }
+    const live = installed.replace("'trusted'", "'untrusted'") + more;
+    write(file, live);
+    const reviewed = api.planned(file, live.replace('"first"', '"second"'));
+    const expected = initial.replace("'trusted'", "'untrusted'") + more;
+    assert.equal(api.restorePlanSnapshot('codex-cli', first, [file]).files[0].after, expected);
+    assert.deepEqual(api.inspectAppliedPlan('codex-cli', first, [file]), { backupReadable: true, unchanged: true });
+    for (const modified of [live.replace('"first"', '"other"'), live.replace('"on-request"', '"never"'),
+      live + 'model_provider = "other"\n', live + '\n[model_providers.other]\nbase_url = "https://example.invalid"\n',
+      live + '# reviewed only\n', live.replace('"trusted"\n', '"arbitrary"\n')]) {
+      write(file, modified);
+      assert.throws(() => api.applyPlan('codex-cli', [api.planned(file, modified)], first));
+      assert.equal(read(file), modified);
+    }
+    write(file, live + '\n[projects."C:/arrived-after-review"]\ntrust_level = "trusted"\n');
+    assert.throws(() => api.applyPlan('codex-cli', [reviewed], first), /重新预览/);
+    write(file, live);
+    const next = api.applyPlan('codex-cli', [reviewed], first);
+    assert.equal(JSON.parse(read(next)).files[0].backup, stored);
+    write(stored, initial.replace('"original"', '"tampered"'));
+    assert.throws(() => api.restorePlan('codex-cli', next, [file]));
+    write(stored, initial);
+    api.restorePlan('codex-cli', next, [file]);
+    assert.equal(read(file), expected); assert.equal(read(stored), initial);
+  });
+  check('A new Codex config keeps only later project trust on disconnect and respects trust revocation', () => {
+    const file = path.join(scratch, 'trust-no-original', 'config.toml');
+    const installed = 'model = "first"\n', table = '\n[projects."C:/live"]\ntrust_level = "trusted"\n';
+    const backup = api.applyPlan('codex-cli', [api.planned(file, installed)]);
+    write(file, installed + table);
+    api.restorePlan('codex-cli', backup, [file]);
+    assert.equal(read(file), table);
+    const next = api.applyPlan('codex-cli', [api.planned(file, installed + table)]);
+    write(file, installed);
+    api.restorePlan('codex-cli', next, [file]);
+    assert.equal(read(file), '');
+  });
+  check('Table-like text in multiline settings or edits to mixed project tables never qualify as runtime trust', () => {
+    const file = path.join(scratch, 'trust-text', 'config.toml');
+    const literal = 'notes = """\n[projects."inside-string"]\ntrust_level = "trusted"\n"""\n';
+    const mixed = '\n[projects."C:/project"]\ntrust_level = "trusted"\nmodel = "user-pinned"\n';
+    const original = 'model = "original"\n' + literal + mixed;
+    write(file, original);
+    const installed = original.replace('"original"', '"connected"');
+    const backup = api.applyPlan('codex-cli', [api.planned(file, installed)]);
+    for (const invalid of [installed.replace('inside-string', 'changed'), installed.replace('"user-pinned"', '"other"'),
+      installed.replace(mixed, mixed.replace('"trusted"', '"untrusted"'))]) {
+      write(file, invalid);
+      assert.equal(api.inspectAppliedPlan('codex-cli', backup, [file]).unchanged, false);
+      assert.throws(() => api.restorePlan('codex-cli', backup, [file]));
+      assert.equal(read(file), invalid);
+    }
+  });
+
+  if (process.platform === 'win32') {
+    check('A short Windows sharing violation allows an existing client config to be saved and restored', () => {
+      const f = fixture(1);
+      let refusals = 0;
+      fs.renameSync = (from, to) => {
+        if (to === f.paths[0] && refusals++ === 0) throw Object.assign(new Error(injectedSecret), { code: 'EPERM' });
+        return rawRename(from, to);
+      };
+      let backup;
+      try { backup = api.applyPlan('fixture-client', f.plan()); } finally { fs.renameSync = rawRename; }
+      assert.equal(refusals, 2);
+      assert.equal(read(f.paths[0]), f.installed[0]);
+      api.restorePlan('fixture-client', backup, f.paths);
+      assert.equal(read(f.paths[0]), f.original[0]);
+    });
+    check('An external edit during a Windows sharing violation survives the next attempt', () => {
+      const f = fixture(1);
+      let attempts = 0;
+      fault(() => api.applyPlan('fixture-client', f.plan()), (from, to, rename) => {
+        if (to !== f.paths[0]) return rename();
+        attempts++; write(to, external);
+        throw Object.assign(new Error(injectedSecret), { code: 'EACCES' });
+      });
+      assert.equal(attempts, 1);
+      assert.equal(read(f.paths[0]), external); assertOriginals(f);
+    });
+  }
+
+  check('Persistent file errors report their category, preserve backups and roll back earlier files', () => {
+    for (const [code, expected] of [['EBUSY', /正在使用/], ['EPERM', /占用.*权限/], ['ENOSPC', /空间/], ['EROFS', /只读/]]) {
+      const f = fixture(2);
+      let attempts = 0;
+      const error = fault(() => api.applyPlan('fixture-client', f.plan()), (from, to, rename) => {
+        if (to !== f.paths[1]) return rename();
+        attempts++; throw Object.assign(new Error(injectedSecret), { code });
+      });
+      assert.match(error.message, expected);
+      assert.equal(attempts, process.platform === 'win32' && ['EBUSY', 'EPERM'].includes(code) ? 4 : 1);
+      f.paths.forEach((file, i) => assert.equal(read(file), f.original[i])); assertOriginals(f);
+    }
   });
 
   check('Apply failure restores earlier existing/new files and retains every original backup', () => {

@@ -108,6 +108,7 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
   const [review, setPreview] = useState<any>(null);
   const [result, setResult] = useState<any>(null);
   const [error, setError] = useState('');
+  const [backupOffer, setBackupOffer] = useState<{ token: string; scope: string } | null>(null);
   const [desktopDetection, setDesktopDetection] = useState<AgentDetection | null>(null);
   const [recoveryOperation, setRecoveryOperation] = useState<'detect' | 'select' | null>(null);
   const alive = useRef(true);
@@ -152,7 +153,7 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
   const preservedHistory = historyPreview?.preserved || 0;
   const skippedHistory = historyPreview?.skipped || 0;
   const historyNotes = [...new Set<string>([...(historyPreview?.skippedReasons || []), ...(historyPreview?.warnings || [])])];
-  function clearSelectionFeedback() { setPreview(null); }
+  function clearSelectionFeedback() { setPreview(null); setBackupOffer(null); }
   useEffect(() => {
     if (step === 2 && !result && !preview) {
       setPreview(null); setStep(provider?.enabled ? 1 : 0);
@@ -191,9 +192,11 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
       await reload();
     }
   }
-  async function prepare() {
+  async function prepare(backupRecoveryToken?: string) {
     await ensureSelectedModel();
-    const r = await call('agent.preview', payload); if (!r.ok) throw new Error(r.message || '无法生成配置预览'); setPreview({ ...r, selection: payload, scope: previewScope }); setStep(2);
+    const selection = backupRecoveryToken ? { ...payload, backupRecoveryToken } : payload;
+    const r = await call('agent.preview', selection); if (!r.ok) throw new Error(r.message || '无法生成配置预览');
+    setBackupOffer(null); setPreview({ ...r, selection, scope: previewScope }); setStep(2);
   }
   async function recoverDesktop(operation: 'detect' | 'select') {
     const priorError = error;
@@ -220,7 +223,10 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
     let r: any;
     try {
       r = await call('agent.connect', { ...preview.selection, revision: preview.revision });
-      if (!r.ok) throw new Error(r.message || '应用失败');
+      if (!r.ok) {
+        setBackupOffer(codex && typeof r.backupRecoveryToken === 'string' ? { token: r.backupRecoveryToken, scope: previewScope } : null);
+        throw new Error(r.message || '应用失败');
+      }
     }
     catch (error) { setPreview(null); setStep(1); throw error; }
     setResult(r); await reload(); toast.push('客户端配置已保存', 'ok');
@@ -229,7 +235,12 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
   return <Modal title={`配置 ${agent.name}`} sub="选择供应商和模型，预览后再应用到客户端。" onClose={() => { if (!busy && !clientActionActive) onClose(); }} width={800} foot={<div style={{ width: '100%', minWidth: 0 }}>
     <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 }}><Btn variant="ghost" disabled={busy || clientActionActive} onClick={onClose}>{result ? '完成' : '取消'}</Btn>{!result && step > 0 && <Btn disabled={busy} onClick={() => { setStep(step - 1); clearSelectionFeedback(); setError(''); }}>上一步</Btn>}{!result && step === 0 && <Btn variant="primary" disabled={busy || (!creating && !provider?.enabled)} onClick={() => run(async () => { if (creating) await saveNew(); else setStep(1); })}>{busy ? '保存中…' : creating ? '保存并选模型 →' : '下一步：选择模型 →'}</Btn>}{!result && step === 1 && <Btn variant="primary" disabled={busy || connectionTestActive || !chosenModel || !!modelIssue} onClick={() => run(prepare)}>{busy ? '生成预览…' : '预览配置 →'}</Btn>}{!result && step === 2 && preview && support === 'automatic' && <Btn variant="primary" disabled={busy} onClick={() => run(apply)}>{busy ? '正在保存配置…' : '保存配置'}</Btn>}</div></div>}>
     <div className="wizard-steps">{['连接供应商', '选择模型', '预览并应用'].map((name, i) => <div key={name} className={step === i ? 'active' : step > i ? 'done' : ''}><span>{step > i ? '✓' : i + 1}</span>{name}</div>)}</div>
-    {error && <div className="notice warning" role="alert">{error}</div>}
+    {error && <div className="notice warning" role="alert">{error}
+      {step === 1 && backupOffer?.scope === previewScope && <div>
+        <p>若要沿用当前配置，可另建恢复点。旧备份文件会保留；今后恢复本轮接入时，将还原到这次保存前的配置。</p>
+        <Btn disabled={busy || connectionTestActive} onClick={() => run(() => prepare(backupOffer.token))}>备份当前配置并重新预览</Btn>
+      </div>}
+    </div>}
     <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
     {result ? <div className="connection-success"><span><Ico name="check" size={32} /></span><h2>配置已保存，重启客户端后生效</h2>{result.message && result.message !== '配置已保存，重启客户端后生效' && <p>{result.message}</p>}{codex && result.history && <details className="config-preview" aria-label="历史会话处理结果"><summary>{result.history.status === 'completed' ? '历史处理已完成 · 查看详情' : result.history.status === 'failed' ? '历史处理未完成 · 配置已保存' : '历史稍后处理 · 配置已保存'}</summary><div role="status">
       {result.history.status === 'completed' ? <>

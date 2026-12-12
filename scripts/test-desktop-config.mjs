@@ -82,6 +82,21 @@ const test = async (label, fn) => { await fn(); passed++; console.log('PASS ' + 
     for (const id of ['codex-cli', 'chatgpt-desktop', 'codex-desktop']) assert.equal(store.listAgents()[id].connected, false);
     assertPrivateFiles();
   });
+  await test('a desktop project trust change survives a reviewed model switch and subsequent disconnect', async () => {
+    store.saveProvider({ ...provider, models: [...provider.models, { id: 'fixture-second', contextWindow: 123456 }] });
+    const first = await call('agent.preview');
+    const applied = await call('agent.connect', { ...selected, revision: first.revision });
+    assert(applied.ok, applied.message);
+    const trust = '[projects."C:/Workspace/中文项目"]\ntrust_level = "trusted"\n';
+    fs.appendFileSync(file, '\n' + trust);
+    const next = { ...selected, model: 'fixture-second' };
+    const review = await call('agent.preview', next); assert(review.ok, review.message);
+    const switched = await call('agent.connect', { ...next, revision: review.revision });
+    assert(switched.ok, switched.message); assert(read(file).includes(trust)); assert(read(file).includes('fixture-second'));
+    const restored = await call('agent.disconnect', { agentId: 'chatgpt-desktop' });
+    assert(restored.ok, restored.message); assert(read(file).includes(trust)); assert(read(file).includes('model = "previous-model"'));
+    assertPrivateFiles(); write(file, original);
+  });
   await test('a concurrent config edit rejects a stale action preview without overwriting it', async () => {
     const stale = await call('agent.preview'); assert(stale.ok, stale.message);
     const external = original + '\n# external edit after preview\n'; write(file, external);

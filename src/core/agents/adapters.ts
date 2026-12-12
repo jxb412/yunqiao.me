@@ -41,7 +41,7 @@ export interface ConnectContext {
   /** Trusted main-process preview snapshot, never copied from renderer fields. */
   historyProviderIds?: readonly string[];
 }
-export interface ConnectResult { ok: boolean; path?: string; backup?: string; message: string; restartRequired?: boolean; extraFiles?: string[] }
+export interface ConnectResult { ok: boolean; path?: string; backup?: string; message: string; restartRequired?: boolean; extraFiles?: string[]; canRebaseConfigBackup?: boolean }
 export interface ConnectPreview { ok: boolean; message: string; files: PlannedFile[]; warnings: string[]; requiresRestart: boolean; revision?: string; manual?: { baseUrl: string; apiKey: string; model: string } }
 export interface AgentDetection { installed: boolean; configured: boolean; command?: string; configPath?: string; version?: string; productName?: string; supportsCodexConfig?: boolean; evidence?: string[]; detectionError?: string; detecting?: boolean; desktopDetails?: CodingDesktopDetection }
 export interface AgentAdapter {
@@ -169,7 +169,20 @@ function makeAdapter(spec: AdapterSpec): AgentAdapter {
         const backup = applyPlan(this.id.startsWith('codex-') || this.id === 'chatgpt-desktop' ? 'codex-cli' : this.id, files, ctx.previousBackup);
         detectReset();
         return { ok: true, path: files[0].path, backup, extraFiles: files.slice(1).map(f => f.path), restartRequired: true, message: `${spec.name} 配置已保存并备份。${this.launchHint(ctx.model)}。` };
-      } catch (error) { return { ok: false, message: String((error as Error).message) }; }
+      } catch (error) {
+        const message = String((error as Error).message);
+        const codex = this.id === 'codex-cli' || this.id === 'chatgpt-desktop';
+        // Match only errors emitted by the validated Codex backup checks; never forward path suffixes as a reason.
+        const io = error as NodeJS.ErrnoException & { path?: string };
+        const canRebase = codex && !!ctx.previousBackup && (
+          message === '配置在上次接入后有外部修改，请先处理冲突：' + codexConfig()
+          || message === '首次接入前的备份已丢失，已停止切换'
+          || message === '首次接入前备份校验失败，已停止切换'
+          || message === '无法读取有效的配置备份，请检查备份文件：' + ctx.previousBackup
+          || (io.code === 'ENOENT' && io.path === path.join(path.dirname(codexConfig()), '.aurora-backups'))
+        );
+        return { ok: false, message, ...(canRebase ? { canRebaseConfigBackup: true } : {}) };
+      }
     },
     disconnect(backup) {
       if (spec.support !== 'automatic') return { ok: false, message: '此客户端没有由云桥写入的配置' };

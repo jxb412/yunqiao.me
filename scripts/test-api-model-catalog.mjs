@@ -54,6 +54,77 @@ try {
     }, store, provider, deps, payload, call, connect };
   }
   const noSecrets = value => { for (const secret of ['fixture-gateway-secret', 'fixture-provider-secret']) assert(!JSON.stringify(value).includes(secret)); };
+  await check('用户审阅新的恢复点后才接受外部配置；成功后可恢复当时的内容并保留旧备份', async () => {
+    const f = fixture('new-restore-point', undefined, { noMetadata: true });
+    const initial = await f.connect();
+    assert(initial.ok, initial.message);
+    const originalManifest = read(initial.backup), original = json(initial.backup).files[0].backup;
+    const edited = 'model = "other"\n# user retained\n';
+    write(f.config, edited);
+    const normal = await f.call('agent.preview'), failure = await f.call('agent.connect', { revision: normal.revision });
+    assert.equal(failure.ok, false);
+    const token = failure.backupRecoveryToken;
+    assert.equal(typeof token, 'string', failure.message);
+    assert.equal(f.store.listAgents()['codex-cli'].backupPath, initial.backup);
+    const recovery = { backupRecoveryToken: token };
+    assert.equal((await f.call('agent.connect', { ...recovery, revision: normal.revision })).ok, false);
+    assert.equal((await f.call('agent.preview', { backupRecoveryToken: 'forged' })).ok, false);
+    assert.equal((await f.call('agent.preview', { ...recovery, model: 'custom-text' })).ok, false);
+    const reviewed = await f.call('agent.preview', recovery);
+    assert(reviewed.ok, reviewed.message); assert.notEqual(reviewed.revision, normal.revision);
+    assert.equal(read(f.config), edited); assert.equal(read(initial.backup), originalManifest);
+    write(f.config, edited + '# changed again\n');
+    assert.equal((await f.call('agent.connect', { ...recovery, revision: reviewed.revision })).ok, false);
+    assert.equal(f.store.listAgents()['codex-cli'].backupPath, initial.backup);
+    write(f.config, edited);
+    const saveStates = f.store.saveAgentsIfUnchanged;
+    f.store.saveAgentsIfUnchanged = () => { throw new Error('fixture-state-failure'); };
+    try {
+      const failed = await f.call('agent.connect', { ...recovery, revision: reviewed.revision });
+      assert.equal(failed.ok, false); assert.equal(f.store.listAgents()['codex-cli'].backupPath, initial.backup);
+      assert.equal(read(f.config), edited);
+    } finally { f.store.saveAgentsIfUnchanged = saveStates; }
+    const saved = await f.call('agent.connect', { ...recovery, revision: reviewed.revision });
+    assert(saved.ok, saved.message); assert.notEqual(saved.backup, initial.backup);
+    assert.equal(read(json(saved.backup).files[0].backup), edited);
+    assert.equal(read(initial.backup), originalManifest); assert.equal(read(original), f.configText);
+    assert.equal((await f.call('agent.connect', { ...recovery, revision: reviewed.revision })).ok, false);
+    const restored = await f.call('agent.disconnect');
+    assert(restored.ok, restored.message); assert.equal(read(f.config), edited);
+  });
+  await check('原始备份丢失可另建恢复点，损坏 TOML 和异常清单不能跳过检查', async () => {
+    const f = fixture('missing-original', undefined, { noMetadata: true });
+    const first = await f.connect(); assert(first.ok, first.message);
+    const original = json(first.backup).files[0].backup;
+    fs.unlinkSync(original);
+    const failed = await f.connect({ model: 'custom-text' });
+    assert.equal(typeof failed.backupRecoveryToken, 'string', failed.message);
+    const recovery = { model: 'custom-text', backupRecoveryToken: failed.backupRecoveryToken };
+    const review = await f.call('agent.preview', recovery); assert(review.ok, review.message);
+    const old = read(first.backup); write(first.backup, '{}');
+    assert.equal((await f.call('agent.connect', { ...recovery, revision: review.revision })).ok, false);
+    const malformedManifest = await f.connect({ model: 'custom-text' }); assert(!malformedManifest.ok); assert(!malformedManifest.backupRecoveryToken);
+    write(first.backup, old); write(f.config, 'broken = [');
+    const invalid = await f.call('agent.preview', recovery); assert(!invalid.ok); assert(!invalid.backupRecoveryToken);
+  });
+  await check('迁移后缺少备份目录、清单或原始内容校验失败时，确认后以当前内容为恢复点', async () => {
+    for (const kind of ['missing-directory', 'missing-manifest', 'modified-original']) {
+      const f = fixture(kind, undefined, { noMetadata: true });
+      const first = await f.connect(); assert(first.ok, first.message);
+      const original = json(first.backup).files[0].backup, current = read(f.config);
+      if (kind === 'missing-directory') fs.renameSync(path.dirname(first.backup), path.dirname(first.backup) + '.moved');
+      else if (kind === 'missing-manifest') fs.unlinkSync(first.backup);
+      else write(original, 'modified externally');
+      const denied = await f.connect({ model: 'custom-text' });
+      assert.equal(typeof denied.backupRecoveryToken, 'string', denied.message);
+      const opts = { model: 'custom-text', backupRecoveryToken: denied.backupRecoveryToken };
+      const preview = await f.call('agent.preview', opts); assert(preview.ok, preview.message);
+      assert.equal(f.store.listAgents()['codex-cli'].backupPath, first.backup); assert.equal(read(f.config), current);
+      const saved = await f.call('agent.connect', { ...opts, revision: preview.revision }); assert(saved.ok, saved.message);
+      assert.equal(read(json(saved.backup).files[0].backup), current);
+      if (kind === 'modified-original') assert.equal(read(original), 'modified externally');
+    }
+  });
   const guardOfficialFiles = async run => {
     const originalRead = fs.readFileSync, originalStat = fs.lstatSync; let attempts = 0;
     const guard = file => { if (typeof file === 'string' && /(?:^|[/\\])auth\.json$/.test(file)) { attempts++; throw new Error('API 模式不得读取官方身份'); } };

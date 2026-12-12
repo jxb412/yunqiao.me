@@ -35,7 +35,7 @@ export interface ClientHistorySwitchOptions<T extends { ok: boolean }> extends C
 export interface ClientHistorySwitchResult<T = unknown> {
   ok: boolean; code?: 'CLIENT_HISTORY_BUSY' | 'CLIENT_HISTORY_CONFLICT' | 'CLIENT_HISTORY_RECOVERY_REQUIRED' | 'CLIENT_HISTORY_FAILED' | HistoryStorageCode;
   transactionId?: string; journalPath?: string; history?: ClientHistoryApplyReply; result?: T;
-  rolledBack?: boolean; recoveryRequired?: boolean; message: string;
+  rolledBack?: boolean; recoveryRequired?: boolean; canRebaseConfigBackup?: boolean; message: string;
 }
 export interface ClientHistorySwitchRecoveryResult extends ClientHistorySwitchResult { recovered: number; pending: number }
 type Status = 'prepared' | 'history-prepared' | 'history-applied' | 'committing' | 'complete' | 'rolling-back' | 'rolled-back' | 'needs-recovery';
@@ -284,9 +284,25 @@ function failure(error: unknown, configurationOnly = false): ClientHistorySwitch
     message: error instanceof SwitchError ? error.message : '客户端配置切换未完成，已保留当前配置和备份，请检查后重试。' };
 }
 
+// Adapter errors can contain paths, TOML excerpts or credentials. Only return known reasons.
+function configCommitMessage(message: unknown): string {
+  const fallback = '客户端配置未能保存，请检查配置文件和备份目录的读写权限后重新预览。';
+  if (typeof message !== 'string') return fallback;
+  if (message.startsWith('配置在上次接入后有外部修改') || message.startsWith('配置在接入后有修改')) return '客户端在上次接入后修改了配置，已保留当前文件。';
+  if (/^(?:首次接入前的?备份已丢失|原始备份丢失)/.test(message)) return '找不到首次接入前的备份，请检查备份目录。';
+  if (/^(?:首次接入前备份校验失败|原始配置备份校验失败|无法读取有效的配置备份|备份格式不匹配)/.test(message)) return '原配置备份无法读取或未通过校验，请核对备份文件。';
+  if (/^(?:配置刚被其他程序修改|配置在写入期间被其他程序修改|配置或连接参数在预览后已变化)/.test(message)) return '配置在预览后发生变化，请重新预览最新文件。';
+  if (/^(?:ENOSPC\b|EDQUOT\b|配置目录的可用空间或配额不足)/.test(message)) return '配置目录的可用空间或配额不足，请释放空间后重新预览。';
+  if (/^(?:EROFS\b|配置目录只读)/.test(message)) return '配置目录只读，请检查写入权限后重新预览。';
+  if (/^(?:EACCES\b|EPERM\b|无法替换配置文件)/.test(message)) return '无法写入配置或备份，请检查文件占用和目录写入权限后重新预览。';
+  if (/^(?:EBUSY\b|配置文件正在使用)/.test(message)) return '配置文件仍被占用，请关闭正在使用它的程序后重新预览。';
+  return fallback;
+}
+
 /** Durable history-first transaction. This module never starts or terminates a client. */
 export async function runClientHistorySwitch<T extends { ok: boolean }>(options: ClientHistorySwitchOptions<T>): Promise<ClientHistorySwitchResult<T>> {
   let release: (() => void) | undefined, c: Context | undefined, owned: OwnedJournal | undefined, history: ClientHistoryApplyReply | undefined;
+  let commitFailure: { message: string; canRebaseBackup: boolean } | undefined;
   try {
     c = context(options, false);
     if (!fs.statSync(c.dataDir).isDirectory()) throw conflict();
@@ -335,7 +351,11 @@ export async function runClientHistorySwitch<T extends { ok: boolean }>(options:
       const next = canonicalSnapshot(c!, { ...owned!.value.snapshot, stateAfter });
       owned!.value.snapshot = next; owned!.value.snapshotHash = hash(next); save(c!, owned!);
     } });
-    if (!result?.ok) throw new SwitchError('CLIENT_HISTORY_FAILED', '客户端配置保存失败，正在恢复本次历史和配置修改。');
+    if (!result?.ok) {
+      const message = configCommitMessage(result && 'message' in result ? result.message : undefined);
+      commitFailure = { message, canRebaseBackup: !!(c.configurationOnly && result && 'canRebaseConfigBackup' in result && result.canRebaseConfigBackup === true) };
+      throw new SwitchError('CLIENT_HISTORY_FAILED', message);
+    }
     checkFiles(c, owned.value.snapshot, false, true);
     owned.value.status = 'complete'; save(c, owned);
     return { ok: true, result, transactionId: id, journalPath: owned.file, history,
@@ -344,6 +364,14 @@ export async function runClientHistorySwitch<T extends { ok: boolean }>(options:
     const outcome = failure(error, options.configurationOnly) as ClientHistorySwitchResult<T>;
     if (!c || !owned || !owned.text) return outcome;
     const rolledBack = await recoverOne(c, options, owned);
+    if (commitFailure) {
+      const status = rolledBack
+        ? (c.configurationOnly ? '本次配置更改已撤回。' : '本次配置和历史更改已撤回。')
+        : '自动恢复尚未完成。请先检查文件占用和目录权限，再重试恢复。';
+      return { ...outcome, code: rolledBack ? outcome.code : 'CLIENT_HISTORY_RECOVERY_REQUIRED', transactionId: owned.value.id,
+        journalPath: owned.file, history, rolledBack, recoveryRequired: !rolledBack, message: commitFailure.message + status,
+        ...(rolledBack && commitFailure.canRebaseBackup ? { canRebaseConfigBackup: true } : {}) };
+    }
     return { ...outcome, transactionId: owned.value.id, journalPath: owned.file, history, rolledBack, recoveryRequired: !rolledBack,
       ...(!rolledBack ? { code: 'CLIENT_HISTORY_RECOVERY_REQUIRED' as const, message: options.configurationOnly ? '配置保存遇到外部修改或读写故障，原始备份已保留。请检查配置文件与目录权限后重试。' : '本次配置或历史切换未完成，存在冲突或客户端仍在运行。备份和事务记录已保留，请退出客户端后重试恢复。' } : {}) };
   } finally { release?.(); }

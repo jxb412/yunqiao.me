@@ -5,6 +5,8 @@ import { getLocalClientsSnapshot, syncLocalClients, restoreIgnoredLocalSource } 
 import { activeRequests } from './gateway/liveUsage.js';
 import path from 'node:path';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { codexBackupRecoveryRevision } from './agents/codexBackupRecovery.js';
 import { applyContextDefaults, isChatgptTextModel, isValidContextWindow } from './modelContext.js';
 import { readText, atomicWrite, digest, expectedPlanFiles, planned, restorePlanSnapshot, type PlannedFile } from './agents/configFiles.js';
 import { runPermissionAction } from './agents/permissions.js';
@@ -65,6 +67,10 @@ interface ClientFileExpected { existed: boolean; hash: string }
 // A preview open in this process must not expire while the customer decides.
 // Bound the cache by recent usage, never by elapsed time.
 const historyProviderSnapshots = new Map<string, readonly string[]>();
+// A recovery offer is granted only by a rolled-back local commit. A second,
+// separately reviewed revision is required before it can authorize a write.
+const backupRecoveryOffers = new Map<string, { scope: string; baseline: string; revision?: string }>();
+const expiredRecovery = () => ({ ok: false, message: '恢复点或连接选择已变化，请按当前配置重新预览后再保存。', files: [], warnings: [] });
 const historyProviderSnapshotKey = (deps: ActionDeps, configPath: string, revision: string) => JSON.stringify([path.resolve(deps.store.dir), path.resolve(configPath), revision]);
 function rememberHistoryProviders(deps: ActionDeps, configPath: string, revision: string, ids: readonly string[]) {
   const key = historyProviderSnapshotKey(deps, configPath, revision); historyProviderSnapshots.delete(key);
@@ -650,6 +656,17 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
         historyProviderIds,
       };
       const reviewedConnectionRevision = sharedCodex ? clientConnectionRevision(deps) : '';
+      const recoveryScope = () => digest(JSON.stringify([store.dir, configPath, adapter.id, prior?.backupPath,
+        reviewedConnectionRevision, provider.id, context.model, context.modelMap, context.mode, authMode, context.permissionMode, context.skipOnboarding]));
+      const recoveryToken = payload.backupRecoveryToken;
+      const recoveryOffer = typeof recoveryToken === 'string' ? backupRecoveryOffers.get(recoveryToken) : undefined;
+      const recoveryStillCurrent = () => !!recoveryOffer && !!prior?.backupPath
+        && codexBackupRecoveryRevision(configPath, prior.backupPath) === recoveryOffer.baseline;
+      if (recoveryToken !== undefined) {
+        if (!sharedCodex || action === 'agent.parameters' || !context.previousBackup || !recoveryOffer || recoveryOffer.scope !== recoveryScope()
+          || !recoveryStillCurrent() || (action === 'agent.connect' && (!recoveryOffer.revision || payload.revision !== recoveryOffer.revision))) return expiredRecovery();
+        context.previousBackup = undefined;
+      }
       let nativeCatalog = coexist?.nativeCatalog;
       let catalogPlan: PlannedFile | undefined;
       let compatibleModelSettings = false;
@@ -716,6 +733,12 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
         history = prepared; preview.history = history.history;
         if (clientConnectionRevision(deps) !== reviewedConnectionRevision) return { ...preview, ok: false, message: '供应商或连接状态在检查期间已变化，请重新预览' };
         preview.revision = historyPreviewRevision(preview.revision, history, reviewedConnectionRevision);
+        if (recoveryOffer) {
+          preview.revision = digest(JSON.stringify([preview.revision, recoveryToken, recoveryOffer.baseline]));
+          if (action === 'agent.connect' && recoveryOffer.revision !== preview.revision) return expiredRecovery();
+          if (action === 'agent.preview') recoveryOffer.revision = preview.revision;
+          preview.warnings.push('保存时将另建当前配置的备份，保留旧备份文件。此后恢复本轮接入时，将还原到当前预览中的修改前配置。');
+        }
       }
       if (action === 'agent.preview' && sharedCodex && preview.ok && preview.revision) {
         rememberHistoryProviders(deps, configPath, preview.revision, context.historyProviderIds || []);
@@ -742,6 +765,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
         const result = await applyClientHistory(deps, {
           prepared: history, files,
           revalidate: () => {
+            if (recoveryOffer && !recoveryStillCurrent()) throw new Error('恢复点在预览后已变化，请重新预览');
             validateCatalogPreview?.();
             const liveCatalog = coexist ? getCoexistCatalog(store).nativeCatalog : nativeCatalog ? buildGatewayModelCatalog(store.getProvider(provider.id)!) : undefined;
             if (nativeCatalog && !coexist) {
@@ -762,6 +786,17 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
             modelMap: context.modelMap, mode: context.mode, authMode, permissionMode: context.permissionMode, skipOnboarding: context.skipOnboarding,
             configPath: result.path, backupPath: result.backup })),
         });
+        if (result.ok && recoveryOffer) backupRecoveryOffers.delete(recoveryToken);
+        if (!result.ok && result.canRebaseConfigBackup === true && 'rolledBack' in result && result.rolledBack && !result.recoveryRequired
+          && !recoveryOffer && prior?.backupPath && context.previousBackup && typeof payload.revision === 'string') {
+          const baseline = codexBackupRecoveryRevision(configPath, prior.backupPath);
+          if (baseline) {
+            const token = randomUUID();
+            while (backupRecoveryOffers.size >= 128) backupRecoveryOffers.delete(backupRecoveryOffers.keys().next().value!);
+            backupRecoveryOffers.set(token, { scope: recoveryScope(), baseline });
+            return { ...result, backupRecoveryToken: token };
+          }
+        }
         if (result.ok && offlineReminder) result.message += ' ' + offlineReminder;
         return result;
       }
