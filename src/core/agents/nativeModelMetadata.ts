@@ -81,8 +81,9 @@ export function validatedNativeModel(value: unknown): Record<string, any> | unde
         if (value.model_messages[name] != null && !isObject(value.model_messages[name])) return undefined;
       }
     }
+    const allowedInputs = nativeModelId(value.slug) === 'gpt-6.3-astra' ? ['text', 'image', 'audio'] : ['text', 'image'];
     if (value.input_modalities !== undefined && (!Array.isArray(value.input_modalities)
-      || !value.input_modalities.includes('text') || value.input_modalities.some(item => !['text', 'image'].includes(item)))) return undefined;
+      || !value.input_modalities.includes('text') || value.input_modalities.some(item => !allowedInputs.includes(item)))) return undefined;
     for (const name of ['context_window', 'max_context_window']) {
       if (value[name] != null && (!Number.isSafeInteger(value[name]) || value[name] <= 0)) return undefined;
     }

@@ -50,6 +50,16 @@ try {
     assert.equal(actual.models[0].auto_compact_token_limit, 244800);
     assert(!JSON.stringify(actual).includes('never-copy-account-token'));
   });
+  check('Astra retains declared audio without inferring it or relaxing other models', () => {
+    for (const slug of ['gpt-6.3-astra', 'official/gpt-6.3-astra', 'openai/gpt-6.3-astra']) {
+      for (const inputs of [['text', 'image', 'audio'], ['text', 'audio'], ['text', 'image']]) {
+        const actual = api.validatedNativeModel(native(slug, { input_modalities: inputs }));
+        assert.deepEqual(actual?.input_modalities, inputs);
+      }
+    }
+    assert.equal(api.validatedNativeModel(native('gpt-5.4', { input_modalities: ['text', 'audio'] })), undefined);
+    assert.equal(api.validatedNativeModel(native('gpt-6.3-astra', { input_modalities: ['audio'] })), undefined);
+  });
   check('explicit vision and reasoning overrides are preserved without guessing model capabilities', () => {
     const actual = api.buildGatewayModelCatalog({ ...provider, models: [{ id: 'custom-model', contextWindow: 128000,
       capabilities: { vision: false, thinking: false } }] }, [native('custom-model')]);
