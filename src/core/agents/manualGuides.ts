@@ -152,6 +152,9 @@ export function buildManualGuide(input: ManualGuideInput, apiKey = MANUAL_TOKEN_
     guide.steps = ['在目标应用中找到自定义 API 或自定义供应商入口，选择 OpenAI Chat Completions。', '按字段填写下面的 API 基础地址、完整模型 ID 和访问令牌。若应用明确要求完整请求地址，在基础地址后加 /chat/completions。', '保存后选择该模型，新建对话验证。没有自定义 API 入口的应用无法使用这份配置。'];
     guide.notices.push(input.agentId === 'deepseek' ? 'DeepSeek 是模型服务；这份参数不会替换 DeepSeek 官方网页或 App 的模型。' : '此客户端的配置文件格式尚未验证，请以它的自定义 API 设置为准。');
   }
+  if (input.agentId === 'codex' && input.platform === 'linux') {
+    guide.notices.push('ChatGPT 桌面版可能自带 Codex CLI。在 PATH 中找不到 codex，不代表桌面版未安装，也不能据此判断能否沿用桌面版的登录状态。');
+  }
   return guide;
 }
 

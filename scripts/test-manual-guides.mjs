@@ -147,4 +147,10 @@ check('Unsupported protocols, invalid fields, and cross-client variants fail wit
   const generic = make('deepseek'); assert.equal(generic.document, undefined);
   assert(generic.notices.some(note => note.includes('不会替换 DeepSeek 官方网页')));
 });
+check('Only the Linux Codex guide explains the limits of PATH detection', () => {
+  const notice = 'ChatGPT 桌面版可能自带 Codex CLI。在 PATH 中找不到 codex，不代表桌面版未安装，也不能据此判断能否沿用桌面版的登录状态。';
+  assert(make('codex', { platform: 'linux' }).notices.includes(notice));
+  for (const platform of ['win32', 'darwin']) assert(!make('codex', { platform }).notices.includes(notice));
+  assert(!make('opencode', { platform: 'linux' }).notices.includes(notice));
+});
 console.log(`${passed} manual guide checks passed`);
