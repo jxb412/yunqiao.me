@@ -74,8 +74,10 @@ def prepare(worktree, notes_file):
     stamp = f'{date.year} 年 {date.month} 月 {date.day} 日'
     link = f'[{version}](docs/RELEASE-{version}.md)'
     old_link = f'[{old}](docs/RELEASE-{old}.md)'
+    install = f'{GITHUB}/blob/v{version}/INSTALLATION.md'
     footer = (f'[下载 {version}]({GITHUB}/releases/tag/v{version}) · '
-              f'[安装说明]({GITHUB}/blob/v{version}/INSTALLATION.md) · '
+              f'[安装说明]({install}) · [Mac 提示“已损坏”]({install}#macos-first-open) · '
+              f'[Git 源码安装]({install}#install-from-git) · '
               f'[使用指南]({GITHUB}/blob/v{version}/USER-GUIDE.md)')
     changes = {new_doc: f'# 云桥 AI {version}\n\n{body}\n\n{footer}\n'}
     pattern = rf'^(  "version"\s*:\s*"){re.escape(old)}(")'

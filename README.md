@@ -4,9 +4,9 @@
 
 从你正在使用的客户端开始：选择 Claude Code、兼容的 ChatGPT 桌面版或 Codex CLI，连接自己的 API 供应商，选好模型，预览后应用。支持国内外模型服务与自定义中转地址。新安装默认使用 **深夜** 主题，可在设置中切换为云白或跟随系统；升级保留已保存的主题选择。
 
-[下载 0.6.28](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.28) · [安装说明](INSTALLATION.md) · [使用指南](USER-GUIDE.md) · [反馈问题](https://github.com/jxb412/yunqiao.me/issues) · [用户讨论](https://github.com/jxb412/yunqiao.me/discussions)
+[下载 0.6.28](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.28) · [安装说明](INSTALLATION.md) · [Mac 提示“已损坏”](INSTALLATION.md#macos-first-open) · [Git 源码安装](INSTALLATION.md#install-from-git) · [使用指南](USER-GUIDE.md) · [反馈问题](https://github.com/jxb412/yunqiao.me/issues) · [用户讨论](https://github.com/jxb412/yunqiao.me/discussions)
 
-> 文档更新于 **2026 年 12 月 14 日**。本文对应 **0.6.28**，Windows 与 macOS 安装包请从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.28)直接下载。旧版可能不包含下文全部功能。
+> 文档更新于 **2026 年 12 月 17 日**。本文对应 **0.6.28**，Windows 与 macOS 安装包请从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.28)直接下载。旧版可能不包含下文全部功能。
 
 本版更新内容见 [0.6.28 版本说明](docs/RELEASE-0.6.28.md)。
 
@@ -74,22 +74,31 @@ ChatGPT / Codex 的配置结果与历史状态分开显示。配置先保存，�
 
 普通用户请下载上表安装包；[Releases 的 Assets](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.28)同时提供 [SHA256 校验清单](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.28/SHA256SUMS.txt)。具体文件名和步骤见[安装说明](INSTALLATION.md)。[GitHub Actions](https://github.com/jxb412/yunqiao.me/actions/workflows/build.yml) 中的产物用于体验开发构建，可能包含尚未正式发布的改动。
 
-Windows ZIP 版需完整解压后双击同目录的 `YunQiaoAI.exe`；portable 启动会显示准备提示。macOS 将 `YunQiaoAI.app` 拖入“应用程序”，未签名包的首次打开方法见[安装说明](INSTALLATION.md#安装和首次打开)。更新或切换包形式会保留已有本机数据。
+Windows ZIP 版请完整解压后双击同目录的 `YunQiaoAI.exe`。便携版启动时会显示准备提示。更新或切换包形式会保留已有本机数据。
+
+**Mac 提示“YunQiaoAI 已损坏，无法打开”时，请先点“取消”。** 核对官网下载的 DMG 或 ZIP 的 SHA-256，确认与同一版本、同一文件名的校验值一致。将这份安装包中的 `YunQiaoAI.app` 拖入“应用程序”。如果系统仍显示这条提示，可在“终端”运行下面两行。遇到明确的恶意软件警告或校验不符时请停止安装。[校验与完整处理步骤](INSTALLATION.md#macos-first-open)
+
+```bash
+/usr/bin/xattr -dr com.apple.quarantine "/Applications/YunQiaoAI.app"
+/usr/bin/open "/Applications/YunQiaoAI.app"
+```
 
 电脑端已运行时，可用手机浏览器访问远程控制台。局域网连接方法见[使用指南](USER-GUIDE.md)。
 
-### npm 从源码安装
+<a id="npm-从源码安装"></a>
 
-安装 [Node.js 22.x](https://nodejs.org/)（22.13 或更新版本，含 npm）和 [Git](https://git-scm.com/downloads) 后，可通过源码运行桌面应用：
+### 从 Git 安装并运行源码
+
+先安装 Node.js 22.x（22.13 或更高的 22.x，含 npm）和 Git。在 Mac 的终端执行下面四行。Windows 用户可直接复制安装文档中的 PowerShell 命令。[Node.js](https://nodejs.org/) · [Git](https://git-scm.com/downloads) · [Windows / macOS 安装步骤](INSTALLATION.md#install-from-git)
 
 ```bash
 git clone --branch v0.6.28 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
 cd yunqiao.me
-npm install --include=dev
+npx --yes pnpm@9 install --frozen-lockfile --prod=false
 npm start
 ```
 
-Windows PowerShell 请将最后两条命令写为 `npm.cmd install --include=dev` 和 `npm.cmd start`。首次安装需联网下载依赖；以后在保留的源码目录中运行启动命令，不会生成系统快捷方式。Windows、macOS 的完整命令与更新方法见 [npm 源码安装说明](INSTALLATION.md#npm-从源码安装运行)。
+首次安装需要联网。以后在源码目录中执行 `npm start`（Windows PowerShell 用 `npm.cmd start`）即可再次打开。
 
 版本说明：[0.6.28](docs/RELEASE-0.6.28.md) · [0.6.27](docs/RELEASE-0.6.27.md) · [0.6.26](docs/RELEASE-0.6.26.md) · [0.6.25](docs/RELEASE-0.6.25.md) · [0.6.24](docs/RELEASE-0.6.24.md) · [0.6.23](docs/RELEASE-0.6.23.md) · [0.6.22](docs/RELEASE-0.6.22.md) · [0.6.21](docs/RELEASE-0.6.21.md) · [0.6.20](docs/RELEASE-0.6.20.md) · [0.6.19](docs/RELEASE-0.6.19.md) · [0.6.18](docs/RELEASE-0.6.18.md) · [0.6.17](docs/RELEASE-0.6.17.md) · [0.6.16](docs/RELEASE-0.6.16.md) · [0.6.15](docs/RELEASE-0.6.15.md) · [0.6.14](docs/RELEASE-0.6.14.md) · [0.6.13](docs/RELEASE-0.6.13.md) · [0.6.12](docs/RELEASE-0.6.12.md) · [0.6.11](docs/RELEASE-0.6.11.md) · [0.6.10](docs/RELEASE-0.6.10.md) · [0.6.9](docs/RELEASE-0.6.9.md) · [0.6.8](docs/RELEASE-0.6.8.md) · [0.6.7](docs/RELEASE-0.6.7.md) · [0.6.6](docs/RELEASE-0.6.6.md) · [0.6.5](docs/RELEASE-0.6.5.md) · [0.6.4](docs/RELEASE-0.6.4.md) · [0.6.3](docs/RELEASE-0.6.3.md) · [0.6.2](docs/RELEASE-0.6.2.md) · [0.6.1](docs/RELEASE-0.6.1.md)。
 
