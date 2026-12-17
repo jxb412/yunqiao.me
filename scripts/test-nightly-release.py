@@ -47,7 +47,12 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('/tag/v' + new, readme)
         self.assertIn(f'[下载 {new}]', readme)
         self.assertNotIn('/tag/v' + current, (self.path / 'INSTALLATION.md').read_text(encoding='utf-8'))
-        self.assertIn('修复桌面应用连接。', (self.path / 'docs' / f'RELEASE-{new}.md').read_text(encoding='utf-8'))
+        notes = (self.path / 'docs' / f'RELEASE-{new}.md').read_text(encoding='utf-8')
+        self.assertIn('修复桌面应用连接。', notes)
+        install = (self.path / 'INSTALLATION.md').read_text(encoding='utf-8')
+        for anchor in ('macos-first-open', 'install-from-git'):
+            self.assertIn(f'id="{anchor}"', install)
+            self.assertIn(f'/blob/v{new}/INSTALLATION.md#{anchor}', notes)
 
     def artifacts(self, tamper=False):
         artifacts, windows = [], {}

@@ -2,9 +2,9 @@
 
 云桥 AI 是独立的桌面工具。请先安装你要使用的 Claude、ChatGPT、Codex 或其他客户端，再用云桥连接自己的模型服务。
 
-本说明更新于 **2026 年 12 月 14 日**，对应 **0.6.28**。Windows 与 macOS 安装包可从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.28)直接下载。
+本说明更新于 **2026 年 12 月 17 日**，对应 **0.6.28**。Windows 与 macOS 安装包可从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.28)直接下载。
 
-[打开 0.6.28 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.28) · [使用指南](USER-GUIDE.md) · [返回介绍](README.md)
+[打开 0.6.28 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.28) · [Mac 提示“已损坏”](#macos-first-open) · [Git 源码安装（Windows / macOS）](#install-from-git) · [使用指南](USER-GUIDE.md) · [返回介绍](README.md)
 
 ## 获取安装文件
 
@@ -80,17 +80,25 @@ macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/rele
 
 1. 打开对应的 DMG，将 **YunQiaoAI.app** 拖入 **应用程序 / Applications**。
 2. 推出 DMG，从“应用程序”打开 **YunQiaoAI.app**，进入云桥AI 工具箱。
-3. 若系统提示无法验证开发者，可先尝试在“应用程序”中按住 Control 点击应用，选择 **打开**；也可在 **系统设置 → 隐私与安全性** 中查看此次打开被阻止的提示。
+3. 如果系统提示“无法验证开发者”，请先按下节核对安装包。确认来源后，进入 **系统设置 → 隐私与安全性**，找到刚被拦截的云桥应用，若显示 **仍要打开**，点击后按提示确认。[Apple 的打开说明](https://support.apple.com/zh-cn/102445)
 
-当前构建包未做 Apple 签名与公证。**确认应用来自项目发布者后**，若仍提示“已损坏”或无法打开，在系统“终端”中运行以下命令，再重新打开应用：
+<a id="macos-first-open"></a>
+
+### “YunQiaoAI 已损坏，无法打开”
+
+点 **取消**。当前发布包未使用 Apple Developer ID 发布签名。这条提示也可能由文件损坏引起，请先检查下载的原始文件。
+
+1. 打开 Mac 的“终端”，输入 `/usr/bin/shasum -a 256`，按一次空格。把下载的 **DMG 或 ZIP 文件**拖进终端，再按回车。
+2. 在同一版本的校验清单中找到**完全相同的文件名**，对照行首的 64 位校验值。若不一致，重新从项目发布页下载。若 macOS 明确提示“将损坏你的电脑”或“包含恶意软件”，请停止安装。[本版 SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.28/SHA256SUMS.txt)
+3. 校验一致后，从这份 DMG 或完整解压后的 ZIP 把 `YunQiaoAI.app` 拖入 **应用程序**。使用 DMG 时请先推出安装盘，再从“应用程序”打开云桥。
+4. 若仍显示同一条“已损坏”提示，可在终端运行以下两行。第一行只移除这个应用内的下载隔离标记，第二行启动云桥。
 
 ```bash
-xattr -cr "/Applications/YunQiaoAI.app"
+/usr/bin/xattr -dr com.apple.quarantine "/Applications/YunQiaoAI.app"
+/usr/bin/open "/Applications/YunQiaoAI.app"
 ```
 
-本版应用包文件名为 `YunQiaoAI.app`；如果安装在其他位置或已改名，请将命令路径替换成实际完整路径。这条命令只用于清除该应用的扩展属性，不需要关闭整个系统的安全保护。
-
-如果仍无法打开，请重新下载对应芯片的完整 DMG，重新拖入“应用程序”，并记录系统提示以便反馈。
+如提示 `No such file or directory`，请在访达的“应用程序”中找到云桥。可用它的实际路径替换上面两行中的路径。若提示 `Permission denied` 或仍无法打开，请把终端原文、macOS 版本和安装包文件名发给维护者。
 
 ### Mac 上的常用操作
 
@@ -98,9 +106,11 @@ xattr -cr "/Applications/YunQiaoAI.app"
 - 点击命令行客户端的 **新终端打开** 时，macOS 可能询问是否允许云桥控制 Terminal；允许后才能自动打开命令行工具。
 - 开启关闭窗口后保留运行时，关窗口不会停止网关。要完全退出，可按 **⌘Q** 或使用应用退出菜单。
 
+<a id="install-from-git"></a>
+
 ## npm 从源码安装运行
 
-这种方式会下载项目源码、安装依赖，再启动云桥桌面应用。请先安装 **Node.js 22.x（22.13 或更新版本）**（安装时包含 npm）和 **Git**；本项目目前没有发布 npm 全局安装包。
+先安装 **Node.js 22.x（22.13 或更高的 22.x，含 npm）** 和 **Git**。下面的命令下载当前发布标签，通过 Node.js 自带的 npx 调用 pnpm 9，按仓库锁文件安装依赖及项目补丁，再从源码启动云桥。[Node.js](https://nodejs.org/) · [Git](https://git-scm.com/downloads)
 
 ### Windows PowerShell
 
@@ -109,11 +119,11 @@ xattr -cr "/Applications/YunQiaoAI.app"
 ```powershell
 git clone --branch v0.6.28 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
 cd yunqiao.me
-npm.cmd install --include=dev
+npx.cmd --yes pnpm@9 install --frozen-lockfile --prod=false
 npm.cmd start
 ```
 
-这里使用 `npm.cmd`，可避免 PowerShell 对 `npm.ps1` 的执行策略限制，无需修改系统执行策略。
+这里使用 `npx.cmd` 和 `npm.cmd`，可直接在 PowerShell 的默认执行策略下运行。
 
 ### macOS 终端
 
@@ -122,7 +132,7 @@ npm.cmd start
 ```bash
 git clone --branch v0.6.28 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
 cd yunqiao.me
-npm install --include=dev
+npx --yes pnpm@9 install --frozen-lockfile --prod=false
 npm start
 ```
 
