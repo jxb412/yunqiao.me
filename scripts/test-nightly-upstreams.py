@@ -27,7 +27,8 @@ class PullRequestEvidenceTests(unittest.TestCase):
                         html_url=f'https://github.com/example/r/pull/{n}', user={'login': 'tester'})
 
         github = upstreams.GitHub.__new__(upstreams.GitHub)
-        first = [pull(n, after, after) for n in range(1, 100)] + [pull(100, start, after, after, after)]
+        github.gh = None
+        first = [pull(n, after, after) for n in range(1, 30)] + [pull(100, start, after, after, after)]
         second = [pull(101, updated=after, closed=end, merged=end), pull(102, updated=end, closed=end),
                   pull(103, updated=start), pull(103, updated=start), pull(104, start, start), pull(105, updated=old)]
         with patch.object(github, 'api', side_effect=[first, second]) as get:
@@ -37,12 +38,52 @@ class PullRequestEvidenceTests(unittest.TestCase):
             url = urlsplit(args.args[0])
             self.assertEqual(url.path, 'repos/example/r/pulls')
             self.assertEqual(parse_qs(url.query), dict(state=['all'], sort=['updated'], direction=['desc'],
-                                                       per_page=['100'], page=[str(page)]))
+                                                       per_page=['30'], page=[str(page)]))
         self.assertTrue(result['count_exact'])
         self.assertEqual(result['count'], 5)
         actual = {item['number']: (item['activity'], item['state']) for item in result['items']}
         self.assertEqual(actual, {100: ('opened', 'unknown'), 101: ('merged', 'merged'), 102: ('closed', 'closed'),
                                   103: ('updated', 'open'), 104: ('opened', 'open')})
+
+    def test_graph_pull_sample_paginates_metadata_and_reads_only_retained_bodies(self):
+        github = upstreams.GitHub.__new__(upstreams.GitHub)
+        github.gh = 'gh'
+        end = upstreams.stamp(self.until)
+        def pull(n):
+            return dict(id=f'PR_id{n}', number=n, created_at='2025-01-01T00:00:00Z', updated_at=end,
+                        closed_at=None, merged_at=None, state='OPEN', draft=True, title=f'PR {n}',
+                        html_url=f'https://github.com/example/r/pull/{n}', user=None)
+
+        def reply(path, payload):
+            self.assertEqual(path, 'graphql')
+            if 'pullRequests(' in payload['query']:
+                self.assertNotIn('body', payload['query'])
+                self.assertIn('field:UPDATED_AT,direction:DESC', payload['query'])
+                cursor = payload['variables']['cursor']
+                self.assertIn(cursor, (None, 'next'))
+                nodes = [pull(n) for n in range(1, 5)] if cursor is None else [pull(5), pull(6)]
+                return {'data': {'repository': {'pullRequests': {'nodes': nodes, 'pageInfo': {
+                    'hasNextPage': cursor is None, 'endCursor': 'next' if cursor is None else None}}}}}
+            self.assertIn('... on PullRequest', payload['query'])
+            ids = payload['variables']['ids']
+            self.assertEqual(len(ids), upstreams.SAMPLE_SIZE)
+            return {'data': {'nodes': [{'id': k, 'bodyText': 'Context of ' + k} for k in reversed(ids)]}}
+
+        with patch.object(github, 'api', side_effect=reply) as api:
+            result = upstreams.pull_request_sample(github, self.repo, self.since, self.until, 'pulls')
+        self.assertEqual(api.call_count, 3)
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(result['count'], 6)
+        for item in result['items']:
+            self.assertEqual(item['state'], 'open')
+            self.assertEqual(item['excerpt'], 'Context of ' + item['id'])
+        for row in (None, {}, {'id': 'different', 'bodyText': 'mismatch'},
+                    {'id': 'PR_id1'}, {'id': 'PR_id1', 'bodyText': None}):
+            with self.subTest(row=row), patch.object(github, 'graph_pages', return_value=[pull(1)]), \
+                    patch.object(github, 'api', return_value={'data': {'nodes': [row]}}):
+                result = upstreams.pull_request_sample(github, self.repo, self.since, self.until, 'pulls')
+                self.assertEqual(result['status'], 'error')
+                self.assertEqual(result['count'], 1)
 
     def test_conversations_and_review_comments_have_separate_counts_and_samples(self):
         github = upstreams.GitHub.__new__(upstreams.GitHub)
@@ -142,6 +183,11 @@ class UpstreamReadTests(unittest.TestCase):
             self.assertEqual(len(result['items']), upstreams.SAMPLE_SIZE)
             self.assertTrue(all(i['excerpt'] == 'Notes for '+i['id'] for i in result['items']))
             self.assertEqual(detail.call_count, 1)
+            detail.side_effect = lambda _, payload: {'data': {'nodes': [
+                {'id': i, 'description': None} for i in payload['variables']['ids']]}}
+            empty = upstreams.release_sample(self.github, 'example/r', since, until, 'url')
+            self.assertEqual(empty['status'], 'ok')
+            self.assertTrue(all(i['excerpt'] == '' for i in empty['items']))
             detail.side_effect = None
             detail.return_value = {'data': {'nodes': [None]}}
             self.assertEqual(upstreams.release_sample(self.github, 'example/r', since, until, 'url')['status'], 'error')

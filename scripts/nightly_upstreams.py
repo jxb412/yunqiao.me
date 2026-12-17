@@ -125,15 +125,15 @@ class GitHub:
         with urlopen(req, timeout=45) as response:
             return json.load(response)
 
-    def pages(self, repo, path, **params):
+    def pages(self, repo, path, *, per_page=100, **params):
         page = 1
         while True:
-            query = urlencode(dict(params, per_page=100, page=page))
+            query = urlencode(dict(params, per_page=per_page, page=page))
             rows = self.api(f'repos/{repo}/{path}?{query}')
             if not isinstance(rows, list):
                 raise ValueError(f'Expected an array from {path}')
             yield from rows
-            if len(rows) < 100:
+            if len(rows) < per_page:
                 return
             page += 1
 
@@ -217,9 +217,24 @@ def issues(github, repo, since, until):
 
 
 def pull_requests(github, repo, since, until):
-    # The pull list has no "since" parameter. Its updated order includes old
-    # PRs that were edited, closed or merged during the requested window.
-    for row in github.pages(repo, 'pulls', state='all', sort='updated', direction='desc'):
+    # The REST pull list includes full repository descriptions and long PR
+    # bodies. With GraphQL, only the selected PRs need their descriptions read.
+    if github.gh:
+        owner, name = repo.split('/')
+        query = '''query($owner:String!, $name:String!, $cursor:String) {
+          repository(owner:$owner,name:$name) {
+            pullRequests(first:100,after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}) {
+              nodes { id number title html_url:url created_at:createdAt updated_at:updatedAt
+                      closed_at:closedAt merged_at:mergedAt draft:isDraft state user:author { login } }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }'''
+        rows = github.graph_pages(query, dict(owner=owner, name=name), ['repository', 'pullRequests'])
+    else:
+        rows = github.pages(repo, 'pulls', per_page=30, state='all', sort='updated', direction='desc')
+    # Updated ordering includes old PRs that were edited, closed or merged.
+    for row in rows:
         updated = parse(row['updated_at'])
         if updated < since:
             return
@@ -235,8 +250,10 @@ def pull_requests(github, repo, since, until):
             elif row['closed_at'] and parse(row['closed_at']) <= until:
                 state = 'closed'
             else:
-                state = row['state'] if updated <= until else 'unknown'
-            yield record(row['id'], date, row['html_url'], row['title'], row['body'], number=row['number'],
+                state = row['state'].lower() if updated <= until else 'unknown'
+            if not row['id']:
+                raise ValueError('Missing pull request ID')
+            yield record(row['id'], date, row['html_url'], row['title'], row.get('body'), number=row['number'],
                          author=(row.get('user') or {}).get('login'), activity=activity, state=state,
                          draft=row['draft'], created_at=row['created_at'], updated_at=row['updated_at'],
                          closed_at=row['closed_at'], merged_at=row['merged_at'])
@@ -355,28 +372,35 @@ def unavailable(url, message, *, disabled=False):
     return result
 
 
-def release_sample(github, repo, since, until, url):
-    result = sample(releases(github, repo, since, until), url)
+def hydrate_excerpts(github, result, query, field, *, nullable=False):
     if not github.gh or not result['items'] or result['status'] != 'ok':
         return result
-    # The history of large repositories contains thousands of long release notes.
-    # Count every publication but only fetch the bodies retained in the report.
-    query = '''query($ids:[ID!]!) {
-      nodes(ids:$ids) { ... on Release { id description } }
-    }'''
     ids = [item['id'] for item in result['items']]
     try:
         response = github.api('graphql', dict(query=query, variables=dict(ids=ids)))
         if response.get('errors'):
             raise RuntimeError(excerpt(str(response['errors'])))
-        notes = {row['id']: row['description'] for row in response['data']['nodes'] if row}
+        notes = {row['id']: row[field] for row in response['data']['nodes']
+                 if row and (isinstance(row[field], str) or nullable and row[field] is None)}
         if set(notes) != set(ids):
-            raise ValueError('GitHub did not return all selected releases')
+            raise ValueError('GitHub did not return all selected excerpts')
         for item in result['items']:
             item['excerpt'] = excerpt(notes[item['id']])
     except (OSError, IncompleteRead, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         result.update(status='error', error=excerpt(str(exc), 300))
     return result
+
+
+def release_sample(github, repo, since, until, url):
+    result = sample(releases(github, repo, since, until), url)
+    query = 'query($ids:[ID!]!) { nodes(ids:$ids) { ... on Release { id description } } }'
+    return hydrate_excerpts(github, result, query, 'description', nullable=True)
+
+
+def pull_request_sample(github, repo, since, until, url):
+    result = sample(pull_requests(github, repo, since, until), url)
+    query = 'query($ids:[ID!]!) { nodes(ids:$ids) { ... on PullRequest { id bodyText } } }'
+    return hydrate_excerpts(github, result, query, 'bodyText')
 
 
 def collect_repo(github, repo, since, until):
@@ -400,7 +424,7 @@ def collect_repo(github, repo, since, until):
     sources['commits'] = (sample(commits(github, repo, since, until, head_sha), urls['commits'])
                           if head_sha else unavailable(urls['commits'], result['metadata_error']))
     sources['issues'] = sample(issues(github, repo, since, until), urls['issues'])
-    sources['pull_requests'] = sample(pull_requests(github, repo, since, until), urls['pull_requests'])
+    sources['pull_requests'] = pull_request_sample(github, repo, since, until, urls['pull_requests'])
     sources.update(grouped_samples(repository_comments(github, repo, since, until),
                                   {key: urls[key] for key in ('issue_comments', 'pull_request_comments')}))
     sources.update(grouped_samples(repository_comments(github, repo, since, until, review=True),
