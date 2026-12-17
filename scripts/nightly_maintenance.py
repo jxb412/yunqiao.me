@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 
@@ -20,6 +21,12 @@ import nightly_upstreams
 SCRIPTS = Path(__file__).resolve().parent
 REPO = 'https://github.com/jxb412/yunqiao.me.git'
 CST = timezone(timedelta(hours=8))
+MAX_WINDOWS_PER_RUN = 4
+REVIEW_WINDOW = timedelta(hours=25)
+MERGE_TIMEOUT = 4200
+RELEASE_TIMEOUT = 4 * 3600
+# The scheduled task is stopped by Windows after 10 hours. Leave time to checkpoint and exit.
+RUN_BUDGET = 10 * 3600 - 15 * 60
 DEPLOY_KEYS = {'AURORA_SSH_HOST', 'AURORA_SSH_PORT', 'AURORA_SSH_USER',
                'AURORA_SSH_PASSWORD', 'AURORA_SSH_FINGERPRINT', 'AURORA_WEB_ROOT'}
 
@@ -139,11 +146,11 @@ def release_env(root):
     return {**os.environ, **settings}
 
 
-def cursor(root):
+def cursor(root, now=None):
     latest = read_json(root / 'cursor.json')
     if latest:
         return datetime.fromisoformat(latest['until'])
-    return datetime.now(timezone.utc) - timedelta(days=1)
+    return (now or datetime.now(timezone.utc)) - timedelta(days=1)
 
 
 def clear_finished_files(root, pending):
@@ -156,13 +163,25 @@ def clear_finished_files(root, pending):
         shutil.rmtree(release_dir, onexc=remove_readonly)
 
 
-def run(root, preview):
+def report_file(root, stamp, preview=False):
+    stem = stamp + ('-preview' if preview else '')
+    path = root / 'reports' / (stem + '.json')
+    suffix = 1
+    # Callers hold single_run. Two quick windows can start within the same second.
+    while path.exists():
+        suffix += 1
+        path = path.with_name(f'{stem}-{suffix}.json')
+    return path
+
+
+def run(root, preview, *, cutoff=None, deadline=None):
     started = datetime.now(timezone.utc)
     local = started.astimezone(CST)
     stamp = local.strftime('%Y%m%d-%H%M%S')
-    report_path = root / 'reports' / (stamp + ('-preview' if preview else '') + '.json')
+    cutoff = cutoff or started
+    report_path = report_file(root, stamp, preview)
     pending_path = root / 'pending.json'
-    report = {'started': started.isoformat(), 'mode': 'preview' if preview else 'scheduled'}
+    report = {'started': started.isoformat(), 'cutoff': cutoff.isoformat(), 'mode': 'preview' if preview else 'scheduled'}
 
     def record(status, **details):
         report.update(status=status, **details)
@@ -174,12 +193,12 @@ def run(root, preview):
         if pending and pending['phase'] == 'release':
             # A failed deployment may need retrying on another evening. Still
             # collect that night's feedback without marking it processed.
-            recent = nightly_upstreams.collect(max(started - timedelta(days=1), cursor(root)), started)
+            recent = nightly_upstreams.collect(max(cutoff - timedelta(days=1), cursor(root, cutoff)), cutoff)
             record('resuming_release', evidence=recent)
         if pending is None:
-            since = cursor(root)
+            since = cursor(root, cutoff)
             # Long offline periods are consumed in daily slices without jumping past unseen days.
-            until = min(started, since + timedelta(hours=25))
+            until = min(cutoff, since + REVIEW_WINDOW)
             evidence = nightly_upstreams.collect(since, until)
             report.update(window=[since.isoformat(), until.isoformat()], evidence=evidence)
             if not evidence['complete']:
@@ -226,10 +245,13 @@ def run(root, preview):
             raise ValueError('Pending checkout is unavailable or changed')
         report.update(version=pending['version'], sha=pending['sha'], branch=pending['branch'])
         if pending['phase'] == 'pull_request':
+            if deadline is not None and deadline - time.monotonic() < MERGE_TIMEOUT:
+                record('deferred_for_time', phase='pull_request')
+                return 2
             bundle = Path(pending['bundle'])
             result = json.loads(command([sys.executable, str(SCRIPTS / 'nightly_merge.py'), 'publish',
                                          '--branch', pending['branch'], '--title-file', str(bundle / 'title.txt'),
-                                         '--body-file', str(bundle / 'notes.md')], path, timeout=4200, allow_pending=True))
+                                         '--body-file', str(bundle / 'notes.md')], path, timeout=MERGE_TIMEOUT, allow_pending=True))
             report['pull_request'] = result
             outcomes = result.get('results', [])
             if not any(r.get('sha') == pending['sha'] and r['status'] == 'merged' for r in outcomes):
@@ -247,9 +269,12 @@ def run(root, preview):
                 return 2
             pending['phase'] = 'release'
             write_json(pending_path, pending)
+        if deadline is not None and deadline - time.monotonic() < RELEASE_TIMEOUT:
+            record('deferred_for_time', phase='release')
+            return 2
         result = command([sys.executable, str(SCRIPTS / 'nightly_release.py'), 'publish', '--sha',
                           pending['sha'], '--version', pending['version'], '--state-dir', str(root)],
-                         path, env=release_env(root), timeout=4 * 3600, allow_pending=True)
+                         path, env=release_env(root), timeout=RELEASE_TIMEOUT, allow_pending=True)
         outcome = json.loads(result.splitlines()[-1])
         if outcome.get('status') == 'failed':
             record('failed', release=outcome)
@@ -272,6 +297,41 @@ def run(root, preview):
         return 0
     except Exception as exc:
         record('failed', error=f'{type(exc).__name__}: {str(exc)[:600]}')
+        return 1
+
+
+def run_schedule(root, preview):
+    cutoff = datetime.now(timezone.utc)
+    if preview:
+        return run(root, True, cutoff=cutoff)
+    deadline = time.monotonic() + RUN_BUDGET
+    pending = root / 'pending.json'
+    try:
+        for index in range(MAX_WINDOWS_PER_RUN):
+            previous = cursor(root, cutoff)
+            saved = read_json(pending)
+            if saved is None and previous >= cutoff:
+                break
+            expected = datetime.fromisoformat(saved['until']) if saved is not None else min(cutoff, previous + REVIEW_WINDOW)
+            if not previous <= expected <= cutoff:
+                raise RuntimeError('Pending candidate is outside the current review window')
+            if index and deadline - time.monotonic() < MERGE_TIMEOUT + RELEASE_TIMEOUT:
+                print('Remaining upstream windows deferred to the next scheduled run (time budget).', flush=True)
+                break
+            result = run(root, False, cutoff=cutoff, deadline=deadline)
+            if result:
+                return result
+            after = cursor(root, cutoff)
+            # A crash after saving the cursor may leave only the pending cleanup to replay.
+            if pending.exists() or after != expected:
+                raise RuntimeError('Completed window did not clear its pending state and checkpoint the reviewed cutoff')
+        return 0
+    except Exception as exc:
+        stamp = cutoff.astimezone(CST).strftime('%Y%m%d-%H%M%S')
+        path = report_file(root, stamp)
+        write_json(path, dict(mode='scheduled', started=cutoff.isoformat(), status='failed',
+                              error=f'{type(exc).__name__}: {str(exc)[:600]}'))
+        print(f'failed | {path}', flush=True)
         return 1
 
 
@@ -310,7 +370,7 @@ def main():
             write_json(root / 'runtime-check.json', {'status': 'ok', 'time': datetime.now(timezone.utc).isoformat(),
                        'git': True, 'github': True, 'official_mirror': True, 'ssh_library': paramiko.__version__})
             return 0
-        return run(root, args.preview)
+        return run_schedule(root, args.preview)
 
 
 if __name__ == '__main__':

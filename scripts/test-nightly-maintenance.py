@@ -64,6 +64,110 @@ class MaintenanceTests(unittest.TestCase):
         self.assertGreater(until, START)
         self.assertEqual(runner.read_json(self.cursor_path), {'until': until.isoformat()})
 
+    def fixed_trigger(self, hours):
+        cutoff = START + timedelta(hours=hours)
+        clock = self.enterContext(patch.object(runner, 'datetime', wraps=datetime))
+        clock.now.return_value = cutoff
+        return cutoff
+
+    def test_schedule_catches_up_three_days_in_contiguous_separate_reports(self):
+        cutoff = self.fixed_trigger(72)
+        self.collect.return_value = evidence(0)
+        self.assertEqual(runner.run_schedule(self.root, False), 0)
+        limits = [START + timedelta(hours=h) for h in (0, 25, 50, 72)]
+        self.assertEqual([c.args for c in self.collect.call_args_list], list(zip(limits, limits[1:])))
+        self.assertEqual(runner.read_json(self.cursor_path)['until'], cutoff.isoformat())
+        reports = [runner.read_json(p) for p in (self.root / 'reports').glob('*.json')]
+        self.assertEqual(len(reports), 3)
+        self.assertTrue(all(r['cutoff'] == cutoff.isoformat() and r['status'] == 'no_activity' for r in reports))
+        self.assertEqual({r['window'][1] for r in reports}, {value.isoformat() for value in limits[1:]})
+
+    def test_schedule_four_window_limit_leaves_rest_for_next_trigger(self):
+        self.fixed_trigger(130)
+        self.collect.return_value = evidence(0)
+        self.assertEqual(runner.run_schedule(self.root, False), 0)
+        self.assertEqual(self.collect.call_count, 4)
+        self.assertEqual(runner.cursor(self.root), START + timedelta(hours=100))
+
+    def test_schedule_stops_at_incomplete_second_window(self):
+        self.fixed_trigger(72)
+        self.collect.side_effect = [evidence(0), evidence(complete=False)]
+        self.assertEqual(runner.run_schedule(self.root, False), 1)
+        self.assertEqual(runner.cursor(self.root), START + timedelta(hours=25))
+        self.assertEqual(self.collect.call_count, 2)
+        self.assertFalse(self.pending_path.exists())
+
+    def test_schedule_continues_after_completed_publication(self):
+        cutoff = self.fixed_trigger(72)
+        pending = self.pending()
+        runner.write_json(self.pending_path, dict(pending, phase='release'))
+        self.collect.return_value = evidence(0)
+        self.command.return_value = json.dumps({'status': 'published'})
+        self.assertEqual(runner.run_schedule(self.root, False), 0)
+        self.command.assert_called_once()
+        self.assertFalse(self.pending_path.exists())
+        self.assertEqual(runner.cursor(self.root), cutoff)
+        # The pending run collects recent feedback only; the next run reviews from the actual release checkpoint.
+        self.assertEqual(self.collect.call_args_list[1].args[0], datetime.fromisoformat(pending['until']))
+
+    def test_schedule_stops_on_needs_review_even_when_cursor_advanced(self):
+        self.fixed_trigger(72)
+        pending = self.pending()
+        self.command.return_value = json.dumps({'results': [
+            {'sha': SHA, 'status': 'pending', 'detail': 'PR checks finished with failure'}]})
+        self.assertEqual(runner.run_schedule(self.root, False), 2)
+        self.assertEqual(runner.read_json(self.cursor_path)['until'], pending['until'])
+        self.collect.assert_not_called()
+        self.assertFalse(self.pending_path.exists())
+
+    def test_schedule_rejects_success_without_a_checkpoint(self):
+        self.fixed_trigger(72)
+        with patch.object(runner, 'run', return_value=0) as window:
+            self.assertEqual(runner.run_schedule(self.root, False), 1)
+            window.assert_called_once()
+        self.assertEqual(self.report()['status'], 'failed')
+        self.assertEqual(runner.read_json(self.cursor_path), self.initial_cursor)
+
+    def test_schedule_refuses_to_rewind_cursor_to_stale_pending(self):
+        self.fixed_trigger(72)
+        pending = self.pending()
+        newer = {'until': (START + timedelta(hours=12)).isoformat()}
+        runner.write_json(self.cursor_path, newer)
+        self.assertEqual(runner.run_schedule(self.root, False), 1)
+        self.assertEqual(runner.read_json(self.pending_path), pending)
+        self.assertEqual(runner.read_json(self.cursor_path), newer)
+        self.command.assert_not_called()
+
+    def test_schedule_defers_next_window_without_enough_time_for_another_candidate(self):
+        self.fixed_trigger(72)
+        self.collect.return_value = evidence(0)
+        elapsed = runner.RUN_BUDGET - runner.MERGE_TIMEOUT - runner.RELEASE_TIMEOUT + 1
+        with patch.object(runner.time, 'monotonic', side_effect=[0, elapsed]):
+            self.assertEqual(runner.run_schedule(self.root, False), 0)
+        self.collect.assert_called_once()
+        self.assertEqual(runner.cursor(self.root), START + timedelta(hours=25))
+
+    def test_schedule_checkpoints_merged_candidate_when_release_would_overrun(self):
+        self.fixed_trigger(72)
+        pending = self.pending()
+        self.command.return_value = json.dumps({'results': [{'status': 'merged', 'sha': SHA}]})
+        with patch.object(runner.time, 'monotonic', side_effect=[0, 1, runner.RUN_BUDGET - runner.RELEASE_TIMEOUT + 1]):
+            self.assertEqual(runner.run_schedule(self.root, False), 2)
+        self.command.assert_called_once()
+        self.env.assert_not_called()
+        self.assertEqual(runner.read_json(self.pending_path), dict(pending, phase='release'))
+        self.assertEqual(runner.read_json(self.cursor_path), self.initial_cursor)
+        self.assertEqual(self.report()['status'], 'deferred_for_time')
+
+    def test_schedule_preview_is_single_window_without_side_effects(self):
+        self.fixed_trigger(72)
+        self.collect.return_value = evidence(0)
+        pending = self.pending()
+        self.assertEqual(runner.run_schedule(self.root, True), 0)
+        self.collect.assert_called_once()
+        self.assertEqual(runner.read_json(self.pending_path), pending)
+        self.assertEqual(runner.read_json(self.cursor_path), self.initial_cursor)
+
     def test_preview_finds_edits_without_advancing_cursor_or_touching_pending(self):
         saved_pending = self.pending()
         self.git.return_value = ''
