@@ -37,6 +37,23 @@ export function cliCandidates(command: string, ctx: ClientPathContext): string[]
       folders.push('/opt/homebrew/bin', '/usr/local/bin');
     }
   }
+  // A GUI launch may not inherit pnpm setup's PATH. Older pnpm versions
+  // put CLI shims directly in the data directory, newer versions in its bin/.
+  const absoluteSetting = (name: string): string | undefined => {
+    const value = !ctx.isolated && environmentValue(ctx, name);
+    if (!value || !paths.isAbsolute(value)) return undefined;
+    // On Windows a single leading slash is relative to the current drive.
+    if (ctx.platform === 'win32' && paths.parse(value).root.length === 1) return undefined;
+    return value;
+  };
+  const pnpmHome = absoluteSetting('PNPM_HOME');
+  const xdgData = absoluteSetting('XDG_DATA_HOME');
+  const localData = ctx.platform === 'win32'
+    ? absoluteSetting('LOCALAPPDATA') || paths.join(ctx.home, 'AppData', 'Local')
+    : paths.join(ctx.home, ctx.platform === 'darwin' ? 'Library' : '.local/share');
+  for (const root of [pnpmHome, xdgData && paths.join(xdgData, 'pnpm'), paths.join(localData, 'pnpm')]) {
+    if (root) folders.push(paths.join(root, 'bin'), root);
+  }
   // npm also installs an extensionless POSIX shim on Windows. The native
   // launcher can use the sibling .cmd file or a binary later on PATH.
   const extensions = ctx.platform === 'win32' ? ['.exe', '.cmd', '.bat'] : [''];

@@ -72,10 +72,11 @@ const upstream = http.createServer(async (req, res) => {
     return;
   }
   if (body.model === 'tool-history') {
-    const calls = body.messages.find(message => message.tool_calls)?.tool_calls || [];
-    const outputs = body.messages.filter(message => message.role === 'tool');
+    const callIndex = body.messages.findIndex(message => message.tool_calls);
+    const calls = body.messages[callIndex]?.tool_calls || [];
+    const outputs = body.messages.slice(callIndex + 1, callIndex + 1 + calls.length);
     const byId = new Map(outputs.map(output => [output.tool_call_id, output.content]));
-    if (calls.length !== 2 || outputs.length !== 2 || byId.size !== 2 ||
+    if (calls.length !== 2 || outputs.length !== 2 || outputs.some(m => m.role !== 'tool') || byId.size !== 2 ||
         !calls.every(call => byId.get(call.id) === call.function.name)) {
       res.writeHead(400, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: { message: 'Tool results must match their corresponding tool call IDs' } }));
@@ -199,7 +200,9 @@ try {
     ['/v1/responses', { input: [
       { type: 'function_call', call_id: 'exec_command:51', name: 'first', arguments: '{}' },
       { type: 'function_call', call_id: 'call_existing', name: 'second', arguments: '{}' },
+      { role: 'user', content: 'First follow-up' },
       { type: 'function_call_output', call_id: 'call_existing', output: 'second' },
+      { role: 'user', content: 'Second follow-up' },
       { type: 'function_call_output', call_id: 'exec_command:51', output: 'first' },
     ] }],
     ['/v1/messages', { max_tokens: 64, messages: [
@@ -220,9 +223,36 @@ try {
       assert.equal(response.status, 200, reply);
       const calls = requests.at(-1).body.messages[0].tool_calls;
       assert(calls.every(call => call.id.startsWith('call_')));
-      if (endpoint === '/v1/responses') assert.equal(calls[1].id, 'call_existing');
+      if (endpoint === '/v1/responses') {
+        assert.equal(calls[1].id, 'call_existing');
+        const messages = requests.at(-1).body.messages;
+        assert.deepEqual(messages.map(m => m.role), ['assistant', 'tool', 'tool', 'user', 'user']);
+        assert.deepEqual(messages.slice(1).map(m => m.content), ['second', 'first', 'First follow-up', 'Second follow-up']);
+      }
     });
   }
+  check('Responses to Chat leaves incomplete, duplicate and cross-turn results in place', () => {
+    const tool = id => ({ type: 'function_call', call_id: id, name: 'lookup', arguments: '{}' });
+    const result = id => ({ type: 'function_call_output', call_id: id, output: id });
+    const user = { role: 'user', content: 'follow-up' };
+    const assistant = { role: 'assistant', content: 'next turn' };
+    for (const [input, roles] of [
+      [[tool('call_a'), tool('call_b'), user, result('call_b')], ['assistant', 'user', 'tool']],
+      [[tool('call_a'), user, result('call_a'), result('call_a')], ['assistant', 'user', 'tool', 'tool']],
+      [[tool('call_a'), tool('call_a'), user, result('call_a'), result('call_a')], ['assistant', 'user', 'tool', 'tool']],
+      [[tool('call_a'), user, result('call_unrelated')], ['assistant', 'user', 'tool']],
+      [[tool('call_a'), user, assistant, result('call_a')], ['assistant', 'user', 'assistant', 'tool']],
+      [[tool('vendor:1'), user, assistant, result('vendor:1')], ['assistant', 'user', 'assistant', 'tool']],
+      [[tool('call_a'), user, result('call_a'), tool('call_a'), user, result('call_a')], ['assistant', 'tool', 'user', 'assistant', 'tool', 'user']],
+    ]) {
+      const ir = parseClientRequest('openai-responses', { model: 'test', input });
+      const target = { format: 'openai-chat', baseUrl: 'https://example.com', apiKey: '', model: 'test' };
+      const encoded = JSON.parse(buildUpstreamHttp(ir, target, 'openai-responses').body).messages;
+      assert.deepEqual(encoded.map(m => m.role), roles);
+      assert.deepEqual(encoded.filter(m => m.role === 'tool').map(m => m.tool_call_id),
+        input.filter(item => item.type === 'function_call_output').map(item => item.call_id));
+    }
+  });
   const router = new Router(store);
   check('cooling keys are not used again', () => assert.ok(router.resolveModel(`${provider.id}/test-model`).candidates.every((c) => c.key.id !== 'bad')));
   store.saveProvider({ id: provider.id, enabled: false });

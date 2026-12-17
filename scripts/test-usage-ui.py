@@ -146,6 +146,7 @@ window.usageRoot.render(<Usage state={{}}/>);"""
               window.aurora={
                 invoke:async(action,payload)=>{
                   if(action==='usage.summary') return await new Promise(resolve=>window.pending.push({days:payload.days,resolve}));
+                  if(action==='usage.yesterday') return {summary:window.summaryFixture(23),recent:[]};
                   if(action==='usage.recent') return [{ts:new Date().toISOString(),requestId:'failed',status:0,agent:'test',model:'test-model',requestModel:'test-model',providerName:'test-provider',inputTokens:0,outputTokens:0,cacheRead:0,cacheWrite:0,latencyMs:0,cost:0}];
                   if(action==='usage.live'){window.liveCalls++;if(window.liveFailure)throw new Error('实时读取失败');return structuredClone(window.liveFixture);}
                   throw new Error('Unexpected action '+action);
@@ -182,6 +183,15 @@ window.usageRoot.render(<Usage state={{}}/>);"""
             expect(page.locator('td .chip.bad')).to_have_text('ERR')
             print('PASS Transport failures use an error state in request logs', flush=True)
 
+            page.get_by_role('button', name='昨天', exact=True).click()
+            expect(stats).to_contain_text('调用次数23')
+            expect(page.get_by_text('昨天没有请求记录', exact=True)).to_be_visible()
+            expect(page.get_by_role('button', name='请求日志 (0)', exact=True)).to_be_visible()
+            expect(page.get_by_text('实时请求', exact=True)).to_have_count(0)
+            print('PASS Yesterday shows its own totals and replaces the previous recent requests', flush=True)
+            page.get_by_role('button', name='7 天', exact=True).click()
+            page.evaluate('window.pending.at(-1).resolve(window.summaryFixture(7))')
+
             before = page.evaluate('window.liveCalls')
             page.evaluate('window.hiddenFixture=true')
             page.wait_for_timeout(1700)
@@ -196,7 +206,7 @@ window.usageRoot.render(<Usage state={{}}/>);"""
             page.close()
             test_external_cleanup(browser, bundle)
             browser.close()
-            print('8 usage-page browser checks passed.', flush=True)
+            print('9 usage-page browser checks passed.', flush=True)
 
 
 if __name__ == '__main__':

@@ -243,6 +243,48 @@ try {
     fs.writeFileSync(file, '{"id":1}\n' + 'x'.repeat(3 * 1024 * 1024) + '\n{"id":2}\n');
     assert.deepEqual(new JsonLines(file).read(10), [{ id: 1 }, { id: 2 }]);
   });
+  await check('Yesterday uses local calendar boundaries and one snapshot for totals, charts and recent requests', async () => {
+    const originalZone = process.env.TZ;
+    try {
+      for (const [zone, year, month, date, expectedHours] of [
+        ['America/New_York', 2026, 2, 8, 23],
+        ['America/New_York', 2026, 10, 1, 25],
+        ['Asia/Shanghai', 2026, 11, 16, 24],
+      ]) {
+        process.env.TZ = zone;
+        const start = new Date(year, month, date), end = new Date(year, month, date + 1);
+        assert.equal((end - start) / 3600000, expectedHours);
+        const store = fresh(), read = store.readYesterdayUsage.bind(store);
+        store.readYesterdayUsage = () => read(end);
+        const deps = { store, dataDir: store.dir };
+        const noUsage = await runAction(deps, 'usage.yesterday');
+        assert.deepEqual(noUsage.summary.byDay, []);
+        assert.deepEqual(noUsage.recent, []);
+        const event = { agent: 'fixture', providerId: 'p', providerName: 'P', model: 'm',
+          status: 200, inputTokens: 10, outputTokens: 2, cacheRead: 0, cacheWrite: 0, cost: 1, latencyMs: 0, attempts: 1 };
+        function append(time, id, storageDate) {
+          const file = path.join(store.usageDirPath(), storageDate + '.jsonl');
+          new JsonLines(file).append({ ...event, requestId: id, ts: new Date(time).toISOString() });
+        }
+        append(start.getTime() - 1, 'before', dayKey(start));
+        for (let i = 0; i < 200; i++) append(start.getTime() + i, String(i), dayKey(start));
+        // The record can land in a different daily file if the machine changed zones.
+        append(end.getTime() - 1, 'last', dayKey(end));
+        append(end.getTime(), 'today', dayKey(end));
+        const { summary, recent } = await runAction(deps, 'usage.yesterday');
+        assert.equal(summary.totals.calls, 201);
+        assert.equal(summary.totals.cost, 201);
+        assert.deepEqual(summary.byDay.map(row => [row.day, row.calls]), [[dayKey(start), 201]]);
+        assert.equal(summary.byProvider[0].calls, 201);
+        assert.equal(summary.byModel[0].calls, 201);
+        assert.equal(summary.byAgent[0].calls, 201);
+        assert.deepEqual(recent.map(row => row.requestId), ['last', ...Array.from({ length: 199 }, (_, i) => String(199 - i))]);
+      }
+    } finally {
+      if (originalZone === undefined) delete process.env.TZ;
+      else process.env.TZ = originalZone;
+    }
+  });
   await check('Unknown prices are distinguished from explicitly free models and excluded from known-price totals', () => {
     const store = fresh(), p = provider(store), router = new Router(store);
     assert.equal(router.costKnown(p, p.models[0]), false);

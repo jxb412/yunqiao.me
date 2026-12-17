@@ -364,7 +364,7 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
   return { ok: false, models: deps.store.getProvider(p.id)?.models || [], message: '这家供应商没有公开的模型列表接口，请手动添加模型' };
 }
 
-export function summarizeUsage(records: UsageRecord[]) {
+export function summarizeUsage(records: UsageRecord[], singleDay?: string) {
   const byDay = new Map<string, { cost: number; tokens: number; calls: number; unpricedCalls: number }>();
   const byProvider = new Map<string, { cost: number; tokens: number; calls: number; unpricedCalls: number; name: string }>();
   const byModel = new Map<string, { cost: number; tokens: number; calls: number; unpricedCalls: number }>();
@@ -381,7 +381,7 @@ export function summarizeUsage(records: UsageRecord[]) {
     unpricedCalls = 0;
 
   for (const r of records) {
-    const day = r.ts.slice(0, 10);
+    const day = singleDay ?? r.ts.slice(0, 10);
     const tokens = r.inputTokens + r.outputTokens;
     totalIn += r.inputTokens;
     totalOut += r.outputTokens;
@@ -901,6 +901,13 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
       return activeRequests(store);
     case 'usage.summary':
       return summarizeUsage(store.readUsage(payload?.days ?? 14));
+    case 'usage.yesterday': {
+      const { day, records } = store.readYesterdayUsage();
+      return {
+        summary: summarizeUsage(records, day),
+        recent: records.sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 200),
+      };
+    }
 
     case 'sessions.scan':
       return scanSessionsAsync();

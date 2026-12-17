@@ -6,7 +6,7 @@ import { UsageRecord, UsageSummary, call, fmtCost, fmtNum, fmtTime } from '../li
 export default function Usage({ state }: PageProps) {
   const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [recent, setRecent] = useState<UsageRecord[]>([]);
-  const [days, setDays] = useState(14);
+  const [range, setRange] = useState<number | 'yesterday'>(14);
   const [tab, setTab] = useState<'overview' | 'requests'>('overview');
   const [live, setLive] = useState<any[]>([]);
   const [summaryError, setSummaryError] = useState('');
@@ -19,7 +19,20 @@ export default function Usage({ state }: PageProps) {
     if (summaryFlight.current) return summaryFlight.current;
     const sequence = ++loadSequence.current;
     const flight = (async () => {
-      const [sum, requests] = await Promise.allSettled([call<UsageSummary>('usage.summary', { days }), call<UsageRecord[]>('usage.recent')]);
+      if (range === 'yesterday') {
+        try {
+          const result = await call<{ summary: UsageSummary; recent: UsageRecord[] }>('usage.yesterday');
+          if (sequence === loadSequence.current) {
+            setSummary(result.summary);
+            setRecent(result.recent);
+            setSummaryError('');
+          }
+        } catch (error: any) {
+          if (sequence === loadSequence.current) setSummaryError(`昨日用量读取失败：${error.message || error}`);
+        }
+        return;
+      }
+      const [sum, requests] = await Promise.allSettled([call<UsageSummary>('usage.summary', { days: range }), call<UsageRecord[]>('usage.recent')]);
       if (!mounted.current || sequence !== loadSequence.current) return;
       if (sum.status === 'fulfilled') setSummary(sum.value);
       if (requests.status === 'fulfilled') setRecent(requests.value);
@@ -27,22 +40,25 @@ export default function Usage({ state }: PageProps) {
     })().finally(() => { if (summaryFlight.current === flight) summaryFlight.current = null; });
     summaryFlight.current = flight;
     return flight;
-  }, [days]);
+  }, [range]);
 
   useEffect(() => {
     mounted.current = true;
     setSummary(null);
+    setRecent([]);
+    setSummaryError('');
+    setLiveError('');
     void load();
     let alive = true, fetching = false;
-    const poll = async () => { if (fetching || document.hidden) return; fetching = true; try { const r = await call<any[]>('usage.live'); if (alive) { setLive(r); setLiveError(''); } } catch (e: any) { if (alive) setLiveError(e.message); } finally { fetching = false; } };
+    const poll = async () => { if (range === 'yesterday' || fetching || document.hidden) return; fetching = true; try { const r = await call<any[]>('usage.live'); if (alive) { setLive(r); setLiveError(''); } } catch (e: any) { if (alive) setLiveError(e.message); } finally { fetching = false; } };
     void poll();
-    const liveTimer = setInterval(poll, 1500);
+    const liveTimer = range === 'yesterday' ? undefined : setInterval(poll, 1500);
     const refreshVisible = () => { if (!document.hidden) { void load(); void poll(); } };
     const summaryTimer = setInterval(() => { if (!document.hidden) void load(); }, 8000);
     const off = window.aurora?.onUsage(() => { if (!document.hidden) void load(); });
     document.addEventListener('visibilitychange', refreshVisible);
     return () => { alive = false; mounted.current = false; loadSequence.current++; summaryFlight.current = null; off?.(); clearInterval(liveTimer); clearInterval(summaryTimer); document.removeEventListener('visibilitychange', refreshVisible); };
-  }, [load]);
+  }, [load, range]);
 
   const maxCost = Math.max(0.01, ...(summary?.byDay ?? []).map((d) => d.cost));
 
@@ -55,9 +71,9 @@ export default function Usage({ state }: PageProps) {
         </div>
         <div className="actions">
           <div className="seg">
-            {[7, 14, 30].map((d) => (
-              <button key={d} className={days === d ? 'on' : ''} onClick={() => setDays(d)}>
-                {d} 天
+            {(['yesterday', 7, 14, 30] as const).map((value) => (
+              <button key={value} className={range === value ? 'on' : ''} aria-pressed={range === value} onClick={() => setRange(value)}>
+                {value === 'yesterday' ? '昨天' : `${value} 天`}
               </button>
             ))}
           </div>
@@ -68,8 +84,10 @@ export default function Usage({ state }: PageProps) {
       </div>
 
       {(summaryError || liveError) && <div className="notice warning" role="alert">{[summaryError, liveError].filter(Boolean).join('；')}</div>}
+      {range !== 'yesterday' && (
       <div className="card" style={{ marginBottom: 16 }}><div className="card-title"><span className={`dot ${live.length ? 'on' : 'off'}`} />实时请求<span className="sub">每 1.5 秒更新 · {live.length} 个进行中</span></div>{!live.length ? <p className="hint">等待下一次对话。请求完成后会自动计入统计和日志。</p> : <div className="list">{live.map(r => <div className="list-row" key={r.id}><div className="grow"><b>{r.model}</b><p className="hint">{r.agent} · {r.providerName || '等待路由'} · {r.phase === 'streaming' ? '生成中' : r.phase === 'retrying' ? '正在重试' : '连接中'} · {Math.max(0, Math.round((Date.now() - r.startedAtMs) / 1000))} 秒{r.threadId ? ` · 会话 ${r.threadId.slice(0, 12)}` : ''}</p></div><div className="tag-list"><span className="chip">输入 {r.inputTokens == null ? '待返回' : fmtNum(r.inputTokens)}</span><span className="chip">输出 {r.outputTokens == null ? r.estimatedOutputTokens == null ? '待返回' : `约 ${fmtNum(r.estimatedOutputTokens)}` : fmtNum(r.outputTokens)}</span><span className="chip">缓存读 {r.cacheRead == null ? '未提供' : fmtNum(r.cacheRead)}</span><span className="chip">缓存写 {r.cacheWrite == null ? '未提供' : fmtNum(r.cacheWrite)}</span></div></div>)}</div>}</div>
 
+      )}
       <div className="grid cols-4" style={{ marginBottom: 14 }}>
         <div className="card">
           <Stat k="已知价格估算" v={summary ? fmtCost(summary.totals.cost) : '—'} />
@@ -101,7 +119,7 @@ export default function Usage({ state }: PageProps) {
         <div className="grid cols-2">
           <div className="card">
             <div className="card-title">
-              每日已知价格估算 <span className="sub">美元</span>
+              每日已知价格估算 <span className="sub">{range === 'yesterday' ? '本地日期 · 美元' : '美元'}</span>
             </div>
             <div className="bars">
               {(summary?.byDay ?? []).map((d) => (
@@ -163,7 +181,7 @@ export default function Usage({ state }: PageProps) {
       ) : (
         <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
           {recent.length === 0 ? (
-            <Empty icon="📊" title="还没有请求" hint="接入一个客户端，随便发一句话，这里就会出现记录。" />
+            <Empty icon="📊" title={range === 'yesterday' ? '昨天没有请求记录' : '还没有请求'} hint={range === 'yesterday' ? '按运行云桥的电脑的本地日期统计。' : '接入一个客户端，随便发一句话，这里就会出现记录。'} />
           ) : (
             <table className="tbl">
               <thead>
