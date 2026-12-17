@@ -476,6 +476,26 @@ export class AuroraStore {
     return out;
   }
 
+  readYesterdayUsage(now = new Date()) {
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const start = yesterday.getTime(), end = today.getTime();
+    // Daily filenames use the local zone at write time. Also cover profiles moved
+    // between time zones (UTC-12 through UTC+14), then select by the record instant.
+    const first = new Date(start - 12 * 3600000);
+    first.setUTCHours(0, 0, 0, 0);
+    const records: UsageRecord[] = [];
+    for (let time = first.getTime(); time < end + 14 * 3600000; time += 86400000) {
+      const file = path.join(this.usageDir, new Date(time).toISOString().slice(0, 10) + '.jsonl');
+      if (!fs.existsSync(file)) continue;
+      for (const record of new JsonLines(file).read(0, validUsageRecord)) {
+        const instant = Date.parse(record.ts);
+        if (instant >= start && instant < end) records.push(record);
+      }
+    }
+    return { day: dayKey(yesterday), records };
+  }
+
   recentRequests(limit = 200): UsageRecord[] {
     const maximum = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 200)));
     const out: UsageRecord[] = [];

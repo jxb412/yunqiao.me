@@ -148,8 +148,35 @@ try {
     assert(candidates.includes('E:\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Claude.lnk'));
     assert(!api.cliCandidates('gemini', { ...ctx, platform: 'darwin', home: '/Users/fixture', isolated: true, environment: { Path: '/mixed-case' } }).includes('/mixed-case/gemini'));
   });
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    check(`${platform}: pnpm custom, XDG and platform roots support both shim layouts`, () => {
+      const windows = platform === 'win32', paths = windows ? path.win32 : path.posix;
+      const home = windows ? 'C:\\Users\\Test' : '/home/test';
+      const bin = windows ? 'D:\\custom tools' : '/custom tools';
+      const xdg = paths.join(home, 'xdg'), local = paths.join(home, 'redirected local');
+      const fallback = windows ? paths.join(home, 'AppData', 'Local', 'pnpm') :
+        paths.join(home, platform === 'darwin' ? 'Library' : '.local/share', 'pnpm');
+      const env = { PATH: paths.join(home, 'commands'), [windows ? 'Pnpm_Home' : 'PNPM_HOME']: bin, XDG_DATA_HOME: xdg, LOCALAPPDATA: local };
+      const name = windows ? 'codex.cmd' : 'codex';
+      const detect = (environment, isolated = false) => api.cliCandidates('codex', { platform, home, environment, isolated });
+      const candidates = detect(env);
+      for (const root of [bin, paths.join(xdg, 'pnpm'), windows ? paths.join(local, 'pnpm') : fallback]) {
+        for (const prefix of [root, paths.join(root, 'bin')]) {
+          assert(candidates.includes(paths.join(prefix, name)), prefix);
+          assert(candidates.indexOf(paths.join(env.PATH, name)) < candidates.indexOf(paths.join(prefix, name)));
+        }
+      }
+      for (const candidates of [detect({ PNPM_HOME: windows ? '\\current-drive' : 'relative', XDG_DATA_HOME: 'relative' }), detect(env, true)]) {
+        assert(candidates.includes(paths.join(fallback, name)));
+        assert(candidates.includes(paths.join(fallback, 'bin', name)));
+        for (const outside of [bin, xdg, local, 'current-drive', 'relative']) assert(!candidates.some(file => file.includes(outside)));
+      }
+    });
+  }
   check('PATH ignores empty/relative entries and deduplicates Windows directories case-insensitively', () => {
-    assert.deepEqual(api.cliCandidates('codex', { platform: 'win32', home: 'C:\\Users\\a', environment: { PATH: ';.;relative;"C:\\Tools";c:\\tools;' } }), ['C:\\Tools\\codex.exe', 'C:\\Tools\\codex.cmd', 'C:\\Tools\\codex.bat']);
+    const win = api.cliCandidates('codex', { platform: 'win32', home: 'C:\\Users\\a', environment: { PATH: ';.;relative;"C:\\Tools";c:\\tools;', PNPM_HOME: 'c:\\tools' } });
+    assert.deepEqual(win.filter(file => path.win32.dirname(file).toLowerCase() === 'c:\\tools'), ['C:\\Tools\\codex.exe', 'C:\\Tools\\codex.cmd', 'C:\\Tools\\codex.bat']);
+    assert(win.every(file => path.win32.isAbsolute(file)));
     const candidates = api.cliCandidates('codex', { platform: 'darwin', home: '/Users/a', isolated: true, environment: { PATH: ':.:relative:/custom/bin:/custom/bin:' } });
     assert.equal(candidates.filter(value => value === '/custom/bin/codex').length, 1);
     assert(candidates.every(value => value.startsWith('/')));
@@ -182,6 +209,16 @@ try {
   process.env.CLAUDE_CONFIG_DIR = path.join(scratch, 'foreign-claude');
   process.env.LOCALAPPDATA = path.join(scratch, 'foreign-local');
   process.env.APPDATA = path.join(scratch, 'foreign-roaming');
+  check(`native ${process.platform}: OpenCode is detected from a pnpm global shim with no PATH entry`, () => {
+    const root = process.platform === 'win32' ? path.join(scratch, 'AppData', 'Local', 'pnpm') :
+      path.join(scratch, process.platform === 'darwin' ? 'Library' : '.local/share', 'pnpm');
+    const command = path.join(root, 'bin', process.platform === 'win32' ? 'opencode.cmd' : 'opencode');
+    const adapter = api.getAdapter('opencode');
+    assert.equal(adapter.detect().installed, false);
+    fs.mkdirSync(path.dirname(command), { recursive: true });
+    fs.writeFileSync(command, process.platform === 'win32' ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    assert.equal(adapter.detect().command, command);
+  });
   if (process.platform === 'win32') {
     check('a Git Bash shim left on PATH cannot hide a runnable Windows CLI in the next folder', () => {
       const first = path.join(scratch, 'old npm'), second = path.join(scratch, 'new npm');

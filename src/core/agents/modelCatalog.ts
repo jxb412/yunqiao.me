@@ -108,12 +108,17 @@ export function buildGatewayModelCatalog(provider: Provider, templates: readonly
     const window = isValidContextWindow(context) ? context : template.context_window;
     if (!isValidContextWindow(window)) { incomplete = true; return []; }
     const thinkingDisabled = model.capabilities?.thinking === false || model.thinkingField === 'none';
-    return [{ ...structuredClone(template), slug, display_name: model.displayName || model.id, description: `${provider.name} / ${model.id}`,
+    const metadata = structuredClone(template);
+    if (typeof model.capabilities?.vision === 'boolean') {
+      const inputs = new Set<string>(metadata.input_modalities ?? ['text']);
+      if (model.capabilities.vision) inputs.add('image');
+      else inputs.delete('image');
+      metadata.input_modalities = [...inputs];
+    }
+    return [{ ...metadata, slug, display_name: model.displayName || model.id, description: `${provider.name} / ${model.id}`,
       priority: seen.size, visibility: 'list', supported_in_api: true,
       ...(thinkingDisabled ? { default_reasoning_level: null, supported_reasoning_levels: [] } : {}),
       additional_speed_tiers: [], service_tiers: [], availability_nux: null, upgrade: null,
-      ...(model.capabilities?.vision === true ? { input_modalities: ['text', 'image'] }
-        : model.capabilities?.vision === false ? { input_modalities: ['text'] } : {}),
       context_window: window, max_context_window: window,
       effective_context_window_percent: 95, auto_compact_token_limit: defaultAutoCompactTokenLimit(window),
       prefer_websockets: false }];

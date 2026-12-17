@@ -165,6 +165,28 @@ function chatImagePart(image: Extract<Block, { type: 'image' }>) {
   return { type: 'image_url', image_url: { url: image.source === 'url' ? image.data : `data:${image.mediaType};base64,${image.data}` } };
 }
 
+function alignChatToolResults(messages: any[]): void {
+  for (let i = 0; i < messages.length; i++) {
+    const calls = messages[i].tool_calls;
+    if (!calls?.length) continue;
+    const start = i + 1;
+    const replies = [], users = [];
+    while (i + 1 < messages.length && messages[i + 1].role !== 'assistant') {
+      const message = messages[++i];
+      if (message.role === 'tool') replies.push(message);
+      else users.push(message);
+    }
+    // A Codex goal update can arrive before the last parallel tool result.
+    // Only reorder a complete one-to-one match within the same assistant turn.
+    if (!users.length || replies.length !== calls.length) continue;
+    const pending = new Set(calls.map((call: { id: string }) => call.id));
+    if (pending.size !== calls.length || !replies.every(reply => pending.delete(reply.tool_call_id))) continue;
+    let index = start;
+    for (const reply of replies) messages[index++] = reply;
+    for (const user of users) messages[index++] = user;
+  }
+}
+
 export function encodeOpenAIChatRequest(ir: IRRequest, opt: ChatEncodeOptions): any {
   const messages: any[] = [];
   const translatedCallIds = new Map<string, string>();
@@ -178,6 +200,7 @@ export function encodeOpenAIChatRequest(ir: IRRequest, opt: ChatEncodeOptions): 
 
   for (const m of ir.messages) {
     if (m.role === 'assistant') {
+      translatedCallIds.clear();
       if (toolImages.length) flushUser();
       const textParts: string[] = [];
       const toolCalls: any[] = [];
@@ -231,6 +254,7 @@ export function encodeOpenAIChatRequest(ir: IRRequest, opt: ChatEncodeOptions): 
     if (parts.length) flushUser(parts);
   }
   if (toolImages.length) flushUser();
+  alignChatToolResults(messages);
 
   const body: any = { model: opt.model, messages };
   if (ir.tools.length)

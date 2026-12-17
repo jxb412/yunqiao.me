@@ -60,6 +60,22 @@ try {
     assert.equal(api.validatedNativeModel(native('gpt-5.4', { input_modalities: ['text', 'audio'] })), undefined);
     assert.equal(api.validatedNativeModel(native('gpt-6.3-astra', { input_modalities: ['audio'] })), undefined);
   });
+  check('changing vision in the gateway catalog only changes the image modality', () => {
+    const id = 'gpt-6.3-astra';
+    for (const [declared, vision, expected] of [
+      [['text', 'image', 'audio'], false, ['text', 'audio']],
+      [['text', 'audio'], true, ['text', 'audio', 'image']],
+      [['text', 'image', 'audio'], true, ['text', 'image', 'audio']],
+      [undefined, true, ['text', 'image']],
+      [undefined, false, ['text']],
+    ]) {
+      const template = native(id, { input_modalities: declared });
+      if (declared === undefined) delete template.input_modalities;
+      const catalog = api.buildGatewayModelCatalog({ ...provider, models: [{ id, capabilities: { vision } }] }, [template]);
+      assert.deepEqual(catalog.models[0].input_modalities, expected);
+      assert.deepEqual(template.input_modalities, declared);
+    }
+  });
   check('explicit vision and reasoning overrides are preserved without guessing model capabilities', () => {
     const actual = api.buildGatewayModelCatalog({ ...provider, models: [{ id: 'custom-model', contextWindow: 128000,
       capabilities: { vision: false, thinking: false } }] }, [native('custom-model')]);
