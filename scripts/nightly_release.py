@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -213,6 +215,94 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+ARTIFACT_CHUNK = 8 * 1024 * 1024
+ARTIFACT_WORKERS = 4
+
+
+class ArtifactHTTPStatus(urllib.request.HTTPErrorProcessor):
+    # Return the first response, including redirects. Only the fixed GitHub API
+    # request carries credentials; the storage request must never redirect.
+    def http_response(self, request, response):
+        return response
+
+    https_response = http_response
+
+
+def artifact_request(request):
+    return urllib.request.build_opener(ArtifactHTTPStatus).open(request, timeout=45)
+
+
+class ArtifactRangeUnsupported(Exception):
+    pass
+
+
+def artifact_location(endpoint):
+    token = gh('auth', 'token', '--hostname', 'github.com').decode('ascii').strip()
+    request = urllib.request.Request('https://api.github.com/' + endpoint + '?fresh=' + str(time.time_ns()),
+                                     headers={'Accept': 'application/vnd.github+json', 'Cache-Control': 'no-cache'})
+    request.add_unredirected_header('Authorization', 'Bearer ' + token)
+    with artifact_request(request) as response:
+        if response.status == 200:
+            raise ArtifactRangeUnsupported()
+        require(response.status == 302, 'Expected a GitHub artifact redirect')
+        location = response.headers.get('Location', '')
+    try:
+        url = urllib.parse.urlsplit(location)
+    except ValueError:
+        raise ValueError('Unexpected artifact storage URL') from None
+    host = url.hostname or ''
+    trusted = host.endswith(('.blob.core.windows.net', '.actions.githubusercontent.com')) or host in (
+        'objects.githubusercontent.com', 'release-assets.githubusercontent.com')
+    require(url.scheme == 'https' and trusted and url.netloc.lower() in (host, host + ':443')
+            and not url.fragment and location.isascii() and location.isprintable() and ' ' not in location,
+            'Unexpected artifact storage URL')
+    return location
+
+
+def artifact_range(location, start, size, transfer_deadline):
+    end = min(start + ARTIFACT_CHUNK, size) - 1
+    length = end - start + 1
+    request = urllib.request.Request(location, headers={'Range': f'bytes={start}-{end}', 'Accept-Encoding': 'identity'})
+    now = time.monotonic()
+    if now >= transfer_deadline:
+        raise TimeoutError('Artifact transfer timed out')
+    deadline = min(now + 120, transfer_deadline)
+    with artifact_request(request) as response:
+        if response.status == 200:
+            raise ArtifactRangeUnsupported()
+        require(response.status == 206 and response.headers.get('Content-Range') == f'bytes {start}-{end}/{size}'
+                and response.headers.get('Content-Encoding', 'identity') == 'identity', 'Unexpected artifact range')
+        block = bytearray()
+        while len(block) <= length:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Artifact range timed out')
+            data = response.read1(min(256 * 1024, length + 1 - len(block)))
+            if not data:
+                break
+            block.extend(data)
+    require(len(block) == length, 'Artifact range length mismatch')
+    return block
+
+
+def download_artifact(endpoint, part, size):
+    # A batch has at most four in-flight ranges. Commit complete ranges in
+    # order so a retry, even after a process restart, can reuse the prefix.
+    with part.open('ab') as target:
+        offset = target.tell()
+        if offset != size:
+            offset = offset - offset % ARTIFACT_CHUNK if offset < size else 0
+            target.truncate(offset)
+        if offset == size:
+            return
+        deadline = time.monotonic() + 900
+        location = artifact_location(endpoint)
+        with ThreadPoolExecutor(max_workers=ARTIFACT_WORKERS) as pool:
+            for batch in range(offset, size, ARTIFACT_CHUNK * ARTIFACT_WORKERS):
+                starts = range(batch, min(batch + ARTIFACT_CHUNK * ARTIFACT_WORKERS, size), ARTIFACT_CHUNK)
+                for block in pool.map(lambda start: artifact_range(location, start, size, deadline), starts):
+                    target.write(block)
+
+
 def checked_archive(state, artifact):
     name = artifact['name']
     archive = state / (name + '.zip')
@@ -226,13 +316,28 @@ def checked_archive(state, artifact):
 
     if not valid(archive):
         require(not artifact['expired'], 'Artifact has expired: ' + name)
-        part = archive.with_suffix('.part')
+        endpoint = f"{API}/actions/artifacts/{int(artifact['id'])}/zip"
+        part = state / f"{name}-{digest[7:]}.part"
         for attempt in range(3):
             try:
-                with part.open('wb') as target:
-                    gh('api', f"{API}/actions/artifacts/{int(artifact['id'])}/zip", output=target, timeout=900)
-                require(valid(part), 'Downloaded archive failed verification: ' + name)
-                os.replace(part, archive)
+                source = part
+                try:
+                    download_artifact(endpoint, part, size)
+                except ArtifactRangeUnsupported:
+                    source = archive.with_suffix('.part')
+                    with source.open('wb') as target:
+                        gh('api', endpoint, output=target, timeout=900)
+                except TimeoutError:
+                    raise TimeoutError('GitHub artifact transfer timed out') from None
+                except (OSError, http.client.HTTPException):
+                    # urllib and socket errors may contain a signed storage URL.
+                    raise OSError('GitHub artifact transfer interrupted') from None
+                if not valid(source):
+                    source.unlink(missing_ok=True)
+                    raise ValueError('Downloaded archive failed verification: ' + name)
+                os.replace(source, archive)
+                if source != part:
+                    part.unlink(missing_ok=True)
                 break
             except (RuntimeError, subprocess.TimeoutExpired, OSError, ValueError):
                 if attempt == 2:

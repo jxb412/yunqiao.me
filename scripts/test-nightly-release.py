@@ -92,6 +92,118 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'provenance mismatch'):
                 release.collect(self.path, 7, windows, SHA, VERSION)
 
+    @staticmethod
+    def response(status, body=b'', **headers):
+        response = io.BytesIO(body)
+        response.status = status
+        response.headers = headers
+        return response
+
+    def test_range_download_resumes_after_short_response_and_interrupted_write(self):
+        data = b'abcdefghij'
+        artifact = dict(id=7, name='yunqiao-windows', expired=False, size_in_bytes=len(data),
+                        digest='sha256:' + hashlib.sha256(data).hexdigest())
+        requests = []
+        fail = True
+
+        def respond(request):
+            self.assertFalse(request.has_header('Authorization'))
+            bounds = request.get_header('Range').removeprefix('bytes=')
+            start, end = map(int, bounds.split('-'))
+            requests.append(start)
+            body = data[start:end + 1]
+            if start == 4 and fail:
+                body = body[:-1]
+            return self.response(206, body, **{'Content-Range': f'bytes {bounds}/{len(data)}'})
+
+        with patch.object(release, 'ARTIFACT_CHUNK', 4), patch.object(release, 'ARTIFACT_WORKERS', 1), \
+             patch.object(release, 'artifact_location', return_value='https://download.blob.core.windows.net/pkg'), \
+             patch.object(release, 'artifact_request', side_effect=respond), patch.object(release.time, 'sleep'):
+            with self.assertRaisesRegex(ValueError, 'range length mismatch'):
+                release.checked_archive(self.path, artifact)
+            self.assertEqual(requests, [0, 4, 4, 4])
+            part, = self.path.glob('*.part')
+            self.assertEqual(part.read_bytes(), data[:4])
+            with part.open('ab') as stream:
+                stream.write(b'X')
+            fail = False
+            file = release.checked_archive(self.path, artifact)
+            self.assertEqual(file.read_bytes(), data)
+            self.assertEqual(requests, [0, 4, 4, 4, 4, 8])
+            self.assertFalse(part.exists())
+
+    def test_range_rejects_wrong_offsets_oversize_body_and_storage_redirect(self):
+        for response in [self.response(206, b'abc', **{'Content-Range': 'bytes 1-3/4'}),
+                         self.response(206, b'abcd', **{'Content-Range': 'bytes 0-2/3'}),
+                         self.response(302, Location='https://elsewhere.example/private')]:
+            with self.subTest(status=response.status), patch.object(release, 'artifact_request', return_value=response), \
+                 self.assertRaisesRegex(ValueError, 'artifact range|range length'):
+                release.artifact_range('https://example.blob.core.windows.net/pkg', 0, 3, float('inf'))
+
+    def test_transfer_deadline_expires_before_another_request(self):
+        with patch.object(release, 'artifact_request') as send, self.assertRaises(TimeoutError):
+            release.artifact_range('https://example.blob.core.windows.net/pkg', 0, 3, 0)
+        send.assert_not_called()
+
+    def test_complete_range_checksum_mismatch_is_discarded_and_retried(self):
+        data = b'correct'
+        artifact = dict(id=7, name='yunqiao-windows', expired=False, size_in_bytes=len(data),
+                        digest='sha256:' + hashlib.sha256(data).hexdigest())
+        with patch.object(release, 'artifact_location', return_value='https://example.blob.core.windows.net/pkg'), \
+             patch.object(release, 'artifact_range', return_value=b'corrupt') as fetch, patch.object(release.time, 'sleep'):
+            with self.assertRaisesRegex(ValueError, 'archive failed verification'):
+                release.checked_archive(self.path, artifact)
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(list(self.path.iterdir()), [])
+
+    def test_storage_redirect_keeps_auth_at_github_and_unsupported_ranges_use_cli(self):
+        data = b'package'
+        location = 'https://ci.blob.core.windows.net/pkg?sig=private'
+        artifact = dict(id=7, name='yunqiao-windows', expired=False, size_in_bytes=len(data),
+                        digest='sha256:' + hashlib.sha256(data).hexdigest())
+        endpoint = release.API + '/actions/artifacts/7/zip'
+
+        def gh(*args, **kwargs):
+            if args == ('auth', 'token', '--hostname', 'github.com'):
+                return b'example-token'
+            self.assertEqual(args, ('api', endpoint))
+            kwargs['output'].write(data)
+
+        with patch.object(release, 'gh', side_effect=gh), patch.object(release, 'artifact_request', side_effect=[
+                self.response(302, Location=location), self.response(200)]) as send:
+            self.assertEqual(release.checked_archive(self.path, artifact).read_bytes(), data)
+        first, second = [call.args[0] for call in send.call_args_list]
+        self.assertTrue(first.full_url.startswith('https://api.github.com/' + endpoint + '?'))
+        self.assertEqual(first.get_header('Authorization'), 'Bearer example-token')
+        self.assertNotIn('Authorization', first.headers)
+        self.assertEqual(second.full_url, location)
+        self.assertFalse(second.has_header('Authorization'))
+        self.assertEqual(second.get_header('Range'), 'bytes=0-6')
+        self.assertEqual(list(self.path.glob('*.part')), [])
+
+    def test_untrusted_storage_location_is_rejected_before_second_request(self):
+        for location in ['http://ci.blob.core.windows.net/pkg', 'https://ci.blob.core.windows.net.evil.example/pkg',
+                         'https://user@ci.blob.core.windows.net/pkg', 'https://ci.blob.core.windows.net:444/pkg']:
+            with self.subTest(location=location), patch.object(release, 'gh', return_value=b'token'), \
+                 patch.object(release, 'artifact_request', return_value=self.response(302, Location=location)) as send, \
+                 self.assertRaisesRegex(ValueError, '^Unexpected artifact storage URL$'):
+                release.artifact_location(release.API + '/actions/artifacts/7/zip')
+            send.assert_called_once()
+
+    def test_http_opener_does_not_follow_storage_redirects_or_forward_credentials(self):
+        endpoint = release.API + '/actions/artifacts/7/zip'
+        storage = 'https://build.blob.core.windows.net/pkg?sig=private'
+        replies = [self.response(302, Location=storage), self.response(302, Location='https://other.example/pkg')]
+        with patch.object(release, 'gh', return_value=b'example-token'), \
+             patch.object(release.urllib.request.HTTPSHandler, 'https_open', side_effect=replies) as transport:
+            location = release.artifact_location(endpoint)
+            with self.assertRaisesRegex(ValueError, '^Unexpected artifact range$'):
+                release.artifact_range(location, 0, 3, float('inf'))
+        api_request, storage_request = [call.args[0] for call in transport.call_args_list]
+        self.assertEqual(api_request.unredirected_hdrs['Authorization'], 'Bearer example-token')
+        self.assertEqual(storage_request.full_url, storage)
+        self.assertFalse(storage_request.has_header('Authorization'))
+
     def build_run(self, attempt=1, conclusion='failure'):
         return dict(id=7, run_attempt=attempt, head_branch='main', event='push', head_sha=SHA,
                     path=release.WORKFLOW, head_repository={'full_name': release.REPO},
