@@ -249,7 +249,9 @@ def propose(worktree: Path, evidence: dict) -> dict:
                   'Evidence rows describe external upstream repositories. Use them to investigate an analogous '
                   'issue in the target; they do not establish that the target has the same behavior. ')
     pick = request_model(
-        provenance + 'Select editable paths and optional read-only references from their respective lists. '
+        provenance + 'This first step selects files to inspect. If an upstream report plausibly affects a '
+        'listed YunQiao implementation, select the relevant paths so the next step can read their source '
+        'before deciding whether to edit. Select editable paths and optional read-only references from their respective lists. '
         'Select up to ten files in total within 200000 source bytes and cite at most eight exact '
         'evidence URLs. Include an appropriate regression test alongside logic whenever one exists. Output '
         '{"paths":[...],"references":[...],"sources":[...],"reason":"Chinese assessment"}. Empty paths means no change.',
