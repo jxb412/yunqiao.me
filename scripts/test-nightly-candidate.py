@@ -1,10 +1,12 @@
 """Verify structured proposals and transactional application using only local Git and model fixtures."""
 import json
+from io import BytesIO
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import HTTPError
 
 import nightly_candidate as c
 
@@ -22,6 +24,60 @@ def evidence(has_items=True):
     if has_items:
         data[c.REPOSITORIES[0]]['sources']['issues']['items'].append(dict(title='缺省值', excerpt='兼容问题', url=URL))
     return {'complete': True, 'repositories': data}
+
+
+class AssessmentTransportTests(unittest.TestCase):
+    def request(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.object(Path, 'home', return_value=Path(scratch)):
+            home = Path(scratch) / '.codex'
+            home.mkdir()
+            (home / 'config.toml').write_text(
+                'model="test"\nmodel_provider="test"\n[model_providers.test]\n'
+                'wire_api="responses"\nbase_url="https://test.invalid/v1"\n', encoding='utf-8')
+            (home / 'auth.json').write_text('{"OPENAI_API_KEY":"placeholder"}', encoding='utf-8')
+            return c.request_model('fixture', {'task': 'review'}, 500)
+
+    @staticmethod
+    def error(code):
+        return HTTPError('https://test.invalid/v1/responses', code, 'private upstream detail', {}, BytesIO())
+
+    @patch('time.sleep')
+    @patch.object(c, 'build_opener')
+    def test_temporary_gateway_failure_replays_only_the_same_request(self, opener, delay):
+        body = {'status': 'completed', 'output': [{'type': 'message', 'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': '{"paths":[]}'}]}]}
+        fetch = opener.return_value.open
+        failures = [self.error(502), self.error(503)]
+        fetch.side_effect = [*failures, BytesIO(json.dumps(body).encode())]
+        self.assertEqual(self.request(), {'paths': []})
+        self.assertEqual(delay.call_args_list, [call(30), call(90)])
+        self.assertEqual(fetch.call_count, 3)
+        self.assertTrue(all(exc.closed for exc in failures))
+        attempts = [item.args[0] for item in fetch.call_args_list]
+        self.assertEqual(len({(req.full_url, req.data) for req in attempts}), 1)
+        self.assertEqual(json.loads(attempts[0].data)['tools'], [])
+
+    @patch('time.sleep')
+    @patch.object(c, 'build_opener')
+    def test_persistent_gateway_error_stops_and_sanitizes_the_message(self, opener, delay):
+        fetch = opener.return_value.open
+        fetch.side_effect = [self.error(504) for _ in range(3)]
+        with self.assertRaisesRegex(RuntimeError, r'^Configured Responses provider returned HTTP 504$'):
+            self.request()
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(delay.call_count, 2)
+
+    @patch('time.sleep')
+    @patch.object(c, 'build_opener')
+    def test_client_errors_and_uncertain_read_timeouts_are_not_replayed(self, opener, delay):
+        fetch = opener.return_value.open
+        for failure in [self.error(code) for code in (400, 401, 403, 429)] + [TimeoutError()]:
+            fetch.reset_mock()
+            fetch.side_effect = failure
+            with self.assertRaises(RuntimeError):
+                self.request()
+            self.assertEqual(fetch.call_count, 1)
+        delay.assert_not_called()
 
 
 class CandidateTests(unittest.TestCase):

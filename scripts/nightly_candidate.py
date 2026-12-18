@@ -7,6 +7,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 import tomllib
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -152,14 +153,23 @@ def request_model(task, data, tokens):
                        'max_output_tokens': tokens, 'stream': False}, ensure_ascii=False).encode()
     if len(body) > 500_000:
         raise ValueError('Model request exceeds context budget')
-    req = Request(url, data=body, headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
-    try:
-        with build_opener(NoRedirect()).open(req, timeout=240) as response:
-            raw = response.read(500_001)
-    except HTTPError as error:
-        raise RuntimeError(f'Configured Responses provider returned HTTP {error.code}') from None
-    except (TimeoutError, URLError):
-        raise RuntimeError('Configured Responses provider could not complete the request') from None
+    # Retry only explicit temporary gateway failures at the assessment step.
+    # A read timeout may follow a completed request. Never replay it or the whole nightly job.
+    opener = build_opener(NoRedirect())
+    delays = (30, 90)
+    for attempt in range(len(delays) + 1):
+        req = Request(url, data=body, headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+        try:
+            with opener.open(req, timeout=240) as response:
+                raw = response.read(500_001)
+            break
+        except HTTPError as error:
+            error.close()
+            if error.code not in (502, 503, 504) or attempt == len(delays):
+                raise RuntimeError(f'Configured Responses provider returned HTTP {error.code}') from None
+            time.sleep(delays[attempt])
+        except (TimeoutError, URLError):
+            raise RuntimeError('Configured Responses provider could not complete the request') from None
     if len(raw) > 500_000:
         raise ValueError('Oversize model response')
     result = json.loads(raw)
