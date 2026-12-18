@@ -270,7 +270,7 @@ async function readProviderModelPages(endpoint: string, format: Provider['format
     if (format === 'gemini') {
       cursor = json.nextPageToken;
       if (cursor == null || cursor === '') return { records };
-    } else if (format === 'anthropic') {
+    } else if (format === 'anthropic' || json.has_more === true) {
       if (json.has_more == null || json.has_more === false) return { records };
       cursor = json.has_more === true ? json.last_id : undefined;
     } else return { records };

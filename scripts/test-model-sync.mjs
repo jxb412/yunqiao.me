@@ -226,12 +226,19 @@ try {
     assert.equal(saved[1].contextWindow, 48000); assert.deepEqual(pages.map(p => p.query), [{}, { pageToken: token }]);
     assert(pages.every(p => p.path === '/relay/v1beta/models' && p.headers['x-goog-api-key'] === 'paging-fixture'));
   });
-  await checkPages('anthropic', page => ({ body: page === 1 ? { data: [{ id: 'claude-first' }], has_more: true, last_id: token }
-    : { data: [{ id: 'claude-first' }, { id: 'claude-second' }], has_more: false, last_id: 'unused' } }), ({ result, pages, saved }) => {
-    assert.equal(result.ok, true); assert.equal(result.added, 2); assert.deepEqual(saved.map(m => m.id), ['kept', 'claude-first', 'claude-second']);
-    assert.deepEqual(pages.map(p => p.query), [{}, { after_id: token }]);
-    assert(pages.every(p => p.path === '/relay/v1/models' && p.headers['x-api-key'] === 'paging-fixture'));
-  });
+  for (const format of ['anthropic', 'openai-chat', 'openai-responses']) {
+    await checkPages(format, page => ({ body: page === 1 ? { data: [{ id: 'model-first' }], has_more: true, last_id: token }
+      : { data: [{ id: 'model-first' }, { id: 'model-second' }], has_more: false, last_id: 'unused' } }), ({ result, pages, saved }) => {
+      assert.equal(result.ok, true); assert.equal(result.added, 2);
+      assert.deepEqual(saved.map(m => m.id), ['kept', 'model-first', 'model-second']);
+      assert.deepEqual(pages.map(p => p.query), [{}, { after_id: token }]);
+      assert(pages.every(p => p.path === '/relay/v1/models'));
+      for (const page of pages) {
+        if (format === 'anthropic') assert.equal(page.headers['x-api-key'], 'paging-fixture');
+        else assert.equal(page.headers.authorization, 'Bearer paging-fixture');
+      }
+    });
+  }
   function incomplete({ result, saved }) {
     assert.equal(result.ok, false); assert.match(result.message, /模型列表/); assert.deepEqual(saved, [{ id: 'kept', inputPrice: 3 }]); assert.deepEqual(result.models, saved);
   }
@@ -244,6 +251,9 @@ try {
   });
   await checkPages('anthropic', () => ({ body: { data: [{ id: 'partial' }], has_more: true } }), context => {
     incomplete(context); assert.equal(context.pages.length, 1);
+  });
+  await checkPages('openai-responses', () => ({ body: { data: [{ id: 'partial' }], has_more: true, last_id: token } }), context => {
+    incomplete(context); assert.equal(context.pages.length, 2);
   });
   await checkPages('anthropic', () => ({ body: { data: [{ id: 'partial' }], has_more: 'true', last_id: 'invalid' } }), context => {
     incomplete(context); assert.equal(context.pages.length, 1);
@@ -260,7 +270,7 @@ try {
       else incomplete(context);
     });
   }
-  console.log('PASS Gemini and Anthropic catalog pagination, escaping, atomic failure and final-page bounds');
+  console.log('PASS Gemini, Anthropic and OpenAI-compatible catalog pagination, escaping, atomic failure and final-page bounds');
   console.log(`Model synchronization: ${passed} checks passed.`);
 } finally {
   server.closeAllConnections(); await new Promise(resolve => server.close(resolve));

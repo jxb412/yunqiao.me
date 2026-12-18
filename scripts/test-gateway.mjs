@@ -51,7 +51,12 @@ const upstream = http.createServer(async (req, res) => {
     const latest = body.contents.at(-1);
     const callStep = body.contents.at(-2)?.parts?.find(part => part.functionCall);
     res.setHeader('content-type', 'application/json');
-    if (latest?.parts?.some(part => part.functionResponse) && !callStep?.thoughtSignature) {
+    const badEnum = body.tools?.flatMap(tool => tool.functionDeclarations ?? [])
+      .some(tool => tool.parameters?.properties?.level?.enum?.some(value => typeof value !== 'string'));
+    if (badEnum) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: { message: 'parameters.properties.level.enum[0]: expected TYPE_STRING' } }));
+    } else if (latest?.parts?.some(part => part.functionResponse) && !callStep?.thoughtSignature) {
       res.statusCode = 400;
       res.end(JSON.stringify({ error: { message: 'Current tool call is missing a thought signature' } }));
     } else {
@@ -522,6 +527,44 @@ try {
     apiKeys: [{ id: 'local', label: 'local', key: '', enabled: true, weight: 1 }],
     models: [...['gemini-3.1-pro', 'gemini-4-neon', 'gemini-2.5-flash', 'unversioned-gemini'].map(id => ({ id })),
       { id: 'gemini-3-text-only', capabilities: { vision: false } }] });
+  const typedSchema = { type: 'object', properties: { level: { type: 'integer', enum: [1, 2] } },
+    required: ['level'], additionalProperties: false };
+  const stringSchema = { type: 'object', properties: { level: { type: 'string', enum: ['1', '2'] } } };
+  const toolRequest = { model: 'gemini-3.1-pro', messages: [{ role: 'user', content: 'Choose a level.' }],
+    max_tokens: 16, tools: [{ name: 'integer_level', input_schema: typedSchema }, { name: 'string_level', input_schema: stringSchema }] };
+  response = await post('/v1/messages', toolRequest);
+  const enumReply = await response.json();
+  check('Anthropic tools with numeric enums pass a strict Gemini HTTP endpoint alongside string-only enums', () => {
+    assert.equal(response.status, 200, enumReply.error?.message);
+    assert.equal(enumReply.content[0].text, 'OK');
+    assert.deepEqual(requests.at(-1).body.tools[0].functionDeclarations, [
+      { name: 'integer_level', description: '', parametersJsonSchema: typedSchema },
+      { name: 'string_level', description: '', parameters: stringSchema },
+    ]);
+  });
+  check('Gemini tool schema selection distinguishes nested schema positions from example values and property names', () => {
+    for (const [schema, field] of [
+      [{ type: 'object', properties: { flags: { type: 'array', items: { type: 'boolean', enum: [false] } } } }, 'parametersJsonSchema'],
+      [{ type: 'object', $defs: { mode: { anyOf: [{ enum: ['soft', 0, null] }] } }, properties: { mode: { $ref: '#/$defs/mode' } } }, 'parametersJsonSchema'],
+      [{ type: 'object', properties: { enum: { type: 'string' } }, example: { enum: [1] }, default: { enum: [2] } }, 'parameters'],
+    ]) {
+      const ir = parseClientRequest('openai-chat', { ...chat(), tools: [{ type: 'function', function: { name: 'choose', parameters: schema } }] });
+      const request = JSON.parse(buildUpstreamHttp(ir, { format: 'gemini', baseUrl: upstreamUrl, apiKey: '', model: 'test' }, 'openai-chat').body);
+      assert.deepEqual(request.tools[0].functionDeclarations, [{ name: 'choose', description: '', [field]: schema }]);
+    }
+  });
+  const nativeTool = { name: 'choose', description: 'Choose a string', parametersJsonSchema: { ...stringSchema, additionalProperties: false } };
+  const geminiToolRequest = { contents: [{ role: 'user', parts: [{ text: 'Choose.' }] }], tools: [{ functionDeclarations: [nativeTool] }] };
+  response = await post('/v1beta/models/test-model:generateContent', geminiToolRequest);
+  check('Gemini parametersJsonSchema reaches a Responses provider without losing validation constraints', () => {
+    assert.equal(response.status, 200);
+    assert.deepEqual(requests.at(-1).body.tools[0].parameters, nativeTool.parametersJsonSchema);
+  });
+  check('re-encoding a native Gemini tool preserves the explicitly chosen JSON Schema representation', () => {
+    const ir = parseClientRequest('gemini', geminiToolRequest);
+    const request = JSON.parse(buildUpstreamHttp(ir, { format: 'gemini', baseUrl: upstreamUrl, apiKey: '', model: 'test' }, 'gemini').body);
+    assert.deepEqual(request.tools[0].functionDeclarations, [nativeTool]);
+  });
   const media = { type: 'image', source: { type: 'base64', media_type: 'image/png',
     data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMBAAZf6zIAAAAASUVORK5CYII=' } };
   const documentProvider = store.saveProvider({ name: 'Document fixtures', enabled: true, format: 'anthropic', baseUrl: upstreamUrl,

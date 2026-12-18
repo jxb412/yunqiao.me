@@ -49,7 +49,8 @@ export function parseGeminiRequest(body: any): IRRequest {
   const tools = decls.map((d: any) => ({
     name: d.name,
     description: d.description,
-    parameters: d.parameters ?? { type: 'object', properties: {} },
+    parameters: d.parametersJsonSchema ?? d.parameters ?? { type: 'object', properties: {} },
+    ...(d.parametersJsonSchema != null && { geminiJsonSchema: true }),
   }));
 
   let toolChoice: ToolChoice = { type: 'auto' };
@@ -152,7 +153,9 @@ export function encodeGeminiRequest(ir: IRRequest, opt: GeminiTarget): any {
         functionDeclarations: ir.tools.map((t) => ({
           name: t.name,
           description: t.description ?? '',
-          parameters: sanitizeGeminiSchema(t.parameters),
+          ...(t.geminiJsonSchema || hasNonStringEnum(t.parameters)
+            ? { parametersJsonSchema: t.parameters }
+            : { parameters: sanitizeGeminiSchema(t.parameters) }),
         })),
       },
     ];
@@ -171,6 +174,19 @@ export function encodeGeminiRequest(ir: IRRequest, opt: GeminiTarget): any {
   if (ir.stop?.length) gen.stopSequences = ir.stop;
   if (Object.keys(gen).length) body.generationConfig = gen;
   return body;
+}
+
+// Gemini's Schema.enum is string-only. Inspect subschemas, leaving examples, defaults and enum values opaque.
+function hasNonStringEnum(schema: any): boolean {
+  if (!schema || typeof schema !== 'object') return false;
+  if (Array.isArray(schema)) return schema.some(hasNonStringEnum);
+  if (Array.isArray(schema.enum) && schema.enum.some((value: unknown) => typeof value !== 'string')) return true;
+  for (const key of ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas', 'dependencies']) {
+    if (schema[key] && Object.values(schema[key]).some(hasNonStringEnum)) return true;
+  }
+  return ['items', 'prefixItems', 'additionalItems', 'contains', 'additionalProperties', 'propertyNames',
+    'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else', 'unevaluatedItems', 'unevaluatedProperties',
+    'contentSchema'].some(key => hasNonStringEnum(schema[key]));
 }
 
 /** Gemini 的 schema 不接受 $schema / additionalProperties */

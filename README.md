@@ -4,11 +4,11 @@
 
 从你正在使用的客户端开始：选择 Claude Code、兼容的 ChatGPT 桌面版或 Codex CLI，连接自己的 API 供应商，选好模型，预览后应用。支持国内外模型服务与自定义中转地址。新安装默认使用 **深夜** 主题，可在设置中切换为云白或跟随系统；升级保留已保存的主题选择。
 
-[下载 0.6.30](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.30) · [安装说明](INSTALLATION.md) · [Mac 提示“已损坏”](INSTALLATION.md#macos-first-open) · [Git 源码安装](INSTALLATION.md#install-from-git) · [使用指南](USER-GUIDE.md) · [反馈问题](https://github.com/jxb412/yunqiao.me/issues) · [用户讨论](https://github.com/jxb412/yunqiao.me/discussions)
+[下载 0.6.31](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.31) · [安装说明](INSTALLATION.md) · [Mac 提示“已损坏”](INSTALLATION.md#macos-first-open) · [Git 源码安装](INSTALLATION.md#install-from-git) · [使用指南](USER-GUIDE.md) · [反馈问题](https://github.com/jxb412/yunqiao.me/issues) · [用户讨论](https://github.com/jxb412/yunqiao.me/discussions)
 
-> 文档更新于 **2026 年 12 月 17 日**。本文对应 **0.6.30**，Windows 与 macOS 安装包请从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.30)直接下载。旧版可能不包含下文全部功能。
+> 文档更新于 **2026 年 12 月 18 日**。本文对应 **0.6.31**，Windows 与 macOS 安装包请从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.31)直接下载。旧版可能不包含下文全部功能。
 
-本版更新内容见 [0.6.30 版本说明](docs/RELEASE-0.6.30.md)。
+本版更新内容见 [0.6.31 版本说明](docs/RELEASE-0.6.31.md)。
 
 ChatGPT / Codex 先保存客户端配置，再单独尝试历史备份与修复。历史暂时无法处理时保留原样并显示原因，已保存的配置仍可使用；保存工作后重启客户端加载新设置。配置文件本身无法安全保存时仍会明确报错。网关或共存模式的旧会话入口连接已选择的供应商和模型，使用期间请保持云桥运行；直连模式保留旧会话模型名，需上游仍支持该模型。兼容入口不能恢复缺失正文，也不能保证跨账号加密内容可以继续使用。操作与恢复说明见[历史迁移指南](docs/HISTORY-PROVIDER-MIGRATION.md)。
 
@@ -65,14 +65,14 @@ ChatGPT / Codex 的配置结果与历史状态分开显示。配置先保存，�
 
 ## 下载与安装
 
-| 平台 | 0.6.30 下载 |
+| 平台 | 0.6.31 下载 |
 | --- | --- |
-| Windows x64 | [安装版](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.30/YunQiaoAI-0.6.30-win-x64-setup.exe) · [免安装版](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.30/YunQiaoAI-0.6.30-win-x64-portable.exe) · [完整解压版](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.30/YunQiaoAI-0.6.30-win-x64.zip) |
-| macOS Apple Silicon | [DMG](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.30/YunQiaoAI-0.6.30-mac-arm64.dmg) · [ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.30/YunQiaoAI-0.6.30-mac-arm64.zip)，适用于 Apple M 系列芯片 |
-| macOS Intel | [DMG](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.30/YunQiaoAI-0.6.30-mac-x64.dmg) · [ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.30/YunQiaoAI-0.6.30-mac-x64.zip)，适用于 Intel 处理器 |
+| Windows x64 | [安装版](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.31/YunQiaoAI-0.6.31-win-x64-setup.exe) · [免安装版](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.31/YunQiaoAI-0.6.31-win-x64-portable.exe) · [完整解压版](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.31/YunQiaoAI-0.6.31-win-x64.zip) |
+| macOS Apple Silicon | [DMG](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.31/YunQiaoAI-0.6.31-mac-arm64.dmg) · [ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.31/YunQiaoAI-0.6.31-mac-arm64.zip)，适用于 Apple M 系列芯片 |
+| macOS Intel | [DMG](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.31/YunQiaoAI-0.6.31-mac-x64.dmg) · [ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.31/YunQiaoAI-0.6.31-mac-x64.zip)，适用于 Intel 处理器 |
 | iPhone / iPad | 目前没有可直接安装的正式 App，可通过浏览器连接电脑端 |
 
-普通用户请下载上表安装包；[Releases 的 Assets](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.30)同时提供 [SHA256 校验清单](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.30/SHA256SUMS.txt)。具体文件名和步骤见[安装说明](INSTALLATION.md)。[GitHub Actions](https://github.com/jxb412/yunqiao.me/actions/workflows/build.yml) 中的产物用于体验开发构建，可能包含尚未正式发布的改动。
+普通用户请下载上表安装包；[Releases 的 Assets](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.31)同时提供 [SHA256 校验清单](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.31/SHA256SUMS.txt)。具体文件名和步骤见[安装说明](INSTALLATION.md)。[GitHub Actions](https://github.com/jxb412/yunqiao.me/actions/workflows/build.yml) 中的产物用于体验开发构建，可能包含尚未正式发布的改动。
 
 Windows ZIP 版请完整解压后双击同目录的 `YunQiaoAI.exe`。便携版启动时会显示准备提示。更新或切换包形式会保留已有本机数据。
 
@@ -92,7 +92,7 @@ Windows ZIP 版请完整解压后双击同目录的 `YunQiaoAI.exe`。便携版�
 先安装 Node.js 22.x（22.13 或更高的 22.x，含 npm）和 Git。在 Mac 的终端执行下面四行。Windows 用户可直接复制安装文档中的 PowerShell 命令。[Node.js](https://nodejs.org/) · [Git](https://git-scm.com/downloads) · [Windows / macOS 安装步骤](INSTALLATION.md#install-from-git)
 
 ```bash
-git clone --branch v0.6.30 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
+git clone --branch v0.6.31 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
 cd yunqiao.me
 npx --yes pnpm@9 install --frozen-lockfile --prod=false
 npm start
@@ -100,7 +100,7 @@ npm start
 
 首次安装需要联网。以后在源码目录中执行 `npm start`（Windows PowerShell 用 `npm.cmd start`）即可再次打开。
 
-版本说明：[0.6.30](docs/RELEASE-0.6.30.md) · [0.6.29](docs/RELEASE-0.6.29.md) · [0.6.28](docs/RELEASE-0.6.28.md) · [0.6.27](docs/RELEASE-0.6.27.md) · [0.6.26](docs/RELEASE-0.6.26.md) · [0.6.25](docs/RELEASE-0.6.25.md) · [0.6.24](docs/RELEASE-0.6.24.md) · [0.6.23](docs/RELEASE-0.6.23.md) · [0.6.22](docs/RELEASE-0.6.22.md) · [0.6.21](docs/RELEASE-0.6.21.md) · [0.6.20](docs/RELEASE-0.6.20.md) · [0.6.19](docs/RELEASE-0.6.19.md) · [0.6.18](docs/RELEASE-0.6.18.md) · [0.6.17](docs/RELEASE-0.6.17.md) · [0.6.16](docs/RELEASE-0.6.16.md) · [0.6.15](docs/RELEASE-0.6.15.md) · [0.6.14](docs/RELEASE-0.6.14.md) · [0.6.13](docs/RELEASE-0.6.13.md) · [0.6.12](docs/RELEASE-0.6.12.md) · [0.6.11](docs/RELEASE-0.6.11.md) · [0.6.10](docs/RELEASE-0.6.10.md) · [0.6.9](docs/RELEASE-0.6.9.md) · [0.6.8](docs/RELEASE-0.6.8.md) · [0.6.7](docs/RELEASE-0.6.7.md) · [0.6.6](docs/RELEASE-0.6.6.md) · [0.6.5](docs/RELEASE-0.6.5.md) · [0.6.4](docs/RELEASE-0.6.4.md) · [0.6.3](docs/RELEASE-0.6.3.md) · [0.6.2](docs/RELEASE-0.6.2.md) · [0.6.1](docs/RELEASE-0.6.1.md)。
+版本说明：[0.6.31](docs/RELEASE-0.6.31.md) · [0.6.30](docs/RELEASE-0.6.30.md) · [0.6.29](docs/RELEASE-0.6.29.md) · [0.6.28](docs/RELEASE-0.6.28.md) · [0.6.27](docs/RELEASE-0.6.27.md) · [0.6.26](docs/RELEASE-0.6.26.md) · [0.6.25](docs/RELEASE-0.6.25.md) · [0.6.24](docs/RELEASE-0.6.24.md) · [0.6.23](docs/RELEASE-0.6.23.md) · [0.6.22](docs/RELEASE-0.6.22.md) · [0.6.21](docs/RELEASE-0.6.21.md) · [0.6.20](docs/RELEASE-0.6.20.md) · [0.6.19](docs/RELEASE-0.6.19.md) · [0.6.18](docs/RELEASE-0.6.18.md) · [0.6.17](docs/RELEASE-0.6.17.md) · [0.6.16](docs/RELEASE-0.6.16.md) · [0.6.15](docs/RELEASE-0.6.15.md) · [0.6.14](docs/RELEASE-0.6.14.md) · [0.6.13](docs/RELEASE-0.6.13.md) · [0.6.12](docs/RELEASE-0.6.12.md) · [0.6.11](docs/RELEASE-0.6.11.md) · [0.6.10](docs/RELEASE-0.6.10.md) · [0.6.9](docs/RELEASE-0.6.9.md) · [0.6.8](docs/RELEASE-0.6.8.md) · [0.6.7](docs/RELEASE-0.6.7.md) · [0.6.6](docs/RELEASE-0.6.6.md) · [0.6.5](docs/RELEASE-0.6.5.md) · [0.6.4](docs/RELEASE-0.6.4.md) · [0.6.3](docs/RELEASE-0.6.3.md) · [0.6.2](docs/RELEASE-0.6.2.md) · [0.6.1](docs/RELEASE-0.6.1.md)。
 
 ## 数据与反馈
 
