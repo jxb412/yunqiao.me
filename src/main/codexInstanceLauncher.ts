@@ -14,12 +14,14 @@ const exec = promisify(execFile);
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const marker = (id: string) => '--yunqiao-codex-instance=' + id;
 const alreadyOpen = '此实例已经打开。请先在该实例中退出，再重新打开以加载最新配置。';
+const normalizedImage = (file: string) => path.win32.normalize(file).toLowerCase();
 class LaunchError extends Error {}
 const system32 = () => path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
 
 async function powershell(source: string, data: unknown, timeout = 20000, signal?: AbortSignal): Promise<string> {
   const input = Buffer.from(JSON.stringify(data)).toString('base64');
   const script = `$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${input}')) | ConvertFrom-Json
 ${source}`;
@@ -48,21 +50,16 @@ $rows = @(foreach ($p in @(Get-AppxPackage | Where-Object { $_.InstallLocation -
 ConvertTo-Json -InputObject $rows -Compress
 `;
 
-async function windowsAliasTarget(command: string, family: string, appId?: string): Promise<string | undefined> {
-  // Node follows this Windows reparse tag in existsSync/stat and can report an
-  // installed alias as missing. lstat checks the registration entry itself.
-  try { if (!fs.lstatSync(command, { throwIfNoEntry: false })) return undefined; } catch { return undefined; }
-  // IO_REPARSE_TAG_APPEXECLINK includes the actual package, app ID and executable.
-  // Verify its data before a process inheriting the selected credential can start.
-  const { stdout } = await exec(path.win32.join(system32(), 'fsutil.exe'), ['reparsepoint', 'query', command], { windowsHide: true, timeout: 20000 }).catch(() => ({ stdout: '' }));
-  if (!/0x8000001b\b/i.test(stdout)) return undefined;
-  const bytes = Array.from(stdout.matchAll(/^\s*[\da-f]{4,8}:\s*((?:[\da-f]{2}[ \t]+){1,16})/gim), line => line[1].replace(/\s+/g, '')).join('');
-  const [targetFamily, aumid, target] = Buffer.from(bytes, 'hex').subarray(4).toString('utf16le').split('\0');
-  if (targetFamily !== family || !aumid?.startsWith(family + '!') || (appId && aumid !== family + '!' + appId)) return undefined;
-  if (target && path.win32.isAbsolute(target) && /^(?:ChatGPT(?: Beta)?|Codex)\.exe$/i.test(path.win32.basename(target))) return target;
+function windowsAliasTarget(command: string): string | undefined {
+  // libuv exposes an AppExecLink's registered executable via readlink. stat/exists
+  // can follow the protected package entry and report an installed alias as missing.
+  try {
+    const target = fs.readlinkSync(command);
+    if (path.win32.isAbsolute(target) && /^(?:ChatGPT(?: Beta)?|Codex)\.exe$/i.test(path.win32.basename(target))) return target;
+  } catch { return undefined; }
 }
 
-async function officialStoreAliases() {
+function officialStoreAliases() {
   const local = process.env.LOCALAPPDATA;
   if (!local || !path.win32.isAbsolute(local)) return [];
   const family = 'OpenAI.Codex_2p2nqsd0c76g0';
@@ -70,8 +67,11 @@ async function officialStoreAliases() {
   const aliases = [];
   for (const name of ['chatgpt-desktop.exe', 'codex.exe', 'codex-desktop.exe']) {
     const command = path.win32.join(folder, name);
-    const target = await windowsAliasTarget(command, family);
-    if (target) aliases.push({ command, target });
+    const target = windowsAliasTarget(command);
+    // Do not trust an arbitrary executable from a user-writable alias folder.
+    const packageDir = target && path.win32.dirname(path.win32.dirname(target));
+    if (target && packageDir && /^OpenAI\.Codex_[\d.]+_(?:x64|x86|arm64|neutral)__2p2nqsd0c76g0$/i.test(path.win32.basename(packageDir)) &&
+        path.win32.basename(path.win32.dirname(packageDir)).toLowerCase() === 'windowsapps') aliases.push({ command, target });
   }
   return aliases;
 }
@@ -80,7 +80,7 @@ async function detectDesktop(): Promise<CodingDesktopDetection> {
   const configured = getDetectionContext().exePath;
   if (!configured && process.platform === 'win32' && !process.env.AURORA_CLIENT_HOME) {
     // The official package-specific entry avoids a full AppX/registry/shortcut scan.
-    for (const { target } of await officialStoreAliases()) {
+    for (const { target } of officialStoreAliases()) {
       const detected = await inspectDesktopAsync(target);
       if (detected.supportsCodexConfig) return detected;
     }
@@ -90,7 +90,7 @@ async function detectDesktop(): Promise<CodingDesktopDetection> {
 
 async function windowsCommand(executable: string): Promise<string> {
   if (!executable.split(/[\\/]/).some(segment => segment.toLowerCase() === 'windowsapps')) return executable;
-  const official = (await officialStoreAliases()).find(alias => alias.target.toLowerCase() === executable.toLowerCase());
+  const official = officialStoreAliases().find(alias => normalizedImage(alias.target) === normalizedImage(executable));
   if (official) return official.command;
   const failure = new LaunchError('此商店安装的桌面执行别名不可用，请在 Windows 设置的“应用执行别名”中启用官方桌面程序，或重新安装客户端。');
   try {
@@ -100,8 +100,8 @@ async function windowsCommand(executable: string): Promise<string> {
     for (const { family, appId, alias } of aliases) {
       if (!/^[a-z0-9_.-]+$/i.test(family) || !/^[a-z0-9_.-]+$/i.test(appId) || !/^[a-z0-9_.-]+\.exe$/i.test(alias)) continue;
       const command = path.win32.join(local, 'Microsoft', 'WindowsApps', family, alias);
-      const target = await windowsAliasTarget(command, family, appId);
-      if (target?.toLowerCase() === executable.toLowerCase()) return command;
+      const target = windowsAliasTarget(command);
+      if (target && normalizedImage(target) === normalizedImage(executable)) return command;
     }
   } catch { /* Only registered aliases with matching native data can receive credentials. */ }
   throw failure;
@@ -146,10 +146,14 @@ foreach ($p in @(Get-CimInstance Win32_Process -Filter $names -Property SessionI
 const macWindowScript = `ObjC.import('Foundation'); ObjC.import('CoreGraphics');
 function run(argv) {
   const pid = Number(argv[0]);
-  for (let i = 0; i < 400; i++) {
-    const windows = ObjC.deepUnwrap($.CFBridgingRelease($.CGWindowListCopyWindowInfo(17, 0)));
-    if (windows.some(w => w.kCGWindowOwnerPID === pid && w.kCGWindowLayer === 0 && w.kCGWindowBounds.Width > 100 && w.kCGWindowBounds.Height > 100)) return 'ready';
-    delay(0.25);
+  for (var i = 0; i < 400; i++) {
+    // CGWindowListCopyWindowInfo is toll-free bridged to NSArray by JXA.
+    var windows = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(17, 0));
+    for (var j = 0; j < windows.length; j++) {
+      var w = windows[j], b = w.kCGWindowBounds;
+      if (Number(w.kCGWindowOwnerPID) === pid && Number(w.kCGWindowLayer) === 0 && b && b.Width > 100 && b.Height > 100) return 'ready';
+    }
+    $.NSThread.sleepForTimeInterval(0.25);
   }
   return 'timeout';
 }`;

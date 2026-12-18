@@ -16,6 +16,7 @@ if (!['win32', 'darwin'].includes(process.platform)) {
 const repo = path.resolve(import.meta.dirname, '..');
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'yunqiao-codex-windows-')));
 const profiles = [];
+let launchAttempted = false;
 const common = { absWorkingDir: repo, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' };
 const cocoaFixture = process.argv[2] === '--cocoa-fixture';
 function fixtureProcesses(close = false) {
@@ -24,6 +25,7 @@ function fixtureProcesses(close = false) {
   // Only children of this Node process with one of our freshly generated UUIDs qualify.
   if (process.platform === 'win32') {
     const script = `$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
 $owner=${process.pid}
 $ids=@('${ids.join("','")}')
 $found=@(foreach($row in @(Get-CimInstance Win32_Process -Filter ("ParentProcessId="+$owner))) {
@@ -103,8 +105,14 @@ try {
     fs.writeFileSync(path.join(codexHome, 'config.toml'), 'cli_auth_credentials_store = "file"\nsqlite_home = ' + JSON.stringify(sqliteHome) + '\n');
     profiles.push({ id: randomUUID(), codexHome, userDataDir, sqliteHome, env: {} });
   }
-  const results = await Promise.all(profiles.map(profile => launchCodexInstance(profile, () => profile)));
+  const results = await Promise.all(profiles.map(profile => launchCodexInstance(profile, () => { launchAttempted = true; return profile; })));
   for (const result of results) console.log(result.message);
+  if (cocoaFixture && results.some(result => !result.ok)) {
+    for (const pid of fixtureProcesses()) {
+      try { console.log('Cocoa fixture window probe:', pid, await native.window(pid, 'darwin', new AbortController().signal)); }
+      catch (error) { console.log('Cocoa fixture window probe:', String(error.stderr || error.message).slice(0, 1200)); }
+    }
+  }
   for (const result of results) assert.ok(result.ok, result.message);
   console.log('Verified independent startup windows');
   const pids = fixtureProcesses();
@@ -124,9 +132,11 @@ try {
   console.log('PASS: two simultaneous native desktop windows with separate Chromium profiles and SQLite data; repeated launch preserves running configuration');
   console.log('Window process IDs:', ...pids);
 } finally {
-  fixtureProcesses(true);
-  const deadline = Date.now() + 15000;
-  while (fixtureProcesses().length && Date.now() < deadline) await sleep(100);
-  assert.equal(fixtureProcesses().length, 0, 'Timed out waiting for disposable windows to close');
+  if (launchAttempted) {
+    fixtureProcesses(true);
+    const deadline = Date.now() + 15000;
+    while (fixtureProcesses().length && Date.now() < deadline) await sleep(100);
+    assert.equal(fixtureProcesses().length, 0, 'Timed out waiting for disposable windows to close');
+  }
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 15, retryDelay: 250 });
 }
