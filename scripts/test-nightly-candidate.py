@@ -62,6 +62,37 @@ class CandidateTests(unittest.TestCase):
                 c.propose(self.root, {'complete': False})
             model.assert_not_called()
 
+    def test_pull_requests_and_review_comments_reach_both_assessment_stages(self):
+        data = evidence(False)
+        sources = data['repositories'][c.REPOSITORIES[0]]['sources']
+        pr = 'https://github.com/farion1231/cc-switch/pull/12'
+        links = [pr, pr + '#issuecomment-13', pr + '#discussion_r14']
+        for kind, url in zip(c.PR_SOURCES, links):
+            sources[kind] = {'items': [dict(title='配置路径建议', excerpt='保留已有路径', url=url)]}
+        sources['pull_requests']['items'][0].update(activity='opened', state='open', time='2026-12-16T10:00:00Z')
+        with patch.object(c, 'request_model', side_effect=[
+            dict(self.selection, sources=links), dict(self.candidate, sources=links)
+        ]) as model:
+            self.assertEqual(c.propose(self.root, data)['sources'], links)
+        for args, _ in model.call_args_list:
+            rows = args[1]['evidence']
+            self.assertEqual([row['kind'] for row in rows], list(c.PR_SOURCES))
+            self.assertEqual(rows[0]['state_at_cutoff'], 'open')
+            self.assertEqual(rows[0]['activity'], 'opened')
+
+    def test_each_source_keeps_its_full_sample_budget(self):
+        data = evidence(False)
+        for repo, report in data['repositories'].items():
+            for kind in c.BASE_SOURCES + c.PR_SOURCES:
+                report['sources'][kind] = {'items': [
+                    dict(title='示例', excerpt='反馈', url=f'https://github.com/{repo}/pull/{n}',
+                         state='merged', activity='merged', time='2026-12-16T11:00:00Z')
+                    for n in range(c.SAMPLE_SIZE)]}
+        self.assertEqual(len(c.evidence_rows(data)), len(c.REPOSITORIES) * 9 * c.SAMPLE_SIZE)
+        report['sources']['pull_requests']['items'].append(report['sources']['pull_requests']['items'][0])
+        with self.assertRaisesRegex(ValueError, 'per-source'):
+            c.evidence_rows(data)
+
     def test_unrelated_path_and_invented_evidence_rejected(self):
         for field, value in [('paths', ['../../private.txt']), ('sources', ['https://unrelated.invalid/'])]:
             with patch.object(c, 'request_model', return_value={**self.selection, field: value}) as model:
