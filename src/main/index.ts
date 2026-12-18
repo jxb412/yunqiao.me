@@ -8,6 +8,8 @@ import { AuroraStore, DEFAULT_SETTINGS, getStore, setDataDir } from '../core/sto
 import { memberAction, startMemberSessionMaintenance } from './member.js';
 import { describeClientLifecycle, restartClient } from './clientLifecycle.js';
 import { selectClientDesktop } from './clientDesktopSelection.js';
+import { codexInstanceIdentity, listCodexInstances, prepareCodexInstance, saveCodexInstance } from '../core/codexInstances.js';
+import { launchCodexInstance } from './codexInstanceLauncher.js';
 import { runtimeFor } from '../core/extensions/runtime.js';
 import { syncLocalClients } from '../core/localClients.js';
 import { getCoexistCatalog, isCodexCoexistConfigured } from '../core/gateway/coexist.js';
@@ -26,6 +28,7 @@ let win: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let gateway: GatewayServer | null = null;
 let store: AuroraStore = getStore();
+const startingCodexInstances = new Set<string>();
 let gatewayError = '';
 let quitting = false;
 let gatewayChange: Promise<void> | null = null;
@@ -163,6 +166,24 @@ async function handleAction(action: string, payload: any) {
     return shared;
   }
   switch (action) {
+    case 'codexInstances.list': return listCodexInstances(store);
+    case 'codexInstances.save': {
+      if (payload?.id && startingCodexInstances.has(codexInstanceIdentity(store, payload.id).userDataDir)) {
+        throw new Error('此实例正在启动，请稍后再保存配置。');
+      }
+      return saveCodexInstance(store, payload);
+    }
+    case 'codexInstances.launch': {
+      const source = store;
+      const identity = codexInstanceIdentity(source, payload?.id);
+      if (startingCodexInstances.has(identity.userDataDir)) return { ok: false, message: '此实例正在启动，请稍候。' };
+      startingCodexInstances.add(identity.userDataDir);
+      try {
+        return await launchCodexInstance(identity, () => prepareCodexInstance(source, identity.id));
+      } finally {
+        startingCodexInstances.delete(identity.userDataDir);
+      }
+    }
     case 'agent.desktop.select': return selectClientDesktop(store, payload, {
       platform: process.platform, ownExecutable: process.execPath,
       choose: options => win && !win.isDestroyed() ? dialog.showOpenDialog(win, options) : dialog.showOpenDialog(options), disconnect: () => runtimeFor(store).disconnect(),

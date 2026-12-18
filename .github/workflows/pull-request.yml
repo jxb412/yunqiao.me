@@ -49,6 +49,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install playwright
+      - name: Verify isolated Codex window launches on macOS
+        if: matrix.target == 'mac'
+        run: node scripts/test-codex-instance-launch-native.mjs --cocoa-fixture
       - run: node scripts/test-core-all.mjs
       - run: pnpm build
       - run: node scripts/test-desktop-shell.mjs

@@ -1,12 +1,58 @@
 diff --git a/templates/nsis/portable.nsi b/templates/nsis/portable.nsi
-index e5436bb0f810058b52e15ce65b3d256f86dabc6f..1c64aee83d6c235d52f2a4e3c28855b900cefdfa 100644
 --- a/templates/nsis/portable.nsi
 +++ b/templates/nsis/portable.nsi
-@@ -84,8 +84,20 @@ Section
+@@ -8,6 +8,25 @@
+ RequestExecutionLevel ${REQUEST_EXECUTION_LEVEL}
+ 
+ Function .onInit
++  # NSIS 3.0.4.1 deletes its temporary file before making the plugin directory.
++  # FileOpen a (OPEN_ALWAYS, FILE_SHARE_READ) serializes this allocation without
++  # truncating a pre-existing file. Only the handle, not the lock file, is live.
++  StrCpy $R2 400
++yunqiao_init_retry:
++  ClearErrors
++  FileOpen $R1 "$TEMP\YunQiaoAI-portable-init.lock" a
++  IfErrors 0 yunqiao_init_locked
++  IntOp $R2 $R2 - 1
++  IntCmp $R2 0 yunqiao_init_failed
++  Sleep 25
++  Goto yunqiao_init_retry
++yunqiao_init_failed:
++  MessageBox MB_OK|MB_ICONSTOP "Could not reserve a portable startup directory. Check the TEMP directory and try again." /SD IDOK
++  SetErrorLevel 1
++  Quit
++yunqiao_init_locked:
++  InitPluginsDir
++  FileClose $R1
+   !ifndef SPLASH_IMAGE
+     SetSilent silent
+   !endif
+@@ -16,8 +35,6 @@
+ FunctionEnd
+ 
+ Function .onGUIInit
+-  InitPluginsDir
+-
+   !ifdef SPLASH_IMAGE
+     File /oname=$PLUGINSDIR\splash.bmp "${SPLASH_IMAGE}"
+     BgImage::SetBg $PLUGINSDIR\splash.bmp
+@@ -35,8 +52,7 @@
+     StrCpy $INSTDIR "$TEMP\${UNPACK_DIR_NAME}"
    !endif
  
- 	ExecWait "$INSTDIR\${APP_EXECUTABLE_FILENAME} $R0" $0
+-  RMDir /r $INSTDIR
+-  SetOutPath $INSTDIR
++  SetOutPath "$INSTDIR"
+ 
+   !ifdef APP_DIR_64
+     !ifdef APP_DIR_ARM64
+@@ -83,9 +99,21 @@
+     BgImage::Destroy
+   !endif
+ 
+-	ExecWait "$INSTDIR\${APP_EXECUTABLE_FILENAME} $R0" $0
 -  SetErrorLevel $0
++  ExecWait '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" $R0' $0
  
    SetOutPath $EXEDIR
 -	RMDir /r $INSTDIR

@@ -34,7 +34,7 @@ const NAV: Array<{ group: string; items: Array<{ id: PageId; label: string; icon
   ] },
   { group: '能力扩展', items: [
     { id: 'plugins', label: '插件中心', icon: 'puzzle', hint: '管理请求处理插件' },
-    { id: 'codex', label: '桌面工作台', icon: 'bolt', hint: '会话诊断、Skills 与配置' },
+    { id: 'codex', label: '桌面工作台', icon: 'bolt', hint: 'Codex 多开、会话诊断、Skills 与配置' },
     { id: 'accounts', label: '本地账号', icon: 'user', hint: '查看客户端本地登录状态' },
     { id: 'usage', label: '用量与账单', icon: 'chart', hint: '请求、Token 与估算费用' },
   ] },

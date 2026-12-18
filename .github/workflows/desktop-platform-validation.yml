@@ -61,6 +61,7 @@ jobs:
       - run: node scripts/test-desktop-macos.mjs
         if: ${{ !cancelled() }}
       - run: node scripts/test-client-lifecycle-macos-native.mjs
+      - run: node scripts/test-codex-instance-launch-native.mjs --cocoa-fixture
         if: ${{ !cancelled() }}
       - run: pnpm build
         id: build
@@ -71,6 +72,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           python scripts/test-client-restart-ui.py
+          python scripts/test-codex-instances-ui.py
           python scripts/test-desktop-setup-ui.py
           python scripts/test-client-diagnostics-ui.py
           python scripts/test-client-connections-ui.py

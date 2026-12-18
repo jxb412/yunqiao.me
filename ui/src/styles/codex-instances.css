@@ -1,0 +1,14 @@
+.codex-instances .section-heading, .codex-instance-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.codex-instances > .muted { font-size: 12px; line-height: 1.7; }
+.codex-instance { padding: 16px 0; border-top: 1px solid var(--stroke); overflow-wrap: anywhere; }
+.codex-instance:last-child { padding-bottom: 0; }
+.codex-instance-line > .grow { flex: 1 1 245px; }
+.codex-instance h3 { margin: 0 0 6px; font-size: 14px; }
+.codex-instance dl, .codex-instance dl div { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; }
+.codex-instance dl { column-gap: 16px; font-size: 12px; }
+.codex-instance dt { color: var(--muted); }
+.codex-instance dd { margin: 0; color: var(--text-2); }
+.codex-instance-result, .codex-instance-error { margin: 10px 0 0; font-size: 12px; }
+.codex-instance-result { color: var(--ok); }
+.codex-instance-error { color: var(--warn); }
+.codex-instance-empty { padding: 18px 0 0; border-top: 1px solid var(--stroke); color: var(--muted); }

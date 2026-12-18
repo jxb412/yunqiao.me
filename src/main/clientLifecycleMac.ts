@@ -97,6 +97,17 @@ function applicationIdentity(application) {
   return { pid: Number(application.processIdentifier), executable: urlPath(application.executableURL), bundlePath: urlPath(application.bundleURL), bundleId: stringValue(application.bundleIdentifier), launched: launched ? String(Number(launched.timeIntervalSince1970)) : '' };
 }
 function sameApplication(actual, target) { return actual.executable === target.executable && actual.bundlePath === target.bundlePath && actual.bundleId === target.bundleId; }
+function isCodexInstance(pid) {
+  var task = $.NSTask.alloc.init, output = $.NSPipe.pipe;
+  task.launchPath = '/bin/ps'; task.arguments = $(['-ww', '-p', String(pid), '-o', 'command=']);
+  task.standardOutput = output; task.standardError = $.NSPipe.pipe;
+  task.launch;
+  var bytes = output.fileHandleForReading.readDataToEndOfFile;
+  task.waitUntilExit;
+  if (Number(task.terminationStatus) !== 0) return null;
+  var command = stringValue($.NSString.alloc.initWithDataEncoding(bytes, $.NSUTF8StringEncoding)).trim();
+  return command ? /(?:^| )--yunqiao-codex-instance=[a-f0-9-]{36}(?: |$)/i.test(command) : null;
+}
 function run(argv) {
   var data = JSON.parse(argv[0]), requestedTarget = data.target;
   // Foundation and POSIX realpath can choose different spellings for /private/var.
@@ -110,6 +121,7 @@ function run(argv) {
     if (!application || application.isTerminated) return JSON.stringify({ result: 'gone' });
     var actual = applicationIdentity(application), information = processInfo(actual.pid);
     if (!sameApplication(actual, target) || !actual.launched || !information || information.uid !== data.ownerUid || expected.ownerSid !== 'uid:' + information.uid || expected.started !== actual.launched + '|' + information.started || protectedProcesses[actual.pid]) return JSON.stringify({ result: 'changed' });
+    if (requestedTarget.agentId === 'chatgpt-desktop' && isCodexInstance(actual.pid) !== false) return JSON.stringify({ result: 'changed' });
     // Force only this revalidated application instance. A tray-only application
     // or an application refusing normal quit must still release its old config.
     return JSON.stringify({ result: application.forceTerminate ? 'requested' : 'blocked' });
@@ -127,6 +139,11 @@ function run(argv) {
     var information = processInfo(actual.pid);
     if (!information) { uncertain = true; continue; }
     if (information.uid !== data.ownerUid) continue;
+    if (requestedTarget.agentId === 'chatgpt-desktop') {
+      var managed = isCodexInstance(actual.pid);
+      if (managed === null) { uncertain = true; continue; }
+      if (managed) continue;
+    }
     processes.push({ pid: actual.pid, executable: requestedTarget.executable, bundlePath: requestedTarget.bundlePath, bundleId: actual.bundleId,
       started: actual.launched + '|' + information.started, ownerSid: 'uid:' + information.uid, sessionId: 0, hasWindow: false, protected: !!protectedProcesses[actual.pid] });
   }
