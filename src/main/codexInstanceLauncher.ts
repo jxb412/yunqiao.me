@@ -1,0 +1,182 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { getDetectionContext } from '../core/agents/adapters.js';
+import type { CodingDesktopDetection } from '../core/desktopDetection.js';
+import { inspectDesktopAsync } from '../core/readOnlyJobs.js';
+import type { prepareCodexInstance } from '../core/codexInstances.js';
+
+type Prepared = ReturnType<typeof prepareCodexInstance>;
+type Identity = Pick<Prepared, 'id' | 'userDataDir'>;
+type Result = { ok: boolean; message: string };
+const exec = promisify(execFile);
+const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const marker = (id: string) => '--yunqiao-codex-instance=' + id;
+const alreadyOpen = '此实例已经打开。请先在该实例中退出，再重新打开以加载最新配置。';
+class LaunchError extends Error {}
+const system32 = () => path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+
+async function powershell(source: string, data: unknown, timeout = 20000, signal?: AbortSignal): Promise<string> {
+  const input = Buffer.from(JSON.stringify(data)).toString('base64');
+  const script = `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$d = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${input}')) | ConvertFrom-Json
+${source}`;
+  const binary = path.win32.join(system32(), 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const { stdout } = await exec(binary, ['-NoProfile', '-NoLogo', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, timeout, signal });
+  return stdout.trim();
+}
+
+// Use only the registered execution alias for this exact main executable. App activation
+// through Explorer uses the default environment and can route back to another open window.
+const packageAliasScript = `
+$rows = @(foreach ($p in @(Get-AppxPackage | Where-Object { $_.InstallLocation -and $d.exe.StartsWith($_.InstallLocation.TrimEnd('\\') + '\\', [StringComparison]::OrdinalIgnoreCase) })) {
+  $manifest = Get-AppxPackageManifest -Package $p.PackageFullName
+  foreach ($app in $manifest.Package.Applications.Application) {
+    if (!$app.Executable -or [IO.Path]::GetFullPath((Join-Path $p.InstallLocation $app.Executable)) -ine $d.exe) { continue }
+    foreach ($extension in $app.Extensions.Extension) {
+      if ($extension.Category -ne 'windows.appExecutionAlias' -or ($extension.Executable -and [IO.Path]::GetFullPath((Join-Path $p.InstallLocation $extension.Executable)) -ine $d.exe)) { continue }
+      foreach ($item in $extension.AppExecutionAlias.ExecutionAlias) {
+        if ($item.Alias -match '^[a-z0-9._-]+[.]exe$') {
+          [pscustomobject]@{ family=$p.PackageFamilyName; appId=$app.Id; alias=$item.Alias }
+        }
+      }
+    }
+  }
+})
+ConvertTo-Json -InputObject $rows -Compress
+`;
+
+async function windowsCommand(executable: string): Promise<string> {
+  if (!executable.split(/[\\/]/).some(segment => segment.toLowerCase() === 'windowsapps')) return executable;
+  const failure = new LaunchError('此商店安装的桌面执行别名不可用，请在 Windows 设置的“应用执行别名”中启用官方桌面程序，或重新安装客户端。');
+  try {
+    const aliases = JSON.parse(await powershell(packageAliasScript, { exe: executable }));
+    const local = process.env.LOCALAPPDATA;
+    if (!local || !path.win32.isAbsolute(local) || !Array.isArray(aliases)) throw failure;
+    for (const { family, appId, alias } of aliases) {
+      if (!/^[a-z0-9_.-]+$/i.test(family) || !/^[a-z0-9_.-]+$/i.test(appId) || !/^[a-z0-9_.-]+\.exe$/i.test(alias)) continue;
+      const command = path.win32.join(local, 'Microsoft', 'WindowsApps', family, alias);
+      // IO_REPARSE_TAG_APPEXECLINK includes the actual package, app ID and executable.
+      // Verify its data before a process inheriting the selected credential can start.
+      const { stdout } = await exec(path.win32.join(system32(), 'fsutil.exe'), ['reparsepoint', 'query', command], { windowsHide: true, timeout: 5000 }).catch(() => ({ stdout: '' }));
+      if (!/0x8000001b\b/i.test(stdout)) continue;
+      const bytes = Array.from(stdout.matchAll(/^\s*[\da-f]{4,8}:\s*((?:[\da-f]{2}[ \t]+){1,16})/gim), line => line[1].replace(/\s+/g, '')).join('');
+      const [targetFamily, aumid, target] = Buffer.from(bytes, 'hex').subarray(4).toString('utf16le').split('\0');
+      if (targetFamily === family && aumid === family + '!' + appId && target?.toLowerCase() === executable.toLowerCase()) return command;
+    }
+  } catch { /* Only registered aliases with matching native data can receive credentials. */ }
+  throw failure;
+}
+
+async function resolveCommand(found: CodingDesktopDetection, platform: NodeJS.Platform): Promise<string> {
+  if (!found.installed || !found.executable) throw new LaunchError('未找到 Codex 桌面版，请先安装，或在客户端设置中选择桌面主程序。');
+  if (!found.supportsCodexConfig) throw new LaunchError('所选桌面版未检测到 Codex 编程能力，请选择 Codex 桌面版或支持编程的新版 ChatGPT。');
+  const exe = fs.realpathSync.native(found.executable);
+  if (exe === fs.realpathSync.native(process.execPath)) throw new LaunchError('请选择 Codex 桌面主程序。');
+  if (platform === 'darwin') {
+    if (!found.bundlePath || !/^(?:ChatGPT(?: Beta)?|Codex)\.app$/i.test(path.basename(found.bundlePath)) || !found.bundleId ||
+      path.dirname(exe) !== path.join(fs.realpathSync.native(found.bundlePath), 'Contents', 'MacOS')) throw new LaunchError('未能确认 Codex 应用包的桌面主程序。');
+    return exe;
+  }
+  if (!/^(?:ChatGPT(?: Beta)?|Codex)\.exe$/i.test(path.basename(exe))) throw new LaunchError('请选择 Codex 桌面主程序。');
+  return windowsCommand(exe);
+}
+
+async function isRunning(id: string, platform: NodeJS.Platform): Promise<boolean> {
+  const switchName = marker(id);
+  if (platform === 'win32') {
+    const result = await powershell(`
+$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+$names = "Name='ChatGPT.exe' OR Name='ChatGPT Beta.exe' OR Name='Codex.exe'"
+$pattern = '(?:^|[\\s"])' + [Regex]::Escape($d.marker) + '(?=$|[\\s"])'
+foreach ($p in @(Get-CimInstance Win32_Process -Filter $names -Property SessionId,CommandLine)) {
+  if ($p.SessionId -eq $session -and $p.CommandLine -match $pattern) { 'running'; exit }
+}
+'closed'`, { marker: switchName });
+    if (result === 'running') return true;
+    if (result === 'closed') return false;
+    throw new Error();
+  }
+  // The UUID marker survives toolbox restarts and version changes. pgrep emits only PIDs.
+  try {
+    await exec('/usr/bin/pgrep', ['-U', String(process.getuid!()), '-f', '(^|[[:space:]])' + switchName + '([[:space:]]|$)'], { timeout: 5000 });
+    return true;
+  } catch (error) { if ((error as { code?: number }).code === 1) return false; throw error; }
+}
+
+const macWindowScript = `ObjC.import('Foundation'); ObjC.import('CoreGraphics');
+function run(argv) {
+  const pid = Number(argv[0]);
+  for (let i = 0; i < 240; i++) {
+    const windows = ObjC.deepUnwrap($.CFBridgingRelease($.CGWindowListCopyWindowInfo(17, 0)));
+    if (windows.some(w => w.kCGWindowOwnerPID === pid && w.kCGWindowLayer === 0 && w.kCGWindowBounds.Width > 100 && w.kCGWindowBounds.Height > 100)) return 'ready';
+    delay(0.25);
+  }
+  return 'timeout';
+}`;
+
+async function waitForWindow(pid: number, platform: NodeJS.Platform, signal: AbortSignal): Promise<boolean> {
+  if (platform === 'darwin') {
+    const { stdout } = await exec('/usr/bin/osascript', ['-l', 'JavaScript', '-e', macWindowScript, String(pid)], { timeout: 65000, signal });
+    return stdout.trim() === 'ready';
+  }
+  const source = `
+$p = Get-Process -Id $d.pid -ErrorAction SilentlyContinue
+if (!$p) { 'gone'; exit }
+$null = $p.Handle
+$clock = [Diagnostics.Stopwatch]::StartNew()
+while ($clock.ElapsedMilliseconds -lt 60000) {
+  $p.Refresh()
+  if ($p.HasExited) { 'gone'; exit }
+  if ($p.MainWindowHandle -ne 0) { 'ready'; exit }
+  Start-Sleep -Milliseconds 250
+}
+'timeout'`;
+  return (await powershell(source, { pid }, 65000, signal)) === 'ready';
+}
+
+function nativeStart(command: string, args: string[], profile: Prepared) {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (!/^(?:ELECTRON_|CODEX_|OPENAI_|CHATGPT_|YUNQIAO_|VSCODE_|NODE_OPTIONS$|NODE_PATH$)/i.test(name)) env[name] = value;
+  }
+  Object.assign(env, profile.env, {
+    CODEX_HOME: profile.codexHome, CODEX_SQLITE_HOME: profile.sqliteHome, CODEX_ELECTRON_USER_DATA_PATH: profile.userDataDir,
+  });
+  return spawn(command, args, { env, cwd: profile.codexHome, detached: true, shell: false, stdio: 'ignore', windowsHide: false });
+}
+
+export const nativeCodexInstanceRuntime = {
+  platform: process.platform,
+  detect: () => inspectDesktopAsync(getDetectionContext().exePath),
+  command: resolveCommand,
+  running: isRunning,
+  start: nativeStart,
+  window: waitForWindow,
+};
+
+/** Only the main process supplies the identity, configuration callback and optional test runtime. */
+export async function launchCodexInstance(identity: Identity, prepare: () => Prepared, runtime = nativeCodexInstanceRuntime): Promise<Result> {
+  try {
+    if (!uuid.test(identity.id) || !path.isAbsolute(identity.userDataDir)) throw new LaunchError('实例标识无效。');
+    if (!['win32', 'darwin'].includes(runtime.platform)) throw new LaunchError('桌面多开支持 Windows 和 macOS。');
+    const command = await runtime.command(await runtime.detect(), runtime.platform);
+    try {
+      if (await runtime.running(identity.id, runtime.platform)) return { ok: false, message: alreadyOpen };
+    } catch { throw new LaunchError('无法确认此实例是否已经打开，请检查客户端进程后重试。'); }
+    const profile = prepare();
+    if (profile.id !== identity.id || profile.userDataDir !== identity.userDataDir) throw new LaunchError('实例目录已变化，请重新打开实例列表。');
+    const child = runtime.start(command, [marker(identity.id), '--user-data-dir=' + profile.userDataDir], profile);
+    const controller = new AbortController();
+    const exited = new Promise<false>(resolve => { child.once('error', () => resolve(false)); child.once('exit', () => resolve(false)); });
+    try {
+      const ready = child.pid && await Promise.race([exited, runtime.window(child.pid, runtime.platform, controller.signal)]);
+      if (!ready || child.exitCode !== null || child.signalCode !== null) throw new LaunchError('未确认此实例的独立桌面窗口。请检查客户端是否已退出、仍在启动，或此版本是否限制多开。');
+      return { ok: true, message: '已打开此实例的独立桌面窗口。' };
+    } finally { controller.abort(); child.unref(); }
+  } catch (error) {
+    return { ok: false, message: error instanceof LaunchError ? error.message : '实例启动失败，请检查桌面程序、实例配置、供应商密钥和目录权限。' };
+  }
+}

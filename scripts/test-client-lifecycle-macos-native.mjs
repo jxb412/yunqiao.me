@@ -120,8 +120,17 @@ try {
     const discovered = await runtime.resolveTarget(payload.agentId, { installed: false, configured: false }); assert.equal(discovered.bundlePath, target.bundle);
     assert.equal(await runtime.resolveTarget('workbuddy', { installed: false, configured: false }), null);
   });
-  await runFile('/usr/bin/open', ['-n', '-a', sentinel.bundle], { timeout: 15000 }); await until(() => alive(sentinel), 'Private sentinel did not start through LaunchServices');
+  await runFile('/usr/bin/open', ['-n', '-a', sentinel.bundle, '--args', '--yunqiao-codex-instance=046d4642-cc94-42a2-8024-d9839c3ddaea'], { timeout: 15000 }); await until(() => alive(sentinel), 'Private sentinel did not start through LaunchServices');
   const sentinelPid = Number(text(path.join(sentinel.state, 'pid')));
+  await check('Default Codex restart excludes managed instances and native close rechecks their marker', async () => {
+    const ordinary = await runtime.resolveTarget('claude-desktop', { ...detected, command: sentinel.bundle });
+    const instance = (await runtime.listProcesses(ordinary)).processes.find(row => row.pid === sentinelPid);
+    assert(instance);
+    const managed = { ...ordinary, agentId: 'chatgpt-desktop' };
+    assert.deepEqual(await runtime.listProcesses(managed), { processes: [], uncertain: false });
+    assert.equal(await runtime.closeProcess(managed, instance), 'changed');
+    assert(alive(sentinel));
+  });
   await check('LaunchServices starts the private target and AppKit verifies exact bundle/executable/UID identity', async () => {
     const result = await lifecycle.restartClient(payload); if (!result.ok) await diagnostic([target, sentinel]); assert.equal(result.ok, true, result.message); assert.equal(result.operation, 'started');
     await until(() => alive(target), 'Private target did not initialize');

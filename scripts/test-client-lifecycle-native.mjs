@@ -81,8 +81,8 @@ internal static class WindowlessFixture {
   await runFile(compiler, ['/nologo', '/target:winexe', '/optimize+', '/out:' + f.exe, source], { windowsHide: true, timeout: 20000 });
 }
 
-async function startSentinel(f) {
-  const child = spawn(f.exe, [], { cwd: f.dir, detached: true, stdio: 'ignore', windowsHide: true });
+async function startSentinel(f, args = []) {
+  const child = spawn(f.exe, args, { cwd: f.dir, detached: true, stdio: 'ignore', windowsHide: true });
   await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
   child.unref();
   await waitFor(() => alive(f), 'Private sentinel did not start');
@@ -173,7 +173,15 @@ try {
   await assert.rejects(runtime.resolveTarget('claude-desktop', { ...detected, command: shortcut }), /快捷方式包含额外启动参数/);
   console.log('PASS native shortcut COM resolves an exact target and rejects added arguments'); passed++;
 
-  await startSentinel(sentinel);
+  await startSentinel(sentinel, ['--yunqiao-codex-instance=046d4642-cc94-42a2-8024-d9839c3ddaea']);
+  const sentinelTarget = await runtime.resolveTarget('claude-desktop', { ...detected, command: sentinel.exe });
+  const privateInstance = (await runtime.listProcesses(sentinelTarget)).processes.find(row => row.pid === Number(read(sentinel.ready)));
+  assert(privateInstance);
+  const codexTarget = { ...sentinelTarget, agentId: 'chatgpt-desktop' };
+  assert.deepEqual(await runtime.listProcesses(codexTarget), { processes: [], uncertain: false });
+  assert.equal(await runtime.closeProcess(codexTarget, privateInstance), 'changed');
+  assert(alive(sentinel));
+  console.log('PASS default restart excludes a managed Codex window and native close rechecks its marker'); passed++;
   const first = await lifecycle.restartClient({ agentId: 'claude-desktop' });
   assert.equal(first.ok, true, first.message); assert.equal(first.operation, 'started');
   await waitFor(() => alive(selected), 'Selected private fixture did not start');

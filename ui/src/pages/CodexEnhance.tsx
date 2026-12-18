@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import HistoryRepair from '../components/HistoryRepair';
 import ContextCompactHint from '../components/ContextCompactHint';
+import CodexInstances from '../components/CodexInstances';
 import { DEFAULT_CHATGPT_CONTEXT_WINDOW, defaultAutoCompactTokenLimit } from '../../../src/core/modelContext';
 import type { PageProps } from '../App';
 import { Btn, Empty, Field, Ico, Modal, Toggle, useToast } from '../components/ui';
@@ -23,10 +24,10 @@ function editableFlags(saved: Record<string, string | undefined>): Record<string
 
 const kinds = { skill: { label: 'Skills 技能', icon: 'bolt', hint: '发现本机已安装的 Codex 技能。', docs: 'https://github.com/openai/skills' }, mcp: { label: 'MCP 服务器', icon: 'plug', hint: '查看 Codex 已配置的工具服务。', docs: 'https://developers.openai.com/codex/mcp/' }, prompt: { label: '全局提示词', icon: 'chat', hint: '维护 AGENTS.md 中的工作约定。', docs: 'https://developers.openai.com/codex/guides/agents-md/' }, plugin: { label: '客户端插件', icon: 'puzzle', hint: '查看本机 ChatGPT / Codex 插件目录。', docs: 'https://developers.openai.com/codex/' } };
 
-export default function CodexEnhance({ go }: PageProps) {
+export default function CodexEnhance({ go, state }: PageProps) {
   const toast = useToast();
   const remote = isWebMode();
-  const [tab, setTab] = useState<'assets' | 'diagnosis' | 'advanced'>('assets');
+  const [tab, setTab] = useState<'assets' | 'instances' | 'diagnosis' | 'advanced'>('assets');
   const [assets, setAssets] = useState<Asset[]>([]);
   const [flags, setFlags] = useState<{ flags: Record<string, string | undefined>; schema: Flag[] } | null>(null);
   const [flagDrafts, setFlagDrafts] = useState<Record<string, string>>({});
@@ -43,7 +44,7 @@ export default function CodexEnhance({ go }: PageProps) {
   const [confirmRepair, setConfirmRepair] = useState(false);
 
   async function load(target = tab) {
-    if (remote || !alive.current || target === 'diagnosis') return;
+    if (remote || !alive.current || (target !== 'assets' && target !== 'advanced')) return;
     const existing = flights.current.get(target);
     if (existing) return existing;
     const action = target === 'assets' ? 'codex.assets' : 'codex.flags', epoch = lifecycle.current;
@@ -103,9 +104,10 @@ export default function CodexEnhance({ go }: PageProps) {
   const defaultContextSaved = flags?.flags.model_context_window === defaultContext
     && flags.flags.model_auto_compact_token_limit === defaultCompactLimit;
   return <>
-    <div className="page-head"><div><div className="eyebrow">DESKTOP WORKSPACE</div><h1>桌面工作台</h1><p>管理本机扩展与工作约定，查看会话状态和客户端配置。</p></div><div className="actions"><Btn onClick={() => go('sessions')}><Ico name="chat" size={14} /> 历史会话</Btn><Btn disabled={remote || loading || !!busy || tab === 'diagnosis'} onClick={() => { void load(); }}><Ico name="refresh" size={14} /> {loading ? '检测中…' : '重新检测'}</Btn></div></div>
+    <div className="page-head"><div><div className="eyebrow">DESKTOP WORKSPACE</div><h1>桌面工作台</h1><p>管理本机扩展、Codex 实例与工作约定，查看会话状态和客户端配置。</p></div><div className="actions"><Btn onClick={() => go('sessions')}><Ico name="chat" size={14} /> 历史会话</Btn>{tab !== 'instances' && <Btn disabled={remote || loading || !!busy || tab === 'diagnosis'} onClick={() => { void load(); }}><Ico name="refresh" size={14} /> {loading ? '检测中…' : '重新检测'}</Btn>}</div></div>
     {remote ? <div className="card"><Empty icon="⌘" title="在电脑客户端管理本地资源" hint="远程控制台不开放本机插件、提示词和数据库写入。请在电脑上的云桥 AI 打开此页；远程查看会话可使用「历史会话」。" /></div> : <>
-      <div className="row" style={{ marginBottom: 20, gap: 8 }}>{([['assets', '资源库', 'puzzle'], ['diagnosis', '会话诊断', 'chat'], ['advanced', '高级设置', 'gear']] as const).map(([id, title, icon]) => <Btn key={id} variant={tab === id ? 'primary' : 'default'} onClick={() => setTab(id)}><Ico name={icon} size={14} /> {title}</Btn>)}</div>
+      <div className="row wrap" style={{ marginBottom: 20, gap: 8 }}>{([['assets', '资源库', 'puzzle'], ['instances', 'Codex 多开', 'cube'], ['diagnosis', '会话诊断', 'chat'], ['advanced', '高级设置', 'gear']] as const).map(([id, title, icon]) => <Btn key={id} variant={tab === id ? 'primary' : 'default'} onClick={() => setTab(id)}><Ico name={icon} size={14} /> {title}</Btn>)}</div>
+      {tab === 'instances' && <CodexInstances platform={state.platform} onProviders={() => go('providers')} />}
       {tab === 'assets' && <>
         <div className="row" style={{ gap: 12, marginBottom: 18 }}><input className="input grow" value={search} onChange={e => setSearch(e.target.value)} placeholder="搜索本机资源名称或说明" aria-label="搜索 Codex 资源" style={{ maxWidth: 390 }} /><div className="grow" /><Btn disabled={!!busy} onClick={editPrompt}><Ico name="plus" size={14} /> 编辑全局提示词</Btn></div>
         {errors['codex.assets'] && <div className="notice warning" role="alert">资源读取失败：{errors['codex.assets']}</div>}

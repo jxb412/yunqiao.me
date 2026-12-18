@@ -41,7 +41,7 @@ export function writeManualConfigBackup(file: string, store: AuroraStore, protec
   const ignoreCase = process.platform === 'win32' || (upperSettings && lowerSettings && upperSettings.ino === lowerSettings.ino && upperSettings.dev === lowerSettings.dev);
   const name = ignoreCase ? relative.toLowerCase() : relative;
   const reserved = storeFiles.has(name) || /^(?:catalog-[\da-f]{20}|codex-api-model-catalog(?:-\d+)?|models_[a-z\d]{8}|before-import-\d+(?:-[\da-f-]+)?)\.json$/i.test(name);
-  const directories = ['usage', 'extensions', 'codex-plus-plugin-market', 'client-configuration-switches', 'client-history-switches', 'client-configuration-locks'];
+  const directories = ['usage', 'extensions', 'codex-plus-plugin-market', 'codex-instances', 'client-configuration-switches', 'client-history-switches', 'client-configuration-locks'];
   const candidates = [...protectedFiles, ...Array.from(storeFiles, name => path.join(storeRoot, name))];
   const selectedStat = fs.statSync(absolute, { throwIfNoEntry: false });
   const isManagedFile = candidates.some(candidate => {

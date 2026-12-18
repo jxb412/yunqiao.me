@@ -234,12 +234,33 @@ for ($depth = 0; $depth -lt 64 -and $ancestorId -gt 0 -and !$protectedIds.Contai
 `;
 const listProcessesScript = processContextScript + `
 $items = @(); $uncertain = $false
-foreach ($row in @(Get-CimInstance Win32_Process -Filter ('Name=''' + ([IO.Path]::GetFileName($inputData.executable)).Replace("'", "''") + '''') -Property ProcessId,Name,SessionId,ExecutablePath)) {
+$query = 'Name=''' + ([IO.Path]::GetFileName($inputData.executable)).Replace("'", "''") + ''''
+$properties = @('ProcessId','Name','SessionId','ExecutablePath')
+if ($inputData.excludeCodexInstances) { $properties += 'CommandLine' }
+$rows = @(Get-CimInstance Win32_Process -Filter $query -Property $properties)
+$instances = @{}
+if ($inputData.excludeCodexInstances) {
+  foreach ($row in $rows) {
+    if ($row.SessionId -eq $currentSession -and $row.CommandLine -match '(?:^|[ "])--yunqiao-codex-instance=[a-f0-9-]{36}(?:$|[ "])') {
+      $instances[[int]$row.ProcessId] = $true
+    }
+  }
+}
+foreach ($row in $rows) {
   if ($row.SessionId -ne $currentSession) { continue }
+  # Electron helpers share the binary and may not repeat the main process arguments.
+  if ($instances.Count) {
+    $ancestor = [int]$row.ProcessId
+    for ($depth = 0; $depth -lt 64 -and $ancestor -gt 0 -and !$instances.ContainsKey($ancestor); $depth++) {
+      if (!$parents.ContainsKey($ancestor)) { break }; $ancestor = $parents[$ancestor]
+    }
+    if ($instances.ContainsKey($ancestor)) { continue }
+  }
   try {
     $owner = Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -ErrorAction Stop
     if ($owner.ReturnValue -ne 0) { throw 'Owner unavailable' }
     if ($owner.Sid -ne $currentSid) { continue }
+    if ($inputData.excludeCodexInstances -and !$row.CommandLine) { throw 'Instance identity unavailable' }
     $process = Get-Process -Id $row.ProcessId -ErrorAction Stop
     $null = $process.Handle
     if (!$process.Path) { throw 'Path unavailable' }
@@ -261,8 +282,11 @@ try {
 # Retain this process handle through identity checks and termination; never kill by image name or a newly looked-up PID.
 $null = $process.Handle
 if ($process.HasExited) { @{ result = 'gone' } | ConvertTo-Json -Compress; exit }
-$row = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$expected.pid) -Property ProcessId,SessionId -ErrorAction Stop
+$row = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$expected.pid) -Property ProcessId,SessionId,CommandLine -ErrorAction Stop
 if (!$row) { @{ result = 'gone' } | ConvertTo-Json -Compress; exit }
+if ($inputData.excludeCodexInstances -and (!$row.CommandLine -or $row.CommandLine -match '(?:^|[ "])--yunqiao-codex-instance=[a-f0-9-]{36}(?:$|[ "])')) {
+  @{ result = 'changed' } | ConvertTo-Json -Compress; exit
+}
 $owner = Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -ErrorAction Stop
 if ($protectedIds.ContainsKey([int]$expected.pid) -or $owner.ReturnValue -ne 0 -or $owner.Sid -ne $currentSid -or $owner.Sid -ne $expected.ownerSid -or $process.SessionId -ne $currentSession -or $process.SessionId -ne $expected.sessionId -or $process.StartTime.ToUniversalTime().Ticks.ToString() -ne $expected.started -or $process.Path -ine $expected.executable) {
   @{ result = 'changed' } | ConvertTo-Json -Compress; exit
@@ -321,7 +345,7 @@ export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
   validateTarget(target) { if (process.platform === 'darwin') return macLifecycle.validateTarget(target); try { return normalized(target.executable) !== normalized(canonical(process.execPath)) && fileIdentity(target.executable) === target.identity; } catch { return false; } },
   async listProcesses(target) {
     if (process.platform === 'darwin') return macLifecycle.listProcesses(target);
-    const found = await script(listProcessesScript, { executable: target.executable });
+    const found = await script(listProcessesScript, { executable: target.executable, excludeCodexInstances: target.agentId === 'chatgpt-desktop' });
     if (!Array.isArray(found.processes) || typeof found.uncertain !== 'boolean') throw new LifecycleError('无法确认客户端进程身份，请手动退出后重试');
     let uncertain = found.uncertain;
     const processes = found.processes.filter((entry: ClientProcess & { pathOnly?: string }) => {
@@ -344,7 +368,7 @@ export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
     // for a PID that has already disappeared. A live PID still needs all native checks.
     try { process.kill(clientProcess.pid, 0); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return 'gone'; }
-    const result = await script(closeProcessScript, { process: clientProcess });
+    const result = await script(closeProcessScript, { process: clientProcess, excludeCodexInstances: target.agentId === 'chatgpt-desktop' });
     if (!['requested', 'gone', 'blocked', 'changed'].includes(result.result)) throw new LifecycleError('客户端强制结束请求未被系统确认');
     return result.result;
   },
