@@ -311,9 +311,26 @@ try {
   });
   await check('Actual configuration backup or write failure still reports failure without touching history or official auth', async () => {
     for (const kind of ['backup', 'write']) {
-      const f = fixture(`config-io-${kind}`), session = f.add(3030), before = snapshot(f), writeFile = fs.writeFileSync; let failed = false;
-      fs.writeFileSync = function(file, ...args) { if (!failed && typeof file === 'string' && (kind === 'backup' ? file.endsWith('.original') : file.startsWith(f.config + '.aurora-'))) { failed = true; throw Object.assign(new Error('fixture-private-refresh'), { code: 'ENOSPC' }); } return writeFile.call(this, file, ...args); };
-      let result; try { result = await f.connect(); } finally { fs.writeFileSync = writeFile; }
+      const f = fixture(`config-io-${kind}`), session = f.add(3030), before = snapshot(f);
+      const open = fs.openSync, writeFile = fs.writeFileSync;
+      let failed = false, backupFile, backupFd;
+      fs.openSync = function(file, ...args) {
+        const fd = open.call(this, file, ...args);
+        if (kind === 'backup' && typeof file === 'string' && file.endsWith('.original') && args[0] === 'wx') {
+          backupFile = file; backupFd = fd;
+        }
+        return fd;
+      };
+      fs.writeFileSync = function(file, ...args) {
+        if (!failed && (kind === 'backup' ? file === backupFd : typeof file === 'string' && file.startsWith(f.config + '.aurora-'))) {
+          failed = true;
+          if (kind === 'backup') fs.writeSync(file, 'partial');
+          throw Object.assign(new Error('fixture-private-refresh'), { code: 'ENOSPC' });
+        }
+        return writeFile.call(this, file, ...args);
+      };
+      let result; try { result = await f.connect(); } finally { fs.openSync = open; fs.writeFileSync = writeFile; }
+      if (kind === 'backup') assert(backupFile && !fs.existsSync(backupFile), 'Partial original must be removed');
       assert(failed); assert.equal(result.ok, false); assertSnapshot(f, before); assert.equal(read(session.file), session.content); noSecrets(result);
       const retry = await f.connect(); assert(retry.ok, retry.message);
     }

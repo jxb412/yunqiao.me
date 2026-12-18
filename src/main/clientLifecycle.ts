@@ -71,10 +71,11 @@ function powershell(): string {
 }
 function encoded(source: string): string { return Buffer.from(source, 'utf16le').toString('base64'); }
 function input(value: unknown): string { return `$inputData = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(JSON.stringify(value), 'utf8').toString('base64')}')) | ConvertFrom-Json\n`; }
+const windowsPowerShellTimeoutMs = 45000;
 function script(source: string, data: unknown): Promise<any> {
   return new Promise((resolve, reject) => {
     execFile(powershell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded("$ErrorActionPreference='Stop'\n[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + input(data) + source)],
-      { windowsHide: true, timeout: 45000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
+      { windowsHide: true, timeout: windowsPowerShellTimeoutMs, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
         if (error) { reject(new LifecycleError('无法安全读取或操作客户端进程，请手动退出后重试')); return; }
         try { resolve(JSON.parse(stdout.replace(/^\uFEFF/, '').trim())); } catch { reject(new LifecycleError('系统返回的客户端信息不完整，请手动退出后重试')); }
       });
@@ -131,7 +132,8 @@ async function openWindowsTerminal(target: ClientTarget, workingDirectory: strin
     try { started = await script(openTerminalScript, { shell: powershell(), command: encoded(source), workingDirectory }); }
     catch { throw new LifecycleError('Windows 未能打开交互终端，请从开始菜单打开终端后重试'); }
     if (!Number.isInteger(started?.pid) || started.pid! <= 0) throw new LifecycleError('Windows 未确认新终端进程，请检查终端窗口后重试');
-    const deadline = Date.now() + 10000;
+    // A new interactive PowerShell can take as long to initialize as the launcher.
+    const deadline = Date.now() + windowsPowerShellTimeoutMs;
     while (Date.now() < deadline) {
       let response: { nonce?: string; pid?: number; ready?: boolean } | undefined;
       try {

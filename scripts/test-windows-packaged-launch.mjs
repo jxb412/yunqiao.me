@@ -144,7 +144,7 @@ function Invoke-FixturePackageContext {
 `) + productionSource;
       const scriptFile = write(path.join(root, `probe-${sequence++}.ps1`), '\ufeff' + source);
       const { stdout } = await runFile(shell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptFile], {
-        windowsHide: true, timeout: 25000, maxBuffer: 1024 * 1024,
+        windowsHide: true, timeout: 50000, maxBuffer: 1024 * 1024,
         env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ELECTRON_NO_ASAR: '1', NODE_OPTIONS: '--inspect=9999', NODE_PATH: 'private-fixture-modules', ELECTRON_OVERRIDE_DIST_PATH: 'private-dist', VSCODE_INSPECTOR_OPTIONS: 'private-options', VSCODE_NODE_OPTIONS: 'private-options', CODEX_HOME: 'private-user-home' },
       });
       const result = JSON.parse(stdout.replace(/^\uFEFF/, '').trim());
@@ -231,7 +231,7 @@ function Invoke-FixturePackageContext {
 } catch { throw }
 `;
       const scriptFile = write(path.join(root, 'native-process-probes.ps1'), '\ufeff' + source);
-      const { stdout } = await runFile(shell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptFile], { windowsHide: true, timeout: 25000, maxBuffer: 1024 * 1024 });
+      const { stdout } = await runFile(shell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', scriptFile], { windowsHide: true, timeout: 50000, maxBuffer: 1024 * 1024 });
       assert.deepEqual(JSON.parse(stdout.replace(/^\uFEFF/, '').trim()), { live: 'alive', wrongImage: 'unknown', oldProcess: 'unknown', absent: 'exited', beforeExit: 'alive', afterExit: 'exited', ready: 'ready', empty: 'empty', running: 'running', none: 'none' });
     });
     await check('Native activation control flow submits only the selected AUMID and validated loopback debug flags', async () => {

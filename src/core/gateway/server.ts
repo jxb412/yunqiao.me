@@ -39,6 +39,7 @@ export interface GatewayStatus {
   requests: number;
   errors: number;
   lastError?: string;
+  startupError?: string;
 }
 
 export interface GatewayDeps {
@@ -109,7 +110,11 @@ export class GatewayServer {
 
     await new Promise<void>((resolve, reject) => {
       server.once('error', (e: any) => {
-        this.status.lastError = e?.code === 'EADDRINUSE' ? `端口 ${this.status.port} 被占用` : String(e?.message ?? e);
+        this.status.startupError = e?.code === 'EADDRINUSE' && Number.isInteger(this.status.port)
+          ? `端口 ${this.status.port} 已被占用，请在系统设置中更换端口。`
+          : e?.code === 'EACCES' ? '没有权限监听网关端口，请在系统设置中更换端口。'
+          : '网关未能启动，请检查系统设置中的监听地址和端口。';
+        this.status.lastError = this.status.startupError;
         reject(e);
       });
       server.listen(this.status.port, this.status.host, () => resolve());
@@ -118,6 +123,7 @@ export class GatewayServer {
     this.server = server;
     const address = server.address();
     if (address && typeof address !== 'string') this.status.port = address.port;
+    if (this.status.startupError) { delete this.status.startupError; delete this.status.lastError; }
     this.status = { ...this.status, running: true, startedAt: nowIso() };
     this.deps.onStatus?.(this.getStatus());
     return this.getStatus();

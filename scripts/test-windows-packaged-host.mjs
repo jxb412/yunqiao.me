@@ -74,7 +74,8 @@ try {
     $start.Arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $childFile + '"'
     $child = [Diagnostics.Process]::Start($start)
     try {
-      $deadline = [DateTime]::UtcNow.AddSeconds(5)
+      # Cold PowerShell startup precedes the measured handoff below.
+      $deadline = [DateTime]::UtcNow.AddSeconds(30)
       while (!(Test-Path -LiteralPath ([IO.Path]::Combine([string]$inputData.childDirectory, 'ready')))) {
         if ($child.HasExited -or [DateTime]::UtcNow -ge $deadline) { throw 'Private child did not become ready' }
         Start-Sleep -Milliseconds 25

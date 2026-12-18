@@ -200,8 +200,12 @@ def main():
             page.evaluate("window.responses['plugin.sample']='function onRequest(ir) { return ir; }'")
             page.get_by_role('button', name='新建插件', exact=True).click()
             editor = page.get_by_role('dialog', name='编辑自定义插件', exact=True)
-            page.evaluate("window.held.add('state.get')")
+            # Drive the existing read and its trailing refresh explicitly while the timer is paused.
+            page.evaluate("Object.defineProperty(document,'hidden',{configurable:true,value:true});window.held.add('state.get');window.emitGateway()")
+            page.wait_for_function("window.pendingFor('state.get').length===1")
             editor.get_by_role('button', name='保存配置', exact=True).click()
+            expect(editor).to_have_count(0)
+            settle('state.get')
             page.wait_for_function("window.pendingFor('state.get').length===1")
             settle('state.get', 0, 'fixture list unavailable', True)
             warning = page.get_by_role('alert').filter(has_text='更改已保存')
@@ -211,6 +215,7 @@ def main():
             warning.get_by_role('button', name='刷新插件列表', exact=True).click()
             expect(page.get_by_role('switch', name='启用我的中间件', exact=True)).to_be_visible()
             assert page.evaluate("window.calls.filter(c=>c.action==='plugin.save').length") == 1
+            page.evaluate("delete document.hidden")
             navigate('系统设置')
             checks.append('A saved gateway plugin survives a real Shell state-read failure, and retry recovers the list with one write')
 
@@ -241,6 +246,32 @@ def main():
             settle('usage.summary')
             page.evaluate("window.held.clear()")
             checks.append('Overview starts summary and recent reads independently, preserves fresher live requests, and navigation stays responsive while its summary is unresolved')
+
+            message = '端口 3425 已被占用，请在系统设置中更换端口。'
+            page.evaluate("""message=>{
+              Object.assign(window.fixture.gateway,{running:false,startupError:message,lastError:'private-upstream-fixture'});
+              window.responses['gateway.start']={};window.held.add('gateway.start');window.emitGateway();
+            }""", message)
+            navigate('运行概览')
+            expect(page.get_by_role('alert').filter(has_text=message)).to_be_visible()
+            navigate('系统设置')
+            page.get_by_role('button', name='网关与隐私', exact=True).click()
+            expect(page.get_by_role('alert').filter(has_text=message)).to_be_visible()
+            navigate('运行概览')
+            start = page.get_by_role('button', name='启动', exact=True)
+            start.evaluate('(el)=>{el.click();el.click()}')
+            expect(start).to_be_disabled()
+            expect(page.get_by_role('button', name='重启网关', exact=True)).to_be_disabled()
+            assert page.evaluate("window.calls.filter(c=>c.action==='gateway.start').length") == 1
+            settle('gateway.start', 0, 'private-startup-fixture', True)
+            expect(start).to_be_enabled()
+            expect(page.locator('body')).not_to_contain_text('private-startup-fixture')
+            expect(page.locator('body')).not_to_contain_text('private-upstream-fixture')
+            start.click()
+            page.evaluate("window.fixture.gateway.running=true;delete window.fixture.gateway.startupError;window.settle('gateway.start');window.held.delete('gateway.start')")
+            expect(page.get_by_role('button', name='停止', exact=True)).to_be_enabled()
+            expect(page.get_by_role('alert').filter(has_text=message)).to_have_count(0)
+            checks.append('Startup diagnostics show the occupied port on both pages, block duplicate operations, hide raw failures and clear on retry')
 
             assert not errors, errors
             assert page.evaluate('window.unexpected') == []

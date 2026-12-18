@@ -248,6 +248,7 @@ export interface GatewayStatus {
   requests: number;
   errors: number;
   lastError?: string;
+  startupError?: string;
 }
 
 export interface AgentDetection {

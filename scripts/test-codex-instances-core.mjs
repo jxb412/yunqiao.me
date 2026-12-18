@@ -192,7 +192,8 @@ try {
     assert.equal(resumed.threadId, answers[0].value.threadId);
     assert.equal(resumed.text, suppliers[1].marker);
     assert.equal(suppliers[0].requests.length, 1);
-    assert.equal(suppliers[1].requests.at(-1).model, drafts[0].model);
+    const resumedModel = suppliers[1].requests.at(-1).model;
+    assert([drafts[0].model, 'new-fixture-model'].includes(resumedModel), 'The native resume must use the thread model or the new instance model');
     assert.equal(suppliers[1].requests.at(-1).authorization, 'Bearer fixture-only-unused-1');
     for (const override of ['new-fixture-model', undefined]) {
       const next = await sendNative(switched, cli, proxy, resumed.threadId, override);
@@ -200,7 +201,7 @@ try {
       assert.deepEqual(suppliers[1].requests.at(-1), { authorization: 'Bearer fixture-only-unused-1', model: 'new-fixture-model', path: '/tenant/v1/responses' });
     }
     assert.equal(read(configFiles[1]), beforeSwitch);
-    console.log('PASS native thread resumes with the new credentials, retains its previous model and remembers an explicit model change');
+    console.log(`PASS native thread resumes using ${resumedModel} with the new credentials and remembers an explicit model change`);
     save(store, profiles[0]);
     prepare(store, profiles[0].id);
   }

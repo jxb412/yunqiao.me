@@ -190,21 +190,20 @@ export async function fetchCloudCatalog(url: string, store?: AuroraStore): Promi
   }
 }
 
-/** 把云端条目转成本地供应商；已存在（按 presetId/name 匹配）就合并模型 */
+/** 优先匹配预设 ID，再按非空的端点和协议合并模型。 */
 export function importCloudProviders(
   store: AuroraStore,
   items: CloudProvider[],
 ): { added: number; merged: number; providers: Provider[] } {
-  const existing = store.listProviders();
   let added = 0;
   let merged = 0;
   const touched: Provider[] = [];
 
   const validated = items.map(validateCloudProvider);
   for (const item of validated) {
-    const hit = existing.find(
-      (p) => p.presetId === item.key || (p.baseUrl.replace(/\/$/, '') === item.baseUrl && p.format === item.format),
-    );
+    const existing = store.listProviders();
+    const hit = existing.find(p => p.presetId === item.key)
+      ?? (item.baseUrl ? existing.find(p => p.baseUrl.replace(/\/$/, '') === item.baseUrl && p.format === item.format) : undefined);
     const models = (item.models ?? []).map((m) => ({
       ...m,
     }));
@@ -237,7 +236,6 @@ export function importCloudProviders(
         rateMultiplier: 1,
       });
       touched.push(created);
-      existing.push(created);
       added++;
     }
   }

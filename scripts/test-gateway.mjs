@@ -385,6 +385,21 @@ try {
   store.saveProvider({ name: 'Test catalog', baseUrl: 'https://other.example/v1', apiKeys: [{ id: 'local', key: 'keep-this', label: '', weight: 1, enabled: true }] });
   const imported = importCloudProviders(store, catalog.providers);
   check('same name from another endpoint cannot overwrite local provider', () => assert.equal(imported.added, 1));
+  check('Azure and OpenAI relay templates import separately and reimport by their own preset IDs', () => {
+    const templates = ['azure-openai', 'relay-openai'].map(key => ({
+      key, name: key, format: 'openai-chat', baseUrl: '', customBaseUrl: true, models: [],
+    }));
+    const first = importCloudProviders(store, templates);
+    assert.equal(first.added, 2); assert.equal(first.merged, 0);
+    const [azure, relay] = first.providers;
+    store.saveProvider({ id: relay.id, baseUrl: 'https://fixture.example/v1', models: [{ id: 'local' }] });
+    const again = importCloudProviders(store, templates.toReversed().map(item => ({ ...item, models: [{ id: item.key }] })));
+    assert.equal(again.added, 0); assert.equal(again.merged, 2);
+    assert.deepEqual(again.providers.map(p => p.id), [relay.id, azure.id]);
+    assert.deepEqual(store.getProvider(relay.id).models.map(m => m.id), ['local', 'relay-openai']);
+    assert.equal(store.getProvider(relay.id).baseUrl, 'https://fixture.example/v1');
+    assert.deepEqual(store.getProvider(azure.id).models.map(m => m.id), ['azure-openai']);
+  });
 
   const ir = parseClientRequest('openai-chat', chat());
   ir.messages = [{ role: 'assistant', blocks: [{ type: 'thinking', text: 'unsigned reasoning' }, { type: 'text', text: 'answer' }] }];
