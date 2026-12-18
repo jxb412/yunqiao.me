@@ -340,8 +340,20 @@ const THINK_IDX = 0;
 const TEXT_IDX = 1;
 const TOOL_BASE = 2;
 
+function streamTokenCount(value: unknown): number | undefined {
+  if (typeof value === 'string') {
+    const decimal = value.trim();
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(decimal)) return undefined;
+    value = Number(decimal);
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  const count = Math.trunc(value);
+  return Number.isSafeInteger(count) ? Math.abs(count) : undefined;
+}
+
 export class OpenAIChatStreamDecoder {
   private toolIndex = new Map<number, number>();
+  private lastUsage?: Partial<Usage>;
 
   push(_event: string | undefined, data: string): StreamEvent[] {
     if (!data || data === '[DONE]') return [];
@@ -381,16 +393,26 @@ export class OpenAIChatStreamDecoder {
         out.push({ type: 'tool_delta', index: irIdx, json: tc.function.arguments });
     }
 
-    if (j.usage)
-      out.push({
-        type: 'usage',
-        usage: {
-          inputTokens: j.usage.prompt_tokens,
-          outputTokens: j.usage.completion_tokens,
-          cacheReadTokens: j.usage.prompt_tokens_details?.cached_tokens ?? j.usage.prompt_cache_hit_tokens,
-          cacheWriteTokens: j.usage.cache_creation_input_tokens,
-        },
-      });
+    if (j.usage) {
+      const raw = j.usage;
+      const usage = {
+        inputTokens: streamTokenCount(raw.prompt_tokens),
+        outputTokens: streamTokenCount(raw.completion_tokens),
+        cacheReadTokens: streamTokenCount(raw.prompt_tokens_details?.cached_tokens) ?? streamTokenCount(raw.prompt_cache_hit_tokens),
+        cacheWriteTokens: streamTokenCount(raw.cache_creation_input_tokens),
+      };
+      const counters = Object.keys(usage) as (keyof typeof usage)[];
+      if (this.lastUsage && !counters.some(key => (usage[key] ?? 0) > 0)) {
+        // An empty trailing snapshot cannot erase a positive count. A newly reported zero is meaningful.
+        for (const key of counters) {
+          if ((this.lastUsage[key] ?? 0) > 0) usage[key] = undefined;
+        }
+      }
+      if (counters.some(key => usage[key] !== undefined)) {
+        this.lastUsage = mergeUsage(this.lastUsage, usage);
+        out.push({ type: 'usage', usage });
+      }
+    }
     if (choice?.finish_reason)
       out.push({
         type: 'stop',

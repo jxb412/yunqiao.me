@@ -743,6 +743,32 @@ try {
     const other = parseUpstreamJson('openai-responses', { status: 'incomplete', incomplete_details: { reason: 'content_filter' }, output: [partialText] });
     assert.notEqual(other.stopReason, 'max_tokens');
   });
+  check('Chat stream usage keeps valid zero counts and ignores invalid or empty corrections', () => {
+    const decoder = createDecoder('openai-chat');
+    const usageEvents = usage => decoder.decode({ data: JSON.stringify({ choices: [], usage }) })
+      .filter(event => event.type === 'usage').map(event => Object.fromEntries(
+        Object.entries(event.usage).filter(([, value]) => value !== undefined)));
+    assert.deepEqual(usageEvents({ prompt_tokens: '0', completion_tokens: 0 }), [{ inputTokens: 0, outputTokens: 0 }]);
+    assert.deepEqual(usageEvents({ prompt_tokens: ' 15.9 ', completion_tokens: 3.7,
+      prompt_tokens_details: { cached_tokens: 'bad' }, prompt_cache_hit_tokens: '2', vendor: true }),
+      [{ inputTokens: 15, outputTokens: 3, cacheReadTokens: 2 }]);
+    for (const invalid of [null, '', ' ', true, -3, '-1.5', 'NaN', 'Infinity', '0x20', '9007199254740992', {}]) {
+      assert.deepEqual(usageEvents({ prompt_tokens: invalid }), []);
+    }
+    assert.deepEqual(usageEvents({ prompt_tokens: 0, completion_tokens: '0', prompt_tokens_details: { cached_tokens: null } }), []);
+    assert.deepEqual(usageEvents({ cache_creation_input_tokens: 0 }), [{ cacheWriteTokens: 0 }]);
+    assert.deepEqual(usageEvents({ prompt_tokens: '4294967296', completion_tokens: null }), [{ inputTokens: 4294967296 }]);
+  });
+  check('Responses reports numeric totals after Chat usage strings and an empty final snapshot', () => {
+    const decoder = createDecoder('openai-chat');
+    const encoder = createEncoder('openai-responses', { requestId: 'counts', model: 'test', clientModel: 'test', upstreamFormat: 'openai-chat' });
+    for (const usage of [{ prompt_tokens: '15', completion_tokens: '3' }, { prompt_tokens: 0, completion_tokens: 0 }]) {
+      for (const event of decoder.decode({ data: JSON.stringify({ choices: [], usage }) })) encoder.push(event);
+    }
+    const events = encoder.end().split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+    assert.deepEqual(events.find(event => event.type === 'response.completed').response.usage,
+      { input_tokens: 15, output_tokens: 3, total_tokens: 18 });
+  });
   // Anthropic client usage when the OpenAI provider delivers token counts with the final frame.
   let sendTerminal;
   const usageSource = http.createServer(async (req, res) => {
@@ -764,8 +790,10 @@ try {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     if (isChat) {
       res.write(frame({ choices: [{ delta: { content: 'hello' }, finish_reason: 'stop' }] }));
-      sendTerminal = () => res.end(frame({ choices: [], usage: { prompt_tokens: 120, prompt_tokens_details: cached } })
-        + frame({ choices: [], usage: { completion_tokens: 7 } }) + 'data: [DONE]\n\n');
+      sendTerminal = () => res.end(frame({ choices: [], usage: { prompt_tokens: ' 120 ', prompt_tokens_details: { cached_tokens: '80' } } })
+        + frame({ choices: [], usage: { completion_tokens: '7.9', prompt_tokens: null } })
+        + frame({ choices: [], usage: { prompt_tokens: 0, completion_tokens: '0', prompt_tokens_details: { cached_tokens: null } } })
+        + 'data: [DONE]\n\n');
     } else {
       res.write(frame({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'item', call_id: 'call', name: 'lookup' } })
         + frame({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'item', call_id: 'call', name: 'lookup', arguments: '{}' } }));
