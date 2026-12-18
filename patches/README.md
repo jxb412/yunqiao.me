@@ -1,6 +1,8 @@
 # Build dependency patches
 
-`app-builder-lib@26.18.0.patch` changes only the Windows portable launcher's final cleanup. After its application exits, it retries removal of the current launch's `$PLUGINSDIR\app` for at most 10 seconds. It preserves the application exit code, never terminates a process, and does not clean a named or shared temporary directory. This project uses a separate extraction directory for each portable launch.
+`app-builder-lib@26.18.0.patch` fixes a race in the Windows portable launcher's temporary directory allocation. NSIS releases a temporary filename before creating its plugin directory at that path. Each launcher opens `YunQiaoAI-portable-init.lock` in append mode under the user's TEMP directory and holds its exclusive write handle while NSIS allocates the directory. Windows releases the handle when the launcher exits or crashes. Both launchers can then extract their archives and run concurrently in separate directories.
+
+The launcher quotes the extracted application's path and preserves its exit code. After the application exits, the launcher retries removal of its own runtime directory for up to 10 seconds.
 
 The patch is pinned by version and integrity in `package.json` and `pnpm-lock.yaml`; `pnpm install --frozen-lockfile` applies it. It does not change the application, macOS packaging, NSIS setup installer, or ZIP target.
 

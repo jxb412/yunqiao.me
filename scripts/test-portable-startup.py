@@ -191,11 +191,11 @@ class OwnedJob:
                 self.kernel.CloseHandle(process.hProcess)
 
 
-class CleanupReadLock:
-    """Hold only the verified fixture image, allowing reads/writes but not deletion."""
-    def __init__(self, executable, temporary):
-        executable = executable.resolve()
-        assert executable.is_file() and windows_path_identity(executable).is_relative_to(windows_path_identity(temporary.resolve()))
+class FixtureReadLock:
+    """Hold a fixture file and check that the requested Windows sharing restriction is in effect."""
+    def __init__(self, file, temporary, *, deny_write=False):
+        file = file.resolve()
+        assert file.is_file() and windows_path_identity(file).is_relative_to(windows_path_identity(temporary.resolve()))
         self.kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         self.kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
                                            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
@@ -203,19 +203,17 @@ class CleanupReadLock:
         self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         self.kernel.CloseHandle.restype = wintypes.BOOL
         self.invalid = ctypes.c_void_p(-1).value
-        # GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING.
-        self.handle = self.kernel.CreateFileW(str(executable), 0x80000000, 3, None, 3, 0x80, None)
+        # GENERIC_READ, FILE_SHARE_READ or FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING.
+        self.handle = self.kernel.CreateFileW(str(file), 0x80000000, 1 if deny_write else 3, None, 3, 0x80, None)
         if self.handle == self.invalid:
             self.handle = None
             raise ctypes.WinError(ctypes.get_last_error())
         try:
-            # Request DELETE access without deleting anything. The held read handle
-            # must deny it with ERROR_SHARING_VIOLATION, not a guessed simulation.
-            probe = self.kernel.CreateFileW(str(executable), 0x10000, 7, None, 3, 0x80, None)
+            probe = self.kernel.CreateFileW(str(file), 0x40000000 if deny_write else 0x10000, 7, None, 3, 0x80, None)
             error = ctypes.get_last_error()
             if probe != self.invalid:
                 self.kernel.CloseHandle(probe)
-            assert probe == self.invalid and error == 32, f'Delete sharing was not blocked: {error}'
+            assert probe == self.invalid and error == 32, f'Expected Windows sharing violation: {error}'
         except BaseException:
             self.close()
             raise
@@ -292,8 +290,10 @@ class ExtractionWatcher:
                         if candidate.is_dir() and (candidate.name == 'app' or executable.is_file()):
                             with self.lock:
                                 key = windows_path_identity(candidate.resolve())
-                                record = self.seen.setdefault(key, {'observedPath': str(candidate), 'firstSeen': time.monotonic(), 'executableSeen': False})
+                                record = self.seen.setdefault(key, {'observedPath': str(candidate), 'firstSeen': time.monotonic(), 'executableSeen': False, 'archiveSeen': False})
                                 record['executableSeen'] |= executable.is_file()
+                                if not record['archiveSeen']:
+                                    record['archiveSeen'] = any((candidate.parent / name).is_file() for name in ('app-64.7z', 'app-64.zip'))
                     except OSError:
                         pass  # A losing portable launcher can remove its directory during enumeration.
             self.stop.wait(.02)
@@ -369,6 +369,10 @@ def main():
                        CODEX_HOME=str(clients / '.codex'), APPDATA=str(profile / 'appdata'), LOCALAPPDATA=str(profile / 'localappdata'),
                        HTTP_PROXY=proxy, HTTPS_PROXY=proxy, ALL_PROXY=proxy, NO_PROXY='127.0.0.1,localhost')
     job, watcher, logs, cleanup_lock = None, ExtractionWatcher(temporary, executable.name), [], None
+    startup_lock_file = temporary / 'YunQiaoAI-portable-init.lock'
+    sentinel = b'Existing contents in the startup lock file must survive both launches.'
+    startup_lock_file.write_bytes(sentinel)
+    startup_lock = None
     report = {'passed': False, 'version': args.version, 'launcher': str(launcher),
               'launcherSha256': HELPERS.sha256(launcher), 'referenceAsarSha256': asar_hash,
               'profile': str(profile), 'temporaryPathContainsSpaces': True, 'checks': []}
@@ -378,6 +382,7 @@ def main():
     try:
         job = OwnedJob()
         watcher.thread.start()
+        startup_lock = FixtureReadLock(startup_lock_file, temporary, deny_write=True)
         started = time.monotonic()
         for index, port in enumerate(ports):
             log = (profile / f'launcher-{index + 1}.log').open('wb')
@@ -387,6 +392,9 @@ def main():
                              '--proxy-bypass-list=localhost;127.0.0.1'], profile, environment, log))
         report['launchGapSeconds'] = round(time.monotonic() - started, 3)
         report['launcherPids'] = [process.dwProcessId for process in processes]
+        time.sleep(.3)
+        assert all(job.exit_code(process) is None for process in processes) and not watcher.records(), 'Launchers must wait for the startup lock before extracting'
+        startup_lock.close()
         debug_port = None
         deadline = started + args.timeout
         while time.monotonic() < deadline:
@@ -436,6 +444,8 @@ def main():
             seen = watcher.records()
             assert len(seen) == 2, f'Concurrent launches must have two distinct extraction directories: {seen}'
             assert all(record['executableSeen'] for record in seen.values()), f'Both extracted executables must be observed: {seen}'
+            assert all(record['archiveSeen'] for record in seen.values()), f'Each runtime must have its own embedded archive: {seen}'
+            assert startup_lock_file.read_bytes() == sentinel, 'Startup lock acquisition altered the existing file'
             assert runtime_key in seen, 'Live runtime is missing from extraction observations'
             other = next(Path(record['observedPath']) for key, record in seen.items() if key != runtime_key)
             assert not other.exists(), f'Exited launcher left its extraction directory: {other}'
@@ -457,7 +467,7 @@ def main():
             page.screenshot(path=str(profile / 'single-instance.png'))
             report['checks'].append('Exactly one native window remains; navigation and IPC work after duplicate cleanup; client fixtures stay unchanged')
             surviving = next(process for process in processes if job.exit_code(process) is None)
-            cleanup_lock = CleanupReadLock(runtime_dir / executable.name, temporary)
+            cleanup_lock = FixtureReadLock(runtime_dir / executable.name, temporary)
             report['cleanupLock'] = {'nativeReadHandle': True, 'deleteSharingDenied': True}
             quit_started = time.monotonic()
             try:
@@ -505,6 +515,8 @@ def main():
         report['traceback'] = traceback.format_exc()
         raise
     finally:
+        if startup_lock:
+            startup_lock.close()
         if cleanup_lock:
             cleanup_lock.close()
         watcher.stop.set()
