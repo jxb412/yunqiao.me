@@ -62,6 +62,12 @@ export async function runExtensionAction(deps:{store:AuroraStore},action:string,
     if(id==='builtin:model-whitelist-unlock'&&entry.enabled&&desktopModelCatalog(store).status!=='ok')throw new Error('请先在客户端页为 ChatGPT 桌面版应用供应商配置');
     state.entries[id]=entry;
     if(id==='builtin:disable-work-view'&&action==='extension.toggle')setWorkViewDisabled(store,entry.enabled,[planned(path.join(store.dir,'extensions.json'),JSON.stringify(state,null,2))]);else saveState(store,state);
-    await runtime.apply();return{ok:true,item:{id,...entry},runtime:await runtime.status()};
+    try {
+      await runtime.apply();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`扩展更改已保存，桌面客户端加载更改时出错：${detail}`, {cause: error});
+    }
+    return{ok:true,item:{id,...entry},runtime:await runtime.status()};
   });
 }

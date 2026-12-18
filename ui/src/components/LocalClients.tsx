@@ -58,7 +58,7 @@ export function LocalScanDetails({ snapshot, busy, onRestore }: {
   </details>;
 }
 
-export function useLocalClientScan(reload: () => Promise<void>) {
+export function useLocalClientScan(reload: () => Promise<unknown>) {
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const toast = useToast();

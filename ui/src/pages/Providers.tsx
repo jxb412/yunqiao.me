@@ -64,7 +64,17 @@ export default function Providers({ state, reload, go }: PageProps) {
     picked: new Set(),
   });
 
-  useEffect(() => { if (window.location.hash.includes('cloud')) openCloud(); }, []);
+  useEffect(() => {
+    function syncCloudRoute(event?: HashChangeEvent) {
+      if (window.location.hash === '#providers-cloud') openCloud();
+      else if (event && new URL(event.oldURL).hash === '#providers-cloud') {
+        setCloud(c => c.importing ? c : { ...c, open: false, loading: false });
+      }
+    }
+    syncCloudRoute();
+    window.addEventListener('hashchange', syncCloudRoute);
+    return () => window.removeEventListener('hashchange', syncCloudRoute);
+  }, []);
 
   function openCloud() { setCloud(c => ({ ...c, open: true, error: '', picked: new Set() })); }
   function closeCloud() {

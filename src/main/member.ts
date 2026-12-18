@@ -54,12 +54,16 @@ function restoreSession() {
   if (restored) return;
   try {
     if (!protectedStorage()) return;
-    restored = true;
     const saved = safeStorage.decryptString(fs.readFileSync(sessionFile()));
     sessionToken = /^[a-f\d]{64}$/.test(saved) ? saved : '';
-  } catch { sessionToken = ''; }
+    restored = true;
+  } catch (error) {
+    // A locked keychain or a sharing violation can clear on the next status check.
+    restored = (error as NodeJS.ErrnoException).code === 'ENOENT';
+  }
 }
 function saveSession(token: string) {
+  restored = true;
   sessionRevision++;
   sessionToken = token;
   if (token && protectedStorage()) {

@@ -7,7 +7,7 @@
  *  - function_call_output 必须用 call_id 关联，不能用 item id
  */
 import type { Block, IRRequest, IRResponse, Message, ProtocolName, StreamEvent, ToolChoice, Usage } from '../types.js';
-import { blocksToText, msgId, responsesCallId, stableHash, newId } from '../util.js';
+import { blocksToText, msgId, responsesCallId, stableHash, newId, tokenCount } from '../util.js';
 import { mergeUsage, openAIUsage } from './openaiUsage.js';
 
 /* ============================ 入站解析 ============================ */
@@ -246,11 +246,11 @@ export function parseResponsesResponse(json: any): IRResponse {
     blocks,
     stopReason,
     usage: {
-      inputTokens: u.input_tokens ?? 0,
-      outputTokens: u.output_tokens ?? 0,
-      cacheReadTokens: u.input_tokens_details?.cached_tokens,
-      cacheWriteTokens: u.cache_creation_input_tokens,
-      reasoningTokens: u.output_tokens_details?.reasoning_tokens ?? 0,
+      inputTokens: tokenCount(u.input_tokens) ?? 0,
+      outputTokens: tokenCount(u.output_tokens) ?? 0,
+      cacheReadTokens: tokenCount(u.input_tokens_details?.cached_tokens),
+      cacheWriteTokens: tokenCount(u.cache_creation_input_tokens),
+      reasoningTokens: tokenCount(u.output_tokens_details?.reasoning_tokens) ?? 0,
     },
   };
 }
@@ -365,8 +365,8 @@ export class ResponsesStreamDecoder {
     if (j.response?.usage && (t === 'response.completed' || t === 'response.incomplete' || t === 'response.failed')) {
       const usage = j.response.usage;
       out.unshift({ type: 'usage', usage: {
-        inputTokens: usage.input_tokens, outputTokens: usage.output_tokens,
-        cacheReadTokens: usage.input_tokens_details?.cached_tokens, cacheWriteTokens: usage.cache_creation_input_tokens,
+        inputTokens: tokenCount(usage.input_tokens), outputTokens: tokenCount(usage.output_tokens),
+        cacheReadTokens: tokenCount(usage.input_tokens_details?.cached_tokens), cacheWriteTokens: tokenCount(usage.cache_creation_input_tokens),
       } });
     }
     return out;

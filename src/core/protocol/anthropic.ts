@@ -24,6 +24,7 @@ import {
   isFakeSignature,
   msgId,
   stableHash,
+  tokenCount,
 } from '../util.js';
 
 /* ============================ 入站解析 ============================ */
@@ -286,10 +287,10 @@ export function parseAnthropicResponse(json: any): IRResponse {
     blocks,
     stopReason: mapStop(json?.stop_reason),
     usage: {
-      inputTokens: u.input_tokens ?? 0,
-      outputTokens: u.output_tokens ?? 0,
-      cacheReadTokens: u.cache_read_input_tokens,
-      cacheWriteTokens: u.cache_creation_input_tokens,
+      inputTokens: tokenCount(u.input_tokens) ?? 0,
+      outputTokens: tokenCount(u.output_tokens) ?? 0,
+      cacheReadTokens: tokenCount(u.cache_read_input_tokens),
+      cacheWriteTokens: tokenCount(u.cache_creation_input_tokens),
     },
   };
 }
@@ -329,10 +330,10 @@ export class AnthropicStreamDecoder {
           out.push({
             type: 'usage',
             usage: {
-              inputTokens: j.message.usage.input_tokens,
-              outputTokens: j.message.usage.output_tokens,
-              cacheReadTokens: j.message.usage.cache_read_input_tokens,
-              cacheWriteTokens: j.message.usage.cache_creation_input_tokens,
+              inputTokens: tokenCount(j.message.usage.input_tokens),
+              outputTokens: tokenCount(j.message.usage.output_tokens),
+              cacheReadTokens: tokenCount(j.message.usage.cache_read_input_tokens),
+              cacheWriteTokens: tokenCount(j.message.usage.cache_creation_input_tokens),
             },
           });
         break;
@@ -370,10 +371,10 @@ export class AnthropicStreamDecoder {
           out.push({
             type: 'usage',
             usage: {
-              inputTokens: j.usage.input_tokens,
-              outputTokens: j.usage.output_tokens,
-              cacheReadTokens: j.usage.cache_read_input_tokens,
-              cacheWriteTokens: j.usage.cache_creation_input_tokens,
+              inputTokens: tokenCount(j.usage.input_tokens),
+              outputTokens: tokenCount(j.usage.output_tokens),
+              cacheReadTokens: tokenCount(j.usage.cache_read_input_tokens),
+              cacheWriteTokens: tokenCount(j.usage.cache_creation_input_tokens),
             },
           });
         break;

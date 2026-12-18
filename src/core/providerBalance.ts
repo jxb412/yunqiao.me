@@ -121,8 +121,8 @@ function validCachedItem(item: ProviderBalanceItem | undefined): item is Provide
     || (e.unlimited !== undefined && typeof e.unlimited !== 'boolean')
     || ['remaining', 'total', 'used'].some(key => e[key as keyof ProviderBalanceEntry] !== undefined && (typeof e[key as keyof ProviderBalanceEntry] !== 'number' || !Number.isFinite(e[key as keyof ProviderBalanceEntry]))));
 }
-function cachedItem(store: AuroraStore, cacheKey: string, digest: string): ProviderBalanceItem | undefined {
-  const cached = readCache(store).items[cacheKey];
+function cachedItem(cache: CacheFile, cacheKey: string, digest: string): ProviderBalanceItem | undefined {
+  const cached = cache.items[cacheKey];
   if (cached?.fingerprint !== digest || !validCachedItem(cached.item)) return undefined;
   return cached.item;
 }
@@ -133,9 +133,9 @@ function pruneCache(store: AuroraStore, cache: CacheFile, keep: string): CacheFi
   entries.sort(([left, a], [right, b]) => left === keep ? -1 : right === keep ? 1 : Date.parse(b.item.checkedAt!) - Date.parse(a.item.checkedAt!));
   return { version: 1, items: Object.fromEntries(entries.slice(0, 1000)) };
 }
-async function queryOne(store: AuroraStore, provider: Provider, target: Target, adapter: BalanceAdapter, force: boolean, transport: Transport): Promise<ProviderBalanceItem> {
+async function queryOne(store: AuroraStore, provider: Provider, target: Target, adapter: BalanceAdapter, force: boolean, transport: Transport, cache: CacheFile): Promise<ProviderBalanceItem> {
   const digest = fingerprint(store, provider, target), cacheKey = JSON.stringify([provider.id, target.id]), jobKey = JSON.stringify([path.resolve(store.dir), cacheKey, digest]);
-  const previous = cachedItem(store, cacheKey, digest), now = Date.now();
+  const previous = cachedItem(cache, cacheKey, digest), now = Date.now();
   const pending = jobs.get(jobKey); if (pending) return pending;
   const last = Math.max(attempted.get(jobKey) || 0, Date.parse(previous?.checkedAt || '') || 0), ttl = previous?.status === 'ok' ? 300000 : 30000;
   if (previous && (now - last < 10000 || (!force && now - last < ttl))) return { ...previous, keyLabel: target.label, cached: true };
@@ -192,8 +192,9 @@ export async function providerBalance(store: AuroraStore, payload: { providerId:
   try { validateBalanceQuery(provider.balanceQuery, provider.baseUrl); } catch { return state('unconfigured', '余额查询配置无效，请在供应商设置中修正'); }
   if (adapter === 'auto') return state('unsupported', '该服务没有已验证的通用余额接口，可在控制台查看或配置自定义查询');
   if (!selected.length) return state('unconfigured', '没有可查询的已启用密钥');
+  const cache = readCache(store);
   const items = await Promise.all(selected.map(target => !target.secret && !(adapter === 'custom' && provider.balanceQuery?.auth === 'none')
     ? Promise.resolve({ keyId: target.id, keyLabel: target.label, status: 'unconfigured' as const, entries: [], message: '请先填写此密钥或独立查询令牌' })
-    : queryOne(store, provider, target, adapter, payload.force === true, transport)));
+    : queryOne(store, provider, target, adapter, payload.force === true, transport, cache)));
   return { ...base, items };
 }

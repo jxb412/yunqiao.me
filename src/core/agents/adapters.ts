@@ -6,7 +6,7 @@ import type { AgentId, Provider } from '../store/types.js';
 import { nowIso } from '../util.js';
 import { defaultAutoCompactTokenLimit, isValidContextWindow } from '../modelContext.js';
 import { detectCodingDesktop, clearDesktopDetectionCache, type CodingDesktopDetection } from '../desktopDetection.js';
-import { cliCandidates, desktopCandidates, geminiCliHome, type ClientPathContext } from '../clientPaths.js';
+import { cliCandidates, desktopCandidates, geminiCliHome, sameConfigPath, type ClientPathContext } from '../clientPaths.js';
 import { detectAdditionalClient, isEditorExtension } from '../manualClientDetection.js';
 import { CLAUDE_DESKTOP_PROFILE, claudeDesktopConfigFiles, claudeDesktopRestorePaths, resolveClaudeDesktopConfig } from '../claudeDesktopPaths.js';
 import { readOfficialCodexIdentity, codexCoexistBaseUrl, CODEX_COEXIST_BASE_PATH } from '../gateway/coexist.js';
@@ -82,7 +82,7 @@ function codexConfig(): string { return path.join(envDir('CODEX_HOME', home('.co
 function claudeCodeConfig(): string { return path.join(envDir('CLAUDE_CONFIG_DIR', home('.claude')), 'settings.json'); }
 function claudeOnboardingConfig(): string {
   const dir = envDir('CLAUDE_CONFIG_DIR', home('.claude'));
-  return path.resolve(dir) === path.resolve(home('.claude')) ? home('.claude.json') : path.join(dir, '.claude.json');
+  return sameConfigPath(dir, home('.claude')) ? home('.claude.json') : path.join(dir, '.claude.json');
 }
 function claudeCodePaths(): string[] { return [claudeCodeConfig(), claudeOnboardingConfig()]; }
 let desktopExecutable: string | undefined;

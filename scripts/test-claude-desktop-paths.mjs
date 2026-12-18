@@ -67,12 +67,12 @@ try {
     const f = fixture(), paths = api.claudeDesktopConfigFiles(f.base);
     const first = adapter.connect(context); assert(first.ok, first.message);
     const native = { preferences: { showTips: false }, coworkUserFilesPath: 'C:/fixture/work' };
-    write(paths[1], { deploymentMode: '3p', ...native });
+    write(paths[1], '\uFEFF' + JSON.stringify({ deploymentMode: '3p', ...native }));
     const second = adapter.connect({ ...context, token: 'second-fixture-token', previousBackup: first.backup }); assert(second.ok, second.message);
     const current = JSON.parse(fs.readFileSync(paths[1]));
     assert.deepEqual(current, { deploymentMode: '3p', ...native });
     const installed = fs.readFileSync(paths[3]), sealed = { ...JSON.parse(installed), inferenceGatewayApiKey: '__sealed__:v1:foreign-test-value' };
-    write(paths[3], sealed);
+    write(paths[3], '\uFEFF' + JSON.stringify(sealed));
     const bytes = fs.readFileSync(paths[3]);
     const switchConflict = adapter.connect({ ...context, previousBackup: second.backup });
     assert.equal(switchConflict.ok, false); assert.match(switchConflict.message, /加密保存/);
@@ -82,7 +82,7 @@ try {
     fs.writeFileSync(paths[3], installed);
     write(paths[1], { ...current, unexpected: true });
     assert.equal(adapter.disconnect(second.backup).ok, false);
-    write(paths[1], current);
+    write(paths[1], '\uFEFF' + JSON.stringify(current));
     const restored = adapter.disconnect(second.backup); assert(restored.ok, restored.message);
     assert.deepEqual(JSON.parse(fs.readFileSync(paths[1])), native);
     assert(!fs.existsSync(paths[0]));
@@ -117,6 +117,14 @@ try {
     const f = fixture(); fs.mkdirSync(f.pkg, { recursive: true }); const applied = adapter.connect(context); assert(applied.ok);
     assert.throws(() => api.claudeDesktopRestorePaths(path.join(temporary, '.aurora-backups', 'forged.json'), f.options), /不属于/);
     const target = api.claudeDesktopConfigFiles(f.msix)[0]; write(target, { editedAfterConnection: true }); assert.equal(adapter.disconnect(applied.backup).ok, false); assert.equal(JSON.parse(fs.readFileSync(target)).editedAfterConnection, true);
+  });
+  if (process.platform === 'win32') check('Undo accepts a case-only change to the same Windows profile directory', () => {
+    const f = fixture(), files = api.claudeDesktopConfigFiles(f.base);
+    write(files[0], ' { "original": true } ');
+    const applied = adapter.connect(context); assert(applied.ok, applied.message);
+    process.env.AURORA_CLIENT_HOME = path.join(temporary, path.basename(f.home).toUpperCase());
+    const restored = adapter.disconnect(applied.backup); assert(restored.ok, restored.message);
+    assert.equal(fs.readFileSync(files[0], 'utf8'), ' { "original": true } ');
   });
   check('Local discovery imports Store profiles but never imports the managed gateway profile', () => {
     const f = fixture(); write(profile(f.msix), profileValue); write(profile(f.msix, api.CLAUDE_DESKTOP_PROFILE), profileValue);

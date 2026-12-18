@@ -132,6 +132,21 @@ try {
     assert.equal(result.loggedIn, true); const current = f.control.requests.at(-1).headers;
     assert.equal(current['X-Aurora-Installation'], previous['X-Aurora-Installation']); assert.equal(current['X-Aurora-Installation-Proof'], previous['X-Aurora-Installation-Proof']);
   });
+  await test('a temporary decrypt failure during startup can recover without a restart', async () => {
+    const f = fixture('restore-retry');
+    await login(f);
+    const fresh = freshApi();
+    const before = fs.readFileSync(path.join(f.directory, 'member-session.enc'));
+    const decrypt = f.safeStorage.decryptString;
+    f.safeStorage.decryptString = () => { throw new Error('Key store temporarily unavailable'); };
+    assert.equal((await fresh.memberAction(f.store, 'member.status', {})).loggedIn, false);
+    f.safeStorage.decryptString = decrypt;
+    const status = await fresh.memberAction(f.store, 'member.status', {});
+    assert.equal(status.loggedIn, true);
+    assert.deepEqual(fs.readFileSync(path.join(f.directory, 'member-session.enc')), before);
+    await fresh.memberAction(f.store, 'member.logout', {});
+    assert.equal((await fresh.memberAction(f.store, 'member.status', {})).loggedIn, false);
+  });
   await test('legacy plaintext installation migrates without changing identity', async () => {
     const f = fixture('legacy'); const old = { id: '12345678-1234-4321-abcd-123456789abc', proof: 'a'.repeat(64) };
     fs.writeFileSync(path.join(f.directory, 'member-installation.json'), JSON.stringify(old)); await login(f);

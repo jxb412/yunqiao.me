@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 
 export interface ClientPathContext {
@@ -5,6 +6,19 @@ export interface ClientPathContext {
   home: string;
   environment: Record<string, string | undefined>;
   isolated?: boolean;
+}
+
+/** A Windows environment variable may spell the same profile directory differently.
+ * Verify the actual names for case-sensitive directories rather than folding every path. */
+export function sameConfigPath(left: string, right: string): boolean {
+  const a = path.resolve(left), b = path.resolve(right);
+  if (a === b) return true;
+  if (process.platform !== 'win32' || a.toLowerCase() !== b.toLowerCase()) return false;
+  try { return fs.realpathSync.native(a) === fs.realpathSync.native(b); }
+  catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' && path.basename(a) === path.basename(b)
+      && path.dirname(a) !== a && sameConfigPath(path.dirname(a), path.dirname(b));
+  }
 }
 
 /** GEMINI_CLI_HOME replaces the user's home; Gemini adds .gemini beneath it. */

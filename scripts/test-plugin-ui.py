@@ -15,7 +15,8 @@ def main():
 import Plugins from './ui/src/pages/Plugins.tsx';import CodexEnhance from './ui/src/pages/CodexEnhance.tsx';import {ToastHost} from './ui/src/components/ui.tsx';
 const root=createRoot(document.getElementById('root'));let fixtureGeneration;
 // A fixture generation represents a new desktop workspace, not navigation in one workspace.
-window.renderPage=(page='plugins')=>{if(fixtureGeneration!==window.generation&&window.aurora)window.aurora={...window.aurora};fixtureGeneration=window.generation;window.page=page;const Page=page==='codex'?CodexEnhance:Plugins;root.render(<ToastHost><Page key={page+window.generation} state={structuredClone(window.appState)} reload={async()=>window.renderPage(window.page)} go={target=>{window.navigation=target;}}/></ToastHost>);};window.renderPage();"""
+async function reload(){if(window.reloadFailure==='throw')throw Error('列表读取失败');if(window.reloadFailure)return false;window.renderPage(window.page);return true;}
+window.renderPage=(page='plugins')=>{if(fixtureGeneration!==window.generation&&window.aurora)window.aurora={...window.aurora};fixtureGeneration=window.generation;window.page=page;const Page=page==='codex'?CodexEnhance:Plugins;root.render(<ToastHost><Page key={page+window.generation} state={structuredClone(window.appState)} reload={reload} go={target=>{window.navigation=target;}}/></ToastHost>);};window.renderPage();"""
         build = "require('esbuild').buildSync(" + json.dumps({'stdin': {'contents': source, 'resolveDir': str(ROOT), 'loader': 'tsx'}, 'bundle': True, 'platform': 'browser', 'format': 'iife', 'outfile': str(bundle), 'define': {'process.env.NODE_ENV': '"production"'}}) + ')'
         subprocess.run(['node', '-e', build], cwd=ROOT, check=True)
         packages = []
@@ -316,9 +317,22 @@ window.renderPage=(page='plugins')=>{if(fixtureGeneration!==window.generation&&w
             page.evaluate("window.fail['plugin.save']='中间件保存失败'")
             custom.get_by_role('button', name='保存配置', exact=True).click()
             expect(custom.get_by_role('alert')).to_have_text('中间件保存失败')
-            page.evaluate("delete window.fail['plugin.save']")
+            page.evaluate("delete window.fail['plugin.save'];window.reloadFailure='throw';window.beforeSaveToasts=window.okToasts.length")
             custom.get_by_role('button', name='保存配置', exact=True).click()
             expect(custom).not_to_be_visible()
+            warning = page.get_by_role('alert').filter(has_text='更改已保存')
+            expect(warning).to_contain_text('刷新')
+            expect(page.get_by_role('button', name='新建插件', exact=True)).to_be_disabled()
+            assert page.evaluate("window.okToasts.length===window.beforeSaveToasts")
+            writes = page.evaluate("window.calls.filter(x=>x.action==='plugin.save').length")
+            page.evaluate("window.reloadFailure='state-unavailable'")
+            warning.get_by_role('button', name='刷新插件列表', exact=True).click()
+            expect(warning).to_be_visible()
+            page.evaluate("window.reloadFailure=''")
+            warning.get_by_role('button', name='刷新插件列表', exact=True).click()
+            expect(warning).to_have_count(0)
+            assert page.evaluate("window.calls.filter(x=>x.action==='plugin.save').length") == writes
+            assert page.evaluate("window.appState.plugins.length") == 1
             expect(page.get_by_role('switch', name='启用可用中间件', exact=True)).not_to_be_checked()
             page.get_by_role('switch', name='启用可用中间件', exact=True).click()
             expect(page.get_by_role('switch', name='启用可用中间件', exact=True)).to_be_checked()
@@ -337,6 +351,7 @@ window.renderPage=(page='plugins')=>{if(fixtureGeneration!==window.generation&&w
             expect(page.get_by_text('最近运行正常', exact=True)).to_have_count(0)
             assert page.evaluate("window.calls.filter(x=>x.action==='plugin.save').at(-1).payload") == {'id': 'plg-fixture', 'enabled': False}
             checks.append('Custom middleware validates JSON, displays backend save errors in the editor and starts disabled')
+            checks.append('A committed new middleware closes its editor if the following read fails, and retries only the read until the list recovers')
             checks.append('Middleware separates enabled state from waiting, successful, failed and blocked execution with verification time')
 
             page.get_by_role('button', name='删除可用中间件', exact=True).click()

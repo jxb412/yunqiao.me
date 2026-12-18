@@ -284,6 +284,8 @@ async function readProviderModelPages(endpoint: string, format: Provider['format
 }
 
 export async function fetchProviderModels(deps: ActionDeps, payload: { providerId: string }) {
+  deps.store.providers.invalidate();
+  deps.store.settings.invalidate();
   const p = deps.store.getProvider(payload.providerId);
   if (!p) return { ok: false, models: [], message: '供应商已不存在，请刷新列表' };
   if (!p.baseUrl.trim()) return { ok: false, models: p.models, message: '请先填写供应商的实际 API 地址，再同步模型' };
@@ -331,6 +333,8 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
       });
       if (models.length || skippedNonChat) {
         // A network response must not restore a deleted provider or overwrite edits made while it was loading.
+        deps.store.providers.invalidate();
+        deps.store.settings.invalidate();
         const current = deps.store.getProvider(p.id);
         if (!current) return { ok: false, models: [], message: '供应商已删除，本次同步结果已丢弃' };
         if (connection(current) !== startedConnection) return { ok: false, models: current.models, message: '供应商连接配置已变化，请重新同步模型' };

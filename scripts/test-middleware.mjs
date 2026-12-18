@@ -68,13 +68,13 @@ try {
   check('malformed hook results fail open using the last valid request', () => {
     for (const body of ['return null;', 'return false;', 'return "bad";', 'return {};', 'ir.messages=[{}];return ir;', 'ir.tools=[null];return ir;', 'ir.toolChoice=null;return ir;', 'return {block: {secret:"private"}};']) {
       const result = run([custom(`function onRequest(ir){ir.model="partial";${body}}`)]);
-      assert.deepEqual(result.ir, request()); assert(result.notes[0].includes('执行失败'));
+      assert.deepEqual(result.ir, request()); assert(result.notes[0].includes('执行失败'), result.notes[0]);
     }
   });
   check('invalid optional protocol parameters cannot be marked successful or sent upstream', () => {
     for (const change of ['ir.maxTokens=-1', 'ir.maxTokens=1.5', 'ir.stop="invalid"', 'ir.stop=[3]', 'ir.reasoning={}', 'ir.temperature=9', 'ir.topP=-1', 'ir.sessionKey=[]']) {
       const result = run([custom(`function onRequest(ir){${change};return ir;}`)]);
-      assert.deepEqual(result.ir, request()); assert(result.notes[0].includes('执行失败'));
+      assert.deepEqual(result.ir, request()); assert(result.notes[0].includes('执行失败'), result.notes[0]);
     }
   });
   check('throwing after modifying input leaves the previous plugin result intact and hides exception content', () => {
@@ -139,6 +139,16 @@ try {
   });
   check('structural field names are not treated as user content by word guard', () => {
     assert.equal(run([{ id: 'word-guard', name: 'Guard', builtin: true, enabled: true, options: { words: ['role', 'blocks'], action: 'block' } }]).blocked, undefined);
+  });
+  check('Trimming long histories retains the whole final turn and its tool reply', () => {
+    const ir = request();
+    const text = (role, value) => ({ role, blocks: [{ type: 'text', text: value }] });
+    const last = [text('user', 'last '.repeat(200)), { role: 'assistant', blocks: [{ type: 'tool_use', id: 'last', name: 'read', input: {} }] },
+      { role: 'user', blocks: [{ type: 'tool_result', toolUseId: 'last', content: [{ type: 'text', text: 'reply' }] }] }];
+    ir.messages = Array.from({ length: 3000 }, (_, i) => text(i % 2 ? 'assistant' : 'user', String(i))).concat(last);
+    const result = run([{ id: 'token-budget', name: 'Budget', builtin: true, enabled: true, options: { maxTokens: 128 } }], ir);
+    assert.deepEqual(result.notes, ['token-budget']); assert.equal(result.ir.messages.length, last.length);
+    assert.deepEqual(result.ir.messages, last); assert.equal(ir.messages.length, 3003);
   });
   check('model alias lookup does not treat inherited Object properties as aliases', () => {
     const ir = request(); ir.model = 'toString';

@@ -15,15 +15,16 @@ let recent = [];
 let live = [];
 let liveHost = null;
 let liveTimer;
-let liveFlight = false;
+let liveFlight = null;
 let liveRetryAt = 0;
 let liveError = '';
 let liveUpdatedAt = '';
 let sessions = null;
+let sessionError = '';
+let scanningSessions = false;
 let page = 'home';
 let epoch = 0;
 let refreshSequence = 0;
-let sessionSequence = 0;
 let updatedAt = '';
 let toastTimer;
 const paths = {
@@ -95,9 +96,10 @@ function toast(message) {
   toastTimer = setTimeout(() => n.classList.remove('visible'), 4500);
 }
 async function busy(n, task) {
+  const started = epoch;
   n.disabled = true;
   n.setAttribute('aria-busy', 'true');
-  try { await task(); } catch (e) { toast(e.message || '操作未完成，请重试'); }
+  try { await task(); } catch (e) { if (started === epoch) toast(e.message || '操作未完成，请重试'); }
   finally { n.disabled = false; n.removeAttribute('aria-busy'); }
 }
 async function transport(options) {
@@ -142,6 +144,7 @@ function renderConnect() {
       const nextState = await nextRpc('state.get');
       if (!nextState || !Array.isArray(nextState.providers) || !Array.isArray(nextState.agentCatalog)) throw new Error('网关版本不兼容，请先更新桌面端');
       epoch++; endpoint = base; rpc = nextRpc; state = nextState; summary = null; recent = []; sessions = null; page = 'home';
+      sessionError = ''; scanningSessions = false;
       token.value = ''; storage.set('yunqiao.gateway', base); updatedAt = new Date().toISOString();
       live = []; liveError = ''; liveUpdatedAt = ''; liveRetryAt = 0;
       render(); startLive(); await refresh(false).catch(e => toast(e.message || '已连接，暂时无法刷新用量'));
@@ -179,10 +182,10 @@ function startLive() {
   void pollLive();
 }
 async function pollLive() {
-  if (!rpc || page !== 'home' || document.hidden || liveFlight || Date.now() < liveRetryAt) return;
+  if (!rpc || page !== 'home' || document.hidden || liveFlight === epoch || Date.now() < liveRetryAt) return;
   const currentEpoch = epoch;
   const call = rpc;
-  liveFlight = true;
+  liveFlight = currentEpoch;
   try {
     const next = await call('usage.live');
     if (currentEpoch !== epoch) return;
@@ -202,7 +205,7 @@ async function pollLive() {
     liveError = `实时数据暂不可用：${error.message || '请检查网关版本与连接'}`;
     liveRetryAt = Date.now() + 15000;
     renderLive();
-  } finally { liveFlight = false; }
+  } finally { if (liveFlight === currentEpoch) liveFlight = null; }
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void pollLive(); });
 
@@ -396,7 +399,12 @@ function renderProviders(content) {
       const card = el('div', 'card provider-card'); const head = el('div', 'provider-heading');
       const info = el('div', 'grow'); info.append(el('h3', '', p.name), el('p', 'muted small-text', `${p.models?.length || 0} 个模型 · ${p.format}`));
       const toggle = button(p.enabled ? '已启用' : '已停用', () => busy(toggle, async () => {
-        await rpc('provider.toggle', { id: p.id, enabled: !p.enabled }); await refresh(false); toast(p.enabled ? '供应商已停用' : '供应商已启用');
+        const currentEpoch = epoch;
+        await rpc('provider.toggle', { id: p.id, enabled: !p.enabled });
+        if (currentEpoch !== epoch) return;
+        try { await refresh(false); }
+        catch { toast('供应商状态已更改，刷新失败，请手动刷新。'); return; }
+        if (currentEpoch === epoch) toast(p.enabled ? '供应商已停用' : '供应商已启用');
       }), p.enabled ? 'toggle enabled' : 'toggle');
       toggle.setAttribute('role', 'switch'); toggle.setAttribute('aria-checked', String(p.enabled)); toggle.setAttribute('aria-label', `${p.name} 启用状态`);
       head.append(info, toggle); card.append(head);
@@ -417,16 +425,34 @@ function renderProviders(content) {
 }
 
 async function loadSessions() {
+  if (!rpc || scanningSessions) return;
   const captured = epoch;
-  const sequence = ++sessionSequence;
-  try { const data = await rpc('sessions.scan'); if (captured !== epoch || sequence !== sessionSequence) return; sessions = Array.isArray(data) ? data : []; if (page === 'sessions') render(); }
-  catch (e) { if (captured === epoch && sequence === sessionSequence) { toast(e.message); sessions = []; if (page === 'sessions') render(); } }
+  scanningSessions = true;
+  sessionError = '';
+  render();
+  try {
+    const data = await rpc('sessions.scan');
+    if (captured !== epoch) return;
+    if (!Array.isArray(data)) throw new Error('会话列表格式不兼容');
+    sessions = data;
+  } catch (error) {
+    if (captured !== epoch) return;
+    sessionError = sessions === null ? '扫描失败，请检查连接后重新扫描。' : '扫描失败，仍显示上次读取的会话。';
+    toast(error.message);
+  } finally {
+    if (captured === epoch) {
+      scanningSessions = false;
+      if (page === 'sessions') render();
+    }
+  }
 }
 function renderSessions(content) {
   content.append(heading('历史会话', '读取电脑上的本地会话，继续了解工作进展。'));
-  const refreshSessions = button('重新扫描', () => busy(refreshSessions, async () => { sessions = null; render(); await loadSessions(); }), 'button secondary compact');
+  const refreshSessions = button(scanningSessions ? '正在扫描…' : '重新扫描', loadSessions, 'button secondary compact');
+  refreshSessions.disabled = scanningSessions;
   content.append(refreshSessions);
-  if (sessions === null) { content.append(note('正在读取会话…')); return; }
+  if (sessionError) content.append(note(sessionError, true));
+  if (sessions === null) return;
   if (!sessions.length) { content.append(empty('暂未发现会话', '在电脑端使用 Claude Code 或 Codex 后重新扫描。')); return; }
   const search = el('input', 'search'); search.type = 'search'; search.placeholder = '搜索标题、客户端或项目'; search.setAttribute('aria-label', '搜索会话');
   const list = el('div', 'card list');

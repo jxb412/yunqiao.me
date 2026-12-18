@@ -47,6 +47,24 @@ try {
   check('Restore does not erase later edits', () => { assert(!codex.disconnect(beforeExternal.backup).ok); assert(read(codexFile).includes('another app edited')); });
   write(codexFile, original);
   const claudeFile = claude.configPaths()[0];
+  if (process.platform === 'win32') check('Claude Code uses the home onboarding file when its default directory is spelled with different case', () => {
+    const savedEnv = Object.fromEntries(['AURORA_CLIENT_HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR'].map(key => [key, process.env[key]]));
+    const fixtureHome = path.join(isolated, 'onboarding');
+    fs.mkdirSync(path.join(fixtureHome, '.claude'), { recursive: true });
+    try {
+      process.env.USERPROFILE = fixtureHome;
+      process.env.CLAUDE_CONFIG_DIR = path.join(fixtureHome, '.CLAUDE');
+      delete process.env.AURORA_CLIENT_HOME;
+      assert.equal(claude.configPaths()[1], path.join(fixtureHome, '.claude.json'));
+      const applied = claude.connect({ ...context, skipOnboarding: true }); assert(applied.ok, applied.message);
+      assert.equal(JSON.parse(read(path.join(fixtureHome, '.claude.json'))).hasCompletedOnboarding, true);
+      assert(!fs.existsSync(path.join(fixtureHome, '.claude', '.claude.json')));
+      assert(claude.disconnect(applied.backup).ok);
+      assert(!fs.existsSync(path.join(fixtureHome, '.claude.json')));
+    } finally {
+      for (const [key, value] of Object.entries(savedEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    }
+  });
   const claudeOriginal = JSON.stringify({ permissions: { deny: ['Bash(rm:*)'] }, env: { OTHER: 'keep', ANTHROPIC_API_KEY: 'old-private-key' }, mcpServers: { keep: { env: { PASSWORD: 'another-secret' } } } });
   write(claudeFile, claudeOriginal);
   check('Preview hides old credentials and MCP secrets', () => { const p = claude.preview(context); assert(p.ok); assert(!JSON.stringify(p).includes('old-private-key')); assert(!JSON.stringify(p).includes('another-secret')); });

@@ -59,6 +59,7 @@ try {
     const initial = await f.connect();
     assert(initial.ok, initial.message);
     const originalManifest = read(initial.backup), original = json(initial.backup).files[0].backup;
+    if (process.platform === 'win32') process.env.AURORA_CLIENT_HOME = path.join(path.dirname(process.env.AURORA_CLIENT_HOME), 'CLIENT');
     const edited = 'model = "other"\n# user retained\n';
     write(f.config, edited);
     const normal = await f.call('agent.preview'), failure = await f.call('agent.connect', { revision: normal.revision });

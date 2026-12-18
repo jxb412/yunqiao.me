@@ -91,6 +91,16 @@ try {
     const result = await m.providerBalance(store, { providerId: p.id }, transport); assert.equal(result.items.length, 2); assert.deepEqual(result.items.map(i => i.entries[0].remaining), [1, 2]); assert.equal(result.balance, undefined);
     assert(calls.every(c => c.method === 'GET' && c.url === 'https://api.deepseek.com/user/balance')); assert.equal(calls.length, 2);
     const selected = await m.providerBalance(store, { providerId: p.id, keyId: 'one' }, transport); assert.equal(selected.items.length, 1); assert.equal(selected.items[0].keyId, 'one'); assert.equal(calls.length, 2);
+    const originalRead = fs.readFileSync; let cacheReads = 0;
+    fs.readFileSync = function (file, ...args) {
+      if (file === path.join(store.dir, 'provider-balances.json')) cacheReads++;
+      return originalRead.call(this, file, ...args);
+    };
+    try {
+      const cached = await m.providerBalance(store, { providerId: p.id }, transport);
+      assert.deepEqual(cached.items.map(item => item.cached), [true, true]); assert.equal(cacheReads, 1);
+      assert.equal(calls.length, 2);
+    } finally { fs.readFileSync = originalRead; }
   });
   await check('Success cache, force throttling, expiration and failed refresh preserve only same-configuration old values', async () => {
     const store = fresh(), p = provider(store); let requests = 0;

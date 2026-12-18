@@ -268,6 +268,19 @@ try {
   const colonModel = 'org/model:1';
   const colonProvider = store.saveProvider({ name: 'Gemini colon route', enabled: true, format: 'openai-chat', baseUrl: upstreamUrl + '/v1',
     apiKeys: [{ id: 'colon-key', key: 'mock-colon-key', enabled: true, weight: 1 }], models: [{ id: colonModel }] });
+  {
+    const headers = { authorization: 'Bearer test-gateway-secret' };
+    const catalog = await fetch(gatewayUrl + '/v1beta/models', { headers }).then(r => r.json());
+    const found = await fetch(gatewayUrl + '/v1beta/models/' + encodeURIComponent(colonModel), { headers });
+    const metadata = await found.json();
+    const missing = await fetch(gatewayUrl + '/v1beta/models/absent', { headers });
+    const error = await missing.json();
+    check('Gemini GetModel returns one listed model by its encoded ID and reports missing models', () => {
+      assert.equal(found.status, 200); assert.equal(metadata.name, 'models/' + colonModel);
+      assert.deepEqual(metadata, catalog.models.find(m => m.name === metadata.name));
+      assert.equal(missing.status, 404); assert.equal(error.error.status, 'NOT_FOUND');
+    });
+  }
   for (const encoded of [false, true]) {
     for (const stream of [false, true]) {
       const qualified = `${colonProvider.id}/${colonModel}`;
@@ -742,6 +755,49 @@ try {
     }
     const other = parseUpstreamJson('openai-responses', { status: 'incomplete', incomplete_details: { reason: 'content_filter' }, output: [partialText] });
     assert.notEqual(other.stopReason, 'max_tokens');
+  });
+  check('All four JSON decoders normalize token counts before totals are calculated', () => {
+    for (const [format, body] of [
+      ['openai-chat', { choices: [{ message: { content: 'a' } }], usage: { prompt_tokens: '12', completion_tokens: '3', prompt_tokens_details: { cached_tokens: '2' } } }],
+      ['openai-responses', { output: [], usage: { input_tokens: '12', output_tokens: '3', input_tokens_details: { cached_tokens: '2' } } }],
+      ['anthropic', { type: 'message', content: [{ type: 'text', text: 'a' }], usage: { input_tokens: '12', output_tokens: '3', cache_read_input_tokens: '2' } }],
+      ['gemini', { candidates: [{ content: { parts: [{ text: 'a' }] } }], usageMetadata: { promptTokenCount: '12', candidatesTokenCount: '3', cachedContentTokenCount: '2' } }],
+    ]) {
+      const parsed = parseUpstreamJson(format, body);
+      assert.deepEqual([parsed.usage.inputTokens, parsed.usage.outputTokens, parsed.usage.cacheReadTokens], [12, 3, 2], format);
+      const chat = buildClientJson('openai-chat', parsed, { requestId: 'counts', model: 'test', clientModel: 'test', upstreamFormat: format });
+      assert.equal(typeof chat.usage.total_tokens, 'number', format);
+    }
+  });
+  check('Partial Gemini stream counters survive later usage frames with missing or invalid fields', () => {
+    const decoder = createDecoder('gemini');
+    const usageEvent = usageMetadata => decoder.decode({ data: JSON.stringify({ usageMetadata }) }).find(e => e.type === 'usage').usage;
+    const first = usageEvent({ promptTokenCount: '12', cachedContentTokenCount: '2' });
+    const second = usageEvent({ candidatesTokenCount: '3', cachedContentTokenCount: -1 });
+    assert.equal(first.inputTokens, 12); assert.equal(first.cacheReadTokens, 2); assert.equal(first.outputTokens, undefined);
+    assert.equal(second.outputTokens, 3); assert.equal(second.inputTokens, undefined); assert.equal(second.cacheReadTokens, undefined);
+  });
+  check('Parallel Gemini calls with the same name retain distinct IDs through history and responses', () => {
+    const call = (value, id) => ({ functionCall: { name: 'lookup', args: { value }, id } });
+    const reply = value => ({ functionResponse: { name: 'lookup', response: { value } } });
+    const contents = [
+      { role: 'model', parts: [call(1), call(2)] }, { role: 'user', parts: [reply(1), reply(2)] },
+      { role: 'model', parts: [call(3)] }, { role: 'user', parts: [reply(3)] },
+    ];
+    const ir = parseClientRequest('gemini', { contents });
+    const target = { format: 'openai-chat', baseUrl: 'https://example.com', apiKey: '', model: 'test' };
+    const messages = JSON.parse(buildUpstreamHttp(ir, target, 'gemini').body).messages;
+    const ids = messages.flatMap(m => (m.tool_calls ?? []).map(tool => tool.id));
+    assert.equal(new Set(ids).size, 3); assert.deepEqual(messages.filter(m => m.role === 'tool').map(m => m.tool_call_id), ids);
+    const payload = { candidates: [{ content: { parts: [call(1, 'native'), call(2), call(3)] } }] };
+    const parsed = parseUpstreamJson('gemini', payload);
+    const returned = buildClientJson('gemini', parsed, { requestId: 'tools', model: 'test', clientModel: 'test', upstreamFormat: 'gemini' });
+    const returnedIds = returned.candidates[0].content.parts.map(p => p.functionCall.id);
+    assert.equal(returnedIds[0], 'native'); assert.equal(new Set(returnedIds).size, 3);
+    const nextTurn = parseUpstreamJson('gemini', payload).blocks;
+    assert.notEqual(nextTurn[1].id, returnedIds[1]);
+    const stream = createDecoder('gemini').decode({ data: JSON.stringify(payload) }).filter(event => event.type === 'tool_start');
+    assert.equal(stream[0].id, 'native'); assert.equal(new Set(stream.map(event => event.id)).size, 3);
   });
   check('Chat stream usage keeps valid zero counts and ignores invalid or empty corrections', () => {
     const decoder = createDecoder('openai-chat');

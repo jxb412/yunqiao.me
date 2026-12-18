@@ -49,6 +49,18 @@ try {
     console.log('PASS Manual model addition keeps concurrent discoveries, metadata and deletions');
   }
   await check('Deleted providers stay deleted after a delayed models response', p => store.deleteProvider(p.id), (result, current) => { assert.equal(result.ok, false); assert.equal(current, undefined); });
+  await check('Discovery merges with model and provider edits made by a second store', p => {
+    new AuroraStore(store.dir).saveProvider({ id: p.id, name: 'external edit', models: [{ id: 'existing', inputPrice: 7 }, { id: 'manual' }] });
+  }, (result, current) => {
+    assert.equal(result.ok, true); assert.equal(current.name, 'external edit');
+    assert.deepEqual(current.models.map(model => model.id), ['existing', 'manual', 'discovered']);
+    assert.equal(current.models[0].inputPrice, 7); assert.deepEqual(result.models, current.models);
+  });
+  await check('A second store deleting the provider discards an in-flight discovery', p => {
+    new AuroraStore(store.dir).deleteProvider(p.id);
+  }, (result, current) => {
+    assert.equal(result.ok, false); assert.deepEqual(result.models, []); assert.equal(current, undefined);
+  });
   await check('Concurrent model deletion and price/name edits survive synchronization', p => store.saveProvider({ ...p, name: 'edited', models: [{ id: 'existing', inputPrice: 9, capabilities: { tools: true } }] }), (result, current) => {
     assert.equal(result.ok, true); assert.equal(result.added, 1); assert.equal(current.name, 'edited');
     assert.deepEqual(current.models.map(m => m.id), ['existing', 'discovered']);

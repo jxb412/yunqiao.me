@@ -51,9 +51,9 @@ async function upstream(marker) {
   return { marker, baseUrl: baseUrl + '/tenant', requests };
 }
 
-async function sendNative(prepared, cli, proxy) {
+async function sendNative(prepared, cli, proxy, resumeId, model) {
   const work = path.join(scratch, 'work-' + prepared.id);
-  fs.mkdirSync(work);
+  fs.mkdirSync(work, { recursive: true });
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => ['SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT'].includes(name.toUpperCase())));
   Object.assign(env, prepared.env, { USERPROFILE: work, HOME: work, APPDATA: path.join(work, 'roaming'),
     LOCALAPPDATA: path.join(work, 'local'), TMP: work, TEMP: work, XDG_CONFIG_HOME: work, XDG_DATA_HOME: work,
@@ -85,12 +85,15 @@ async function sendNative(prepared, cli, proxy) {
   const selected = parseToml(read(path.join(prepared.codexHome, 'config.toml'))).model;
   assert.deepEqual(listed?.map(model => model.model), [selected], 'The desktop model picker should get only the bound model');
   const out = path.join(work, 'answer.txt');
-  const execution = run(cli, ['exec', '--strict-config', '--skip-git-repo-check', '--sandbox', 'read-only', '--color', 'never',
-    '--output-last-message', out, 'Return the fixture answer without using tools.'],
+  const args = resumeId ? ['exec', 'resume'] : ['exec', '--sandbox', 'read-only', '--color', 'never'];
+  const execution = run(cli, [...args, '--json', '--strict-config', '--skip-git-repo-check',
+    '--output-last-message', out, ...(model ? ['-m', model] : []), ...(resumeId ? [resumeId] : []), 'Return the fixture answer without using tools.'],
   { cwd: work, env, timeout: 45000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 });
   execution.child.stdin.end();
-  await execution;
-  return read(out).trim();
+  const { stdout } = await execution;
+  const start = stdout.trim().split(/\r?\n/).map(line => JSON.parse(line)).find(event => event.type === 'thread.started');
+  assert.match(start.thread_id, /^[a-f0-9-]{36}$/);
+  return { text: read(out).trim(), threadId: start.thread_id };
 }
 
 try {
@@ -175,13 +178,31 @@ try {
     const proxy = await listen(deny);
     const answers = await Promise.allSettled(prepared.map(instance => sendNative(instance, cli, proxy)));
     for (const result of answers) if (result.status === 'rejected') throw result.reason;
-    assert.deepEqual(answers.map(result => result.value), suppliers.map(s => s.marker));
+    assert.deepEqual(answers.map(result => result.value.text), suppliers.map(s => s.marker));
     for (const [i, supplier] of suppliers.entries()) {
       assert.deepEqual(supplier.requests, [{ authorization: `Bearer fixture-only-selected-${i}`, model: drafts[i].model, path: '/tenant/v1/responses' }]);
       assert(fs.readdirSync(prepared[i].sqliteHome).some(file => file.endsWith('.sqlite')), 'Expected per-instance native SQLite state');
       assert(fs.existsSync(path.join(prepared[i].codexHome, 'sessions')), 'Expected per-instance native session history');
     }
     console.log('PASS two simultaneous native Codex clients, separate Responses endpoints, models, selected keys, history and SQLite state');
+    const beforeSwitch = read(configFiles[1]);
+    save(store, { ...profiles[0], keyId: 'unused', providerId: records[1].id, model: 'new-fixture-model' });
+    const switched = prepare(store, profiles[0].id);
+    const resumed = await sendNative(switched, cli, proxy, answers[0].value.threadId);
+    assert.equal(resumed.threadId, answers[0].value.threadId);
+    assert.equal(resumed.text, suppliers[1].marker);
+    assert.equal(suppliers[0].requests.length, 1);
+    assert.equal(suppliers[1].requests.at(-1).model, drafts[0].model);
+    assert.equal(suppliers[1].requests.at(-1).authorization, 'Bearer fixture-only-unused-1');
+    for (const override of ['new-fixture-model', undefined]) {
+      const next = await sendNative(switched, cli, proxy, resumed.threadId, override);
+      assert.deepEqual(next, resumed);
+      assert.deepEqual(suppliers[1].requests.at(-1), { authorization: 'Bearer fixture-only-unused-1', model: 'new-fixture-model', path: '/tenant/v1/responses' });
+    }
+    assert.equal(read(configFiles[1]), beforeSwitch);
+    console.log('PASS native thread resumes with the new credentials, retains its previous model and remembers an explicit model change');
+    save(store, profiles[0]);
+    prepare(store, profiles[0].id);
   }
 
   const firstBefore = read(configFiles[0]);
@@ -225,12 +246,24 @@ try {
   assert.equal(nativeEntries[0].base_instructions, 'Verified native model instructions.');
   assert.deepEqual(nativeEntries[0].input_modalities, ['text', 'image']);
   assert(!nativeCatalog.includes('fixture-private-cache-field'));
+  fs.writeFileSync(contextFile, ('# Local preferences\nmodel_verbosity = "low"\n' + read(contextFile)).replace(/\r?\n/g, '\r\n'));
   save(store, { ...contextProfile, model: 'gpt-5.4' });
   prepare(store, contextProfile.id);
   assert.deepEqual(limits(), [272000, 244800]);
+  assert(read(contextFile).includes('# Local preferences\nmodel_verbosity = "low"'));
   save(store, { ...contextProfile, model: 'unknown-context-model' });
   prepare(store, contextProfile.id);
   assert.deepEqual(limits(), [undefined, undefined]);
+  save(store, contextProfile);
+  prepare(store, contextProfile.id);
+  const managedContext = read(contextFile);
+  fs.writeFileSync(contextFile, managedContext.replace('# YunQiao managed context window = 128000',
+    'model_instructions_file = """\n# YunQiao managed context window = 128000\n"""'));
+  save(store, { ...contextProfile, model: 'gpt-5.4' });
+  prepare(store, contextProfile.id);
+  assert.deepEqual(limits(), [128000, 115200]);
+  assert(parseToml(read(contextFile)).model_instructions_file.includes('# YunQiao managed context window = 128000'));
+  fs.writeFileSync(contextFile, managedContext);
   save(store, contextProfile);
   prepare(store, contextProfile.id);
   fs.writeFileSync(contextFile, read(contextFile).replace('model_auto_compact_token_limit = 115200', 'model_auto_compact_token_limit = 64000'));

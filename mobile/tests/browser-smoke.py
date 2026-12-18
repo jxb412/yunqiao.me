@@ -28,6 +28,7 @@ PENDING = []
 DEFER_PREVIEW = False
 FAIL_APPLY = False
 FAIL_BALANCE = False
+FAIL_SCAN = False
 LIVE = [{'id': 'live-1', 'model': 'deepseek-flash', 'agent': 'Claude Code', 'providerName': 'DeepSeek 官方', 'phase': 'streaming', 'startedAtMs': 1794704400000, 'estimatedOutputTokens': 24, 'cacheRead': 0}]
 
 
@@ -47,6 +48,9 @@ def route_rpc(route):
     request = route.request.post_data_json
     action, payload = request['action'], request.get('payload', {})
     CALLS.append(request)
+    if action == 'usage.live' and route.request.url.startswith('http://slow.test:3425/'):
+        PENDING.append(route)
+        return
     if action == 'agent.preview' and DEFER_PREVIEW:
         PENDING.append(route)
         return
@@ -79,6 +83,9 @@ def route_rpc(route):
         STATE['providers'][0]['enabled'] = payload['enabled']
         result = {'ok': True}
     elif action == 'sessions.scan':
+        if FAIL_SCAN:
+            route.fulfill(status=503, headers=headers, json={'error': 'scan unavailable'})
+            return
         result = [SESSION]
     elif action == 'sessions.read':
         assert payload['path'] == SESSION['path']
@@ -90,7 +97,7 @@ def route_rpc(route):
 
 
 def main():
-    global DEFER_PREVIEW, FAIL_APPLY, FAIL_BALANCE
+    global DEFER_PREVIEW, FAIL_APPLY, FAIL_BALANCE, FAIL_SCAN
     handler = functools.partial(QuietHandler, directory=str(ROOT / 'www'))
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -175,6 +182,14 @@ def main():
         page.get_by_text('查看模型', exact=True).click()
         expect(page.get_by_text('上下文 · 工具', exact=False)).to_be_visible()
         page.get_by_role('button', name='会话', exact=True).click()
+        expect(page.get_by_role('button', name='移动端验收会话')).to_be_visible()
+        FAIL_SCAN = True
+        page.get_by_role('button', name='重新扫描').click()
+        expect(page.get_by_text('扫描失败，仍显示上次读取的会话。', exact=True)).to_be_visible()
+        expect(page.get_by_role('button', name='移动端验收会话')).to_be_visible()
+        FAIL_SCAN = False
+        page.get_by_role('button', name='重新扫描').click()
+        expect(page.get_by_text('扫描失败，仍显示上次读取的会话。', exact=True)).to_have_count(0)
         page.get_by_role('button', name='移动端验收会话').click()
         expect(page.get_by_text('<img src=x onerror=alert(1)> 是会话文本', exact=True)).to_be_visible()
         expect(page.get_by_role('dialog').locator('img')).to_have_count(0)
@@ -194,6 +209,19 @@ def main():
         live_calls = len([call for call in CALLS if call['action'] == 'usage.live'])
         page.wait_for_timeout(1700)
         assert len([call for call in CALLS if call['action'] == 'usage.live']) == live_calls, 'Disconnect must stop live polling'
+        page.get_by_label('网关地址').fill('http://slow.test:3425')
+        page.get_by_label('访问令牌').fill('mobile-test-token')
+        page.get_by_role('button', name='连接工作台').click()
+        page.get_by_role('button', name='我的', exact=True).click()
+        assert PENDING, 'First gateway should still have a live request in progress'
+        page.get_by_role('button', name='断开连接', exact=True).click()
+        LIVE.append({'id': 'new', 'model': 'new-gateway-model', 'phase': 'streaming'})
+        page.get_by_label('网关地址').fill('http://gateway.test:3425')
+        page.get_by_label('访问令牌').fill('mobile-test-token')
+        page.get_by_role('button', name='连接工作台').click()
+        expect(page.get_by_label('实时请求')).to_contain_text('new-gateway-model')
+        PENDING.pop().fulfill(status=200, headers={'Access-Control-Allow-Origin': '*'}, json={'result': []})
+        expect(page.get_by_label('实时请求')).to_contain_text('new-gateway-model')
         assert not errors, errors
         assert any(c['action'] == 'agent.connect' for c in CALLS)
         browser.close()

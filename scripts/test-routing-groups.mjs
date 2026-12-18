@@ -18,7 +18,7 @@ const upstream = http.createServer(async (req, res) => {
   const model = format === 'gemini' ? decodeURIComponent(/\/models\/(.+):(?:generateContent|streamGenerateContent)/.exec(req.url)?.[1] || '') : body.model;
   const record = { slot, model, key: req.headers.authorization || req.headers['x-api-key'] || req.headers['x-goog-api-key'], body, path: req.url };
   records.push(record);
-  const status = typeof behavior.status === 'function' ? behavior.status(record) : behavior.status;
+  const status = typeof behavior.status === 'function' ? await behavior.status(record) : behavior.status;
   if (behavior.reset) { res.destroy(); return; }
   if (status) { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'fixture upstream failure' } })); return; }
   if (behavior.invalidJson) { res.writeHead(200, { 'content-type': 'application/json' }); res.end('invalid JSON fixture'); return; }
@@ -99,6 +99,11 @@ try {
     for (let i = 0; i < 9; i++) assert.equal((await f.request()).status, 200);
     assert.equal(records.filter(record => record.slot === 'a').length, 3); assert.equal(records.filter(record => record.slot === 'b').length, 6);
   });
+  await check('Two alternating suppliers rotate both of their own keys instead of using only one', async f => {
+    const a = f.provider('a', { keys: 2 }), b = f.provider('b', { keys: 2 }); await f.group([a, b], { mode: 'rotate' });
+    for (let i = 0; i < 4; i++) assert.equal((await f.request()).status, 200);
+    assert.deepEqual(records.map(r => r.key), ['Bearer fixture-a-0', 'Bearer fixture-b-0', 'Bearer fixture-a-1', 'Bearer fixture-b-1']);
+  });
   await check('Zero-weight members receive no requests under the weight strategy', async f => {
     const a = f.provider('a'), b = f.provider('b');
     await f.group([{ providerId: a.id, model: null, weight: 0 }, { providerId: b.id, model: null, weight: 1 }], { mode: 'weight' });
@@ -129,6 +134,18 @@ try {
     const a = f.provider('a', { behavior: { status: 503 } }), b = f.provider('b'); await f.group([a, b], { retries: 0 });
     assert.equal((await f.request()).status, 503); assert.deepEqual(records.map(record => record.slot), ['a']);
   });
+  await check('Concurrent failovers rotate the next provider when each request reaches it', async f => {
+    const barrier = Promise.withResolvers();
+    const a = f.provider('a', { behavior: { status: async () => {
+      if (records.filter(record => record.slot === 'a').length === 2) barrier.resolve();
+      await barrier.promise; return 503;
+    } } });
+    const b = f.provider('b', { keys: 2 });
+    await f.group([a, b], { retries: 1 });
+    const results = await Promise.all([f.request(), f.request()]);
+    assert.deepEqual(results.map(result => result.status), [200, 200]);
+    assert.deepEqual(records.filter(record => record.slot === 'b').map(record => record.key).sort(), ['Bearer fixture-b-0', 'Bearer fixture-b-1']);
+  });
   await check('Every extra key attempt consumes the configured budget and final failures identify the last supplier', async f => {
     const a = f.provider('a', { keys: 2, behavior: { status: 503 } }), b = f.provider('b', { behavior: { status: 502 } });
     const saved = await f.group([a, b], { retries: 1 }); assert.equal((await f.request()).status, 503); assert.deepEqual(records.map(record => record.slot), ['a', 'a']);
@@ -150,6 +167,12 @@ try {
   await check('Transport failure before an accepted response can switch suppliers', async f => {
     const a = f.provider('a', { behavior: { reset: true } }), b = f.provider('b'); await f.group([a, b], { retries: 1 });
     assert.equal((await f.request()).status, 200); assert.deepEqual(records.map(record => record.slot), ['a', 'b']);
+  });
+  await check('Exhausted transport failures record the same 502 returned to the client', async f => {
+    const a = f.provider('a', { behavior: { reset: true } }); await f.group([a], { retries: 0 });
+    assert.equal((await f.request()).status, 502);
+    const last = f.store.recentRequests(1)[0];
+    assert.equal(last.status, 502); assert.equal(last.providerId, a.id); assert.equal(last.attempts, 1);
   });
   await check('Usage strategy balances successful requests over the running gateway session', async f => {
     const a = f.provider('a'), b = f.provider('b'); await f.group([a, b], { mode: 'usage' });

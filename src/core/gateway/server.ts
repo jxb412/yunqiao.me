@@ -24,7 +24,7 @@ import { fillResponsePhases, ResponsePhaseStream } from './responsePhase.js';
 import { openUpstream, readAll } from './upstream.js';
 import { applyMiddleware } from '../plugins/middleware.js';
 import { Masker } from '../plugins/masking.js';
-import { dayKey, estimateTokens, newId, nowIso, SseParser, trimToWindow } from '../util.js';
+import { dayKey, estimateTokens, newId, nowIso, SseParser, tokenCount, trimToWindow } from '../util.js';
 import type { UsageRecord } from '../store/types.js';
 import { allowedHost, allowedOrigin, validGatewayToken, REMOTE_ACTIONS, redactRemoteResult } from './security.js';
 import { CODEX_COEXIST_BASE_PATH, authorizeCodexCoexistRequest, codexCoexistEndpoint, getCoexistCatalog,
@@ -270,9 +270,16 @@ export class GatewayServer {
       return;
     }
 
-    if (path.startsWith('/v1beta/models') && req.method === 'GET') {
-      res.writeHead(200, { 'content-type': 'application/json', ...CORS });
-      res.end(JSON.stringify(this.geminiModelList()));
+    if ((path === '/v1beta/models' || path.startsWith('/v1beta/models/')) && req.method === 'GET') {
+      const catalog = this.geminiModelList();
+      let result = path === '/v1beta/models' ? catalog : undefined;
+      if (!result) {
+        let name: string | undefined;
+        try { name = decodeURIComponent(path.slice('/v1beta/'.length)); } catch { /* Invalid names return a model lookup error. */ }
+        result = catalog.models.find((model: { name: string }) => model.name === name);
+      }
+      res.writeHead(result ? 200 : 404, { 'content-type': 'application/json', ...CORS });
+      res.end(JSON.stringify(result ?? { error: { code: 404, status: 'NOT_FOUND', message: '模型不存在或已停用' } }));
       return;
     }
 
@@ -604,8 +611,10 @@ export class GatewayServer {
     let lastCandidate = resolved.candidates[0];
     let lastErr: { status: number; message: string; raw?: string } | null = null;
     const maxAttempts = Math.min(resolved.candidates.length, 1 + Math.max(0, resolved.retries ?? settings.maxRetries));
+    const attemptedProviders = new Set<string>();
 
-    for (const cand of resolved.candidates.slice(0, maxAttempts)) {
+    for (const cand of this.router.attemptCandidates(resolved.candidates)) {
+      if (attempt >= maxAttempts) break;
       if (controller.signal.aborted || res.destroyed) { finishRequest(store, requestId); return; }
       attempt++;
       lastCandidate = cand;
@@ -640,6 +649,10 @@ export class GatewayServer {
       let accepted = false;
       let activeUpstream: NodeJS.ReadableStream | undefined;
       try {
+        if (!attemptedProviders.has(cand.provider.id)) {
+          this.router.beginProviderAttempt(cand.provider.id);
+          attemptedProviders.add(cand.provider.id);
+        }
         const upstream = await openUpstream(httpReq.url, {
           method: 'POST',
           headers: httpReq.headers,
@@ -721,7 +734,7 @@ export class GatewayServer {
       requestModel: ir.model,
       protocol: proto,
       stream: ir.stream,
-      status: lastErr?.status ?? 502,
+      status: lastErr?.status || 502,
       inputTokens: 0,
       outputTokens: 0,
       cacheRead: 0,
@@ -881,9 +894,8 @@ export class GatewayServer {
         if (cand.provider.format === 'openai-responses') {
           try {
             const json = JSON.parse(evt.data), raw = json.response?.usage || json.usage;
-            const count = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
             if (raw && typeof raw === 'object') {
-              const input = count(raw.input_tokens), output = count(raw.output_tokens), cached = count(raw.input_tokens_details?.cached_tokens), written = count(raw.cache_creation_input_tokens);
+              const input = tokenCount(raw.input_tokens), output = tokenCount(raw.output_tokens), cached = tokenCount(raw.input_tokens_details?.cached_tokens), written = tokenCount(raw.cache_creation_input_tokens);
               if (input !== undefined) { usage.inputTokens = input; reportedInput = true; }
               if (output !== undefined) usage.outputTokens = output;
               if (cached !== undefined) usage.cacheReadTokens = cached;

@@ -52,7 +52,7 @@ function InstanceEditor({ initial, providers, onClose, onSaved }: {
   }
 
   return <Modal title={draft.id ? '编辑 Codex 实例' : '新建 Codex 实例'} width={480}
-    sub={draft.id ? '设置在下次启动时生效。若该实例已经打开，请保存修改，退出对应窗口后重新启动。' : undefined}
+    sub={draft.id ? '设置在下次启动时生效。请退出对应窗口后重新启动。继续旧对话时，请核对会话中选中的模型。' : undefined}
     onClose={() => { if (!saving) onClose(); }}
     foot={<><Btn disabled={saving} onClick={onClose}>取消</Btn><button className="btn primary" type="submit" form="codex-instance-editor" disabled={saving || !valid}>{saving ? '保存中…' : '保存实例'}</button></>}>
     <form id="codex-instance-editor" onSubmit={event => { event.preventDefault(); void save(); }}>

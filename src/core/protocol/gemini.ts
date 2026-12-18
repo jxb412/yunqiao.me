@@ -2,7 +2,7 @@
  * Gemini 原生协议（Gemini CLI / Antigravity 说这个）
  */
 import type { Block, IRRequest, IRResponse, Message, StreamEvent, ToolChoice } from '../types.js';
-import { blocksToText, msgId, stableHash } from '../util.js';
+import { blocksToText, msgId, openaiToolCallId, stableHash, tokenCount } from '../util.js';
 
 export function parseGeminiRequest(body: any): IRRequest {
   const raw = body ?? {};
@@ -23,7 +23,7 @@ export function parseGeminiRequest(body: any): IRRequest {
           source: 'base64',
         });
       else if (p.functionCall) {
-        const id = p.functionCall.id ?? `gem_${stableHash(p.functionCall.name + blocks.length)}`;
+        const id = p.functionCall.id ?? `gem_${messages.length}_${blocks.length}`;
         nameById.set(id, p.functionCall.name);
         blocks.push({
           type: 'tool_use',
@@ -32,12 +32,12 @@ export function parseGeminiRequest(body: any): IRRequest {
           input: p.functionCall.args ?? {},
         });
       } else if (p.functionResponse) {
+        const id = p.functionResponse.id ??
+          [...nameById].find(([, name]) => name === p.functionResponse.name)?.[0] ?? p.functionResponse.name;
+        nameById.delete(id);
         blocks.push({
           type: 'tool_result',
-          toolUseId:
-            p.functionResponse.id ??
-            [...nameById.entries()].find(([, n]) => n === p.functionResponse.name)?.[0] ??
-            p.functionResponse.name,
+          toolUseId: id,
           content: [{ type: 'text', text: JSON.stringify(p.functionResponse.response ?? {}) }],
         });
       }
@@ -210,7 +210,7 @@ export function parseGeminiResponse(json: any): IRResponse {
     else if (p.functionCall)
       blocks.push({
         type: 'tool_use',
-        id: `gem_${stableHash(p.functionCall.name ?? 'f')}`,
+        id: p.functionCall.id ?? openaiToolCallId(),
         name: p.functionCall.name,
         input: p.functionCall.args ?? {},
       });
@@ -226,10 +226,10 @@ export function parseGeminiResponse(json: any): IRResponse {
         ? 'max_tokens'
         : 'end_turn',
     usage: {
-      inputTokens: u.promptTokenCount ?? 0,
-      outputTokens: u.candidatesTokenCount ?? 0,
-      cacheReadTokens: u.cachedContentTokenCount,
-      reasoningTokens: u.thoughtsTokenCount ?? 0,
+      inputTokens: tokenCount(u.promptTokenCount) ?? 0,
+      outputTokens: tokenCount(u.candidatesTokenCount) ?? 0,
+      cacheReadTokens: tokenCount(u.cachedContentTokenCount),
+      reasoningTokens: tokenCount(u.thoughtsTokenCount) ?? 0,
     },
   };
 }
@@ -262,7 +262,7 @@ export class GeminiStreamDecoder {
         out.push({
           type: 'tool_start',
           index: idx,
-          id: p.functionCall.id ?? `gem_${stableHash(p.functionCall.name ?? 'f')}_${idx}`,
+          id: p.functionCall.id ?? openaiToolCallId(),
           name: p.functionCall.name,
         });
         out.push({ type: 'tool_delta', index: idx, json: JSON.stringify(p.functionCall.args ?? {}) });
@@ -273,9 +273,9 @@ export class GeminiStreamDecoder {
       out.push({
         type: 'usage',
         usage: {
-          inputTokens: j.usageMetadata.promptTokenCount ?? 0,
-          cacheReadTokens: j.usageMetadata.cachedContentTokenCount,
-          outputTokens: j.usageMetadata.candidatesTokenCount ?? 0,
+          inputTokens: tokenCount(j.usageMetadata.promptTokenCount),
+          cacheReadTokens: tokenCount(j.usageMetadata.cachedContentTokenCount),
+          outputTokens: tokenCount(j.usageMetadata.candidatesTokenCount),
         },
       });
     if (cand?.finishReason) {
@@ -365,7 +365,7 @@ export function buildGeminiResponse(res: IRResponse): any {
   const parts: any[] = [];
   for (const b of res.blocks) {
     if (b.type === 'text') parts.push({ text: b.text });
-    else if (b.type === 'tool_use') parts.push({ functionCall: { name: b.name, args: b.input ?? {} } });
+    else if (b.type === 'tool_use') parts.push({ functionCall: { id: b.id, name: b.name, args: b.input ?? {} } });
   }
   return {
     candidates: [

@@ -24,7 +24,7 @@ def main():
             errors, checks, metrics = [], [], []
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.route('**/*', lambda route: route.fulfill(content_type='text/html', body='<html data-theme="light"><main id="root"></main></html>') if route.request.is_navigation_request() and route.request.url.startswith('http://fixture.test/') else route.abort())
-            page.goto('http://fixture.test/#settings')
+            page.goto('http://fixture.test/#constructor')
             if bundle.with_suffix('.css').exists():
                 page.add_style_tag(path=str(bundle.with_suffix('.css')))
             for style in ['app.css', 'workspace.css']:
@@ -48,6 +48,7 @@ def main():
                 let value;
                 if(Object.hasOwn(window.responses,action))value=window.responses[action];
                 else if(action==='state.get')value=window.fixture;
+                else if(action==='plugin.save'){value={...payload,id:'new-plugin'};window.fixture.plugins.push(value);}
                 else if(action==='sessions.scan')value=window.sessions;
                 else if(action==='sessions.read')value=window.messages;
                 else if(action==='codex.assets')value={ok:true,assets:[{id:'skill-1',kind:'skill',name:'current-skill',enabled:true}]};
@@ -63,7 +64,17 @@ def main():
               }};
             }""")
             page.add_script_tag(path=str(bundle))
+            expect(page.locator('aside [aria-label="客户端接入"]')).to_have_attribute('aria-current', 'page')
+            page.evaluate("location.hash='providers'")
+            expect(page.locator('aside [aria-label="我的供应商"]')).to_have_attribute('aria-current', 'page')
+            page.evaluate("window.responses['cloud.catalog']={ok:true,providers:[]};location.hash='providers-cloud'")
+            cloud = page.get_by_role('dialog', name='云端目录', exact=True)
+            expect(cloud).to_be_visible()
+            page.go_back()
+            expect(cloud).not_to_be_visible()
+            page.evaluate("location.hash='settings'")
             expect(page.get_by_role('heading', name='系统设置', exact=True)).to_be_visible()
+            checks.append('An unknown startup hash opens the client workspace, same-document links switch pages and the cloud directory responds to browser history')
 
             def navigate(label, heading=None):
                 metric = page.evaluate("""async ({label,heading})=>{
@@ -183,6 +194,25 @@ def main():
             navigate('系统设置')
             expect(page.locator('.toast')).to_have_count(0)
             checks.append('Plugin navigation shares a held scan; off-page market completion refreshes the shared snapshot without toasts, and returning uses that fresh snapshot without another scan')
+
+            navigate('插件中心')
+            page.get_by_role('button', name='网关中间件', exact=True).click()
+            page.evaluate("window.responses['plugin.sample']='function onRequest(ir) { return ir; }'")
+            page.get_by_role('button', name='新建插件', exact=True).click()
+            editor = page.get_by_role('dialog', name='编辑自定义插件', exact=True)
+            page.evaluate("window.held.add('state.get')")
+            editor.get_by_role('button', name='保存配置', exact=True).click()
+            page.wait_for_function("window.pendingFor('state.get').length===1")
+            settle('state.get', 0, 'fixture list unavailable', True)
+            warning = page.get_by_role('alert').filter(has_text='更改已保存')
+            expect(warning).to_be_visible()
+            expect(editor).to_have_count(0)
+            page.evaluate("window.held.delete('state.get')")
+            warning.get_by_role('button', name='刷新插件列表', exact=True).click()
+            expect(page.get_by_role('switch', name='启用我的中间件', exact=True)).to_be_visible()
+            assert page.evaluate("window.calls.filter(c=>c.action==='plugin.save').length") == 1
+            navigate('系统设置')
+            checks.append('A saved gateway plugin survives a real Shell state-read failure, and retry recovers the list with one write')
 
             page.evaluate("window.held.add('usage.summary')")
             navigate('用量与账单', '用量统计')
