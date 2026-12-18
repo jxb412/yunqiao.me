@@ -233,7 +233,8 @@ try {
     const store = fresh(), record = { ts: new Date().toISOString(), agent: 'fixture', providerId: 'p', providerName: 'p', model: 'm', requestId: 'r', status: 200, inputTokens: 1, outputTokens: 1, cacheRead: 0, cacheWrite: 0, cost: 0, latencyMs: 1, attempts: 1 };
     const today = path.join(store.usageDirPath(), dayKey() + '.jsonl');
     fs.writeFileSync(today, Array.from({ length: 5 }, (_, i) => JSON.stringify({ ...record, requestId: String(i) })).join('\n') + '\n{}\n');
-    const yesterday = path.join(store.usageDirPath(), dayKey(new Date(Date.now() - 86400000)) + '.jsonl');
+    const priorDay = new Date(); priorDay.setDate(priorDay.getDate() - 1);
+    const yesterday = path.join(store.usageDirPath(), dayKey(priorDay) + '.jsonl');
     fs.writeFileSync(yesterday, JSON.stringify({ ...record, requestId: 'yesterday' }) + '\n');
     assert.deepEqual(store.recentRequests(3).map(item => item.requestId), ['4', '3', '2']);
     assert.equal(store.readUsage(2).length, 6);
@@ -242,6 +243,31 @@ try {
     const file = path.join(scratch, 'damaged-tail.jsonl');
     fs.writeFileSync(file, '{"id":1}\n' + 'x'.repeat(3 * 1024 * 1024) + '\n{"id":2}\n');
     assert.deepEqual(new JsonLines(file).read(10), [{ id: 1 }, { id: 2 }]);
+  });
+  await check('Usage totals and recent requests enumerate each local calendar day once across both DST changes', () => {
+    const originalZone = process.env.TZ, originalNow = Date.now;
+    try {
+      process.env.TZ = 'America/New_York';
+      for (const [instant, previous, current] of [
+        ['2025-03-10T00:30:00-04:00', '2025-03-09', '2025-03-10'],
+        ['2025-11-02T23:30:00-05:00', '2025-11-01', '2025-11-02'],
+      ]) {
+        const store = fresh(), oldLog = path.join(store.usageDirPath(), '2020-01-01.jsonl');
+        fs.writeFileSync(oldLog, 'retained historical file\n');
+        for (const date of [previous, current]) {
+          const record = { ts: date + 'T12:00:00Z', agent: 'fixture', providerId: 'p', providerName: 'p', model: 'm', requestId: date,
+            status: 200, inputTokens: 15, outputTokens: 2, cacheRead: 0, cacheWrite: 0, cost: 1, latencyMs: 1, attempts: 1 };
+          fs.writeFileSync(path.join(store.usageDirPath(), date + '.jsonl'), JSON.stringify(record) + '\n');
+        }
+        Date.now = () => Date.parse(instant);
+        assert.deepEqual(store.readUsage(2).map(r => r.requestId), [previous, current]);
+        assert.deepEqual(store.recentRequests().map(r => r.requestId), [current, previous]);
+        assert.equal(fs.readFileSync(oldLog, 'utf8'), 'retained historical file\n');
+      }
+    } finally {
+      Date.now = originalNow;
+      if (originalZone === undefined) delete process.env.TZ; else process.env.TZ = originalZone;
+    }
   });
   await check('Yesterday uses local calendar boundaries and one snapshot for totals, charts and recent requests', async () => {
     const originalZone = process.env.TZ;
@@ -296,6 +322,16 @@ try {
     assert.equal(summary.byProvider[0].unpricedCalls, 1); assert.equal(summary.byDay[0].unpricedCalls, 1);
   });
   await new Promise(resolve => mock.listen(0, '127.0.0.1', resolve));
+  await check('An occupied gateway port reports a public remedy and a successful retry clears it', async () => {
+    const candidate = new GatewayServer({ store: fresh() }), occupied = mock.address().port;
+    try {
+      await assert.rejects(() => candidate.start('127.0.0.1', occupied), { code: 'EADDRINUSE' });
+      assert.equal(candidate.getStatus().startupError, `端口 ${occupied} 已被占用，请在系统设置中更换端口。`);
+      assert.equal(candidate.getStatus().running, false);
+      await candidate.start('127.0.0.1', 0);
+      assert.equal(candidate.getStatus().startupError, undefined); assert.equal(candidate.getStatus().running, true);
+    } finally { await candidate.stop(); }
+  });
   const liveStore = fresh(), p = provider(liveStore, 'Live', 2);
   liveStore.saveProvider({ id: p.id, name: 'Fixture\ud800Name', baseUrl: `http://127.0.0.1:${mock.address().port}`, models: [{ id: 'model-a' }, { id: 'reject-first' }, { id: 'invalid-success' }] });
   gateway = new GatewayServer({ store: liveStore, onRequest: () => { throw Error('fixture observer failure'); } });

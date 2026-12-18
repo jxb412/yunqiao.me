@@ -3,6 +3,17 @@
  * 零依赖 —— 打包体积小，也不会被原生模块坑到。
  */
 
+export function tokenCount(value: unknown): number | undefined {
+  if (typeof value === 'string') {
+    const decimal = value.trim();
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(decimal)) return undefined;
+    value = Number(decimal);
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  const count = Math.trunc(value);
+  return Number.isSafeInteger(count) ? Math.abs(count) : undefined;
+}
+
 export function newId(prefix: string, len = 24): string {
   const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
   let s = '';

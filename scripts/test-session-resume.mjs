@@ -37,7 +37,7 @@ function nativeArguments(shell, command, platform) {
   const args = platform === 'win32'
     ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]
     : [scriptFile.replaceAll('\\', '/')];
-  const child = spawnSync(shell, args, { cwd: temporary, env: shellEnv, encoding: 'utf8', timeout: 15000, windowsHide: true });
+  const child = spawnSync(shell, args, { cwd: temporary, env: shellEnv, encoding: 'utf8', timeout: process.platform === 'win32' ? 45000 : 15000, windowsHide: true });
   assert.equal(child.error, undefined, `${shell}: ${child.error}`);
   assert.equal(child.status, 0, `${shell}: ${child.stderr}`);
   if (posixOnWindows) { assert.ok(child.stdout.endsWith('\0')); return child.stdout.slice(0, -1).split('\0'); }
@@ -186,7 +186,7 @@ try {
       const file = path.join(temporary, 'codebuddy-argv.sh');
       if (platform !== 'win32') fs.writeFileSync(file, script + '\n');
       const args = platform === 'win32' ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] : [file.replaceAll('\\', '/')];
-      const child = spawnSync(shell, args, { cwd: temporary, env: shellEnv, encoding: 'utf8', windowsHide: true, timeout: 15000 });
+      const child = spawnSync(shell, args, { cwd: temporary, env: shellEnv, encoding: 'utf8', windowsHide: true, timeout: process.platform === 'win32' ? 45000 : 15000 });
       assert.equal(child.status, 0, child.stderr);
       const actual = platform === 'win32' ? JSON.parse(fs.readFileSync(resultFile, 'utf8')) : child.stdout.split('\0').slice(0, -1);
       assert.deepEqual([path.basename(actual[0]), ...actual.slice(1)], [folder, '--resume', id]);

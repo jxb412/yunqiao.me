@@ -98,7 +98,6 @@ export const BUILTIN_MIDDLEWARE: Array<{
     hook: (ir, _ctx, options) => {
       const budget = Number(options?.maxTokens ?? 180000);
       const est = (m: any) => JSON.stringify(m).length / 3.2;
-      if (JSON.stringify(ir.messages).length / 3.2 <= budget) return;
       const { messages } = trimMessages(ir.messages, budget, est);
       ir.messages = messages;
     },
@@ -183,13 +182,16 @@ function validRequest(value: any): value is IRRequest {
 
 function trimMessages(messages: any[], budget: number, est: (m: any) => number) {
   if (!Number.isFinite(budget) || budget <= 0) return { messages };
-  let total = messages.reduce((a, m) => a + est(m), 0);
+  const sizes = messages.map(est);
+  let total = sizes.reduce((a, size) => a + size, 0);
+  if (total <= budget) return { messages };
   let first = 0;
   // Drop complete user turns, including their tool use/result pairs, and retain the last turn intact.
   while (total > budget) {
-    const next = messages.findIndex((m, i) => i > first && m.role === 'user' && !m.blocks?.some((b: any) => b.type === 'tool_result'));
-    if (next < 0) break;
-    for (let i = first; i < next; i++) total -= est(messages[i]);
+    let next = first + 1;
+    while (next < messages.length && (messages[next].role !== 'user' || messages[next].blocks?.some((b: any) => b.type === 'tool_result'))) next++;
+    if (next === messages.length) break;
+    for (let i = first; i < next; i++) total -= sizes[i];
     first = next;
   }
   return { messages: messages.slice(first) };

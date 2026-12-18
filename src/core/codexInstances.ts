@@ -5,7 +5,7 @@ import { parse as parseToml } from 'smol-toml';
 import type { AuroraStore, Provider, ProviderModel } from './store/index.js';
 import { configuredProviderKeys } from './providerCredentials.js';
 import { nativeDirectParameters } from './agents/directConnection.js';
-import { atomicWrite, patchToml, snapshotConfigText } from './agents/configFiles.js';
+import { atomicWrite, patchToml, snapshotConfigText, tomlLineScanner } from './agents/configFiles.js';
 import { applyContextDefaults, defaultAutoCompactTokenLimit, isValidContextWindow } from './modelContext.js';
 import { nativeModelId, readNativeModelMetadata } from './agents/nativeModelMetadata.js';
 import fallbackInstructions from '../../third_party/openai-codex/fallback-prompt.json';
@@ -141,15 +141,21 @@ export function codexInstanceIdentity(store: InstanceStore, value: string): { id
 // Keep the last generated window in the same atomic write as its TOML values.
 // A user edit to either number gives the instance ownership of its context policy.
 function withModelContext(text: string, nextWindow?: number): string {
-  const marker = /^# YunQiao managed context window = (\d+)\r?\n/;
-  const prior = marker.exec(text);
-  const withoutMarker = prior ? text.slice(prior[0].length) : text;
-  const current = parseToml(withoutMarker);
+  const current = parseToml(text);
+  const scan = tomlLineScanner();
+  const lines = text.split('\n');
+  let priorWindow: number | undefined;
+  for (const [index, line] of lines.entries()) {
+    const { table, continues } = scan(line);
+    if (table !== undefined) break;
+    const marker = !continues && /^# YunQiao managed context window = (\d+)$/.exec(line);
+    if (marker) { priorWindow = Number(marker[1]); lines.splice(index, 1); break; }
+  }
+  const withoutMarker = lines.join('\n');
   const window = current.model_context_window;
   const limit = current.model_auto_compact_token_limit;
   if ((window !== undefined && !isValidContextWindow(window)) || (limit !== undefined && !isValidContextWindow(limit))
     || (typeof window === 'number' && typeof limit === 'number' && limit > window)) throw new Error('实例上下文窗口和自动压缩阈值必须为正整数，且阈值不能大于窗口');
-  const priorWindow = prior && Number(prior[1]);
   const managed = priorWindow && window === priorWindow && limit === defaultAutoCompactTokenLimit(priorWindow);
   if (!managed && (window !== undefined || limit !== undefined)) return withoutMarker;
   const next = isValidContextWindow(nextWindow) ? nextWindow : null;

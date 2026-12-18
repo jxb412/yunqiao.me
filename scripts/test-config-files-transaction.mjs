@@ -48,6 +48,15 @@ try {
   const bundle = path.join(scratch, 'config-api.cjs');
   await build({ entryPoints: [path.join(workspace, 'src/core/agents/configFiles.ts')], outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   api = createRequire(import.meta.url)(bundle);
+  if (process.platform === 'win32') check('Reapply and restore retain the first original when the same Windows profile directory is spelled differently', () => {
+    const f = installedFixture(1);
+    const alternate = path.join(f.root.toUpperCase(), path.basename(f.paths[0]));
+    assert.equal(fs.realpathSync.native(alternate), fs.realpathSync.native(f.paths[0]));
+    const replaced = api.applyPlan('fixture-client', [api.planned(alternate, 'second connection\n')], f.backup);
+    assert.equal(JSON.parse(read(replaced)).files[0].backup, JSON.parse(read(f.backup)).files[0].backup);
+    api.restorePlan('fixture-client', replaced, f.paths);
+    assert.equal(read(f.paths[0]), f.original[0]);
+  });
 
   check('Invalid UTF-8 cannot silently change original bytes during planning or restoration', () => {
     const f = fixture(1), invalid = Buffer.from([0x23, 0x20, 0xff, 0x0a]);
@@ -78,6 +87,19 @@ try {
     const backup = api.applyPlan('fixture-client', files);
     assert.equal(api.readText(f.paths[1]), boundary);
     api.restorePlan('fixture-client', backup, f.paths);
+    f.paths.forEach((file, i) => assert.equal(read(file), f.original[i]));
+  });
+  check('A later stale file and a failed backup manifest leave no untracked copies of existing configuration', () => {
+    const f = fixture(), files = f.plan(), root = path.join(f.root, '.aurora-backups');
+    write(f.paths[1], external);
+    assert.throws(() => api.applyPlan('fixture-client', files), /修改/);
+    assert.deepEqual(fs.existsSync(root) ? fs.readdirSync(root) : [], []);
+    write(f.paths[1], f.original[1]);
+    fault(() => api.applyPlan('fixture-client', files), (_from, to, rename) => {
+      if (path.dirname(to) === root) throw Error('backup fixture failure');
+      return rename();
+    });
+    assert.deepEqual(fs.readdirSync(root), []);
     f.paths.forEach((file, i) => assert.equal(read(file), f.original[i]));
   });
   check('Formatting a valid compact JSON file up to the byte limit permits connection and exact restore', () => {

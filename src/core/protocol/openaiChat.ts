@@ -7,7 +7,7 @@
  *  - DeepSeek、兼容供应商和 Copilot 返回的文字摘要字段名不同
  */
 import type { Block, IRRequest, IRResponse, Message, ProtocolName, StreamEvent, ToolChoice, Usage } from '../types.js';
-import { blocksToText, msgId, openaiToolCallId, stableHash } from '../util.js';
+import { blocksToText, msgId, openaiToolCallId, stableHash, tokenCount } from '../util.js';
 import { mergeUsage, openAIUsage } from './openaiUsage.js';
 
 /* ============================ 入站解析 ============================ */
@@ -310,11 +310,11 @@ export function parseOpenAIChatResponse(json: any): IRResponse {
     blocks,
     stopReason: mapFinish(choice.finish_reason, blocks),
     usage: {
-      inputTokens: json?.usage?.prompt_tokens ?? 0,
-      outputTokens: json?.usage?.completion_tokens ?? 0,
-      cacheReadTokens: json?.usage?.prompt_tokens_details?.cached_tokens ?? json?.usage?.prompt_cache_hit_tokens,
-      cacheWriteTokens: json?.usage?.cache_creation_input_tokens,
-      reasoningTokens: json?.usage?.completion_tokens_details?.reasoning_tokens ?? 0,
+      inputTokens: tokenCount(json?.usage?.prompt_tokens) ?? 0,
+      outputTokens: tokenCount(json?.usage?.completion_tokens) ?? 0,
+      cacheReadTokens: tokenCount(json?.usage?.prompt_tokens_details?.cached_tokens) ?? tokenCount(json?.usage?.prompt_cache_hit_tokens),
+      cacheWriteTokens: tokenCount(json?.usage?.cache_creation_input_tokens),
+      reasoningTokens: tokenCount(json?.usage?.completion_tokens_details?.reasoning_tokens) ?? 0,
     },
   };
 }
@@ -339,17 +339,6 @@ function mapFinish(f: string | undefined, blocks: Block[]): IRResponse['stopReas
 const THINK_IDX = 0;
 const TEXT_IDX = 1;
 const TOOL_BASE = 2;
-
-function streamTokenCount(value: unknown): number | undefined {
-  if (typeof value === 'string') {
-    const decimal = value.trim();
-    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(decimal)) return undefined;
-    value = Number(decimal);
-  }
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
-  const count = Math.trunc(value);
-  return Number.isSafeInteger(count) ? Math.abs(count) : undefined;
-}
 
 export class OpenAIChatStreamDecoder {
   private toolIndex = new Map<number, number>();
@@ -396,10 +385,10 @@ export class OpenAIChatStreamDecoder {
     if (j.usage) {
       const raw = j.usage;
       const usage = {
-        inputTokens: streamTokenCount(raw.prompt_tokens),
-        outputTokens: streamTokenCount(raw.completion_tokens),
-        cacheReadTokens: streamTokenCount(raw.prompt_tokens_details?.cached_tokens) ?? streamTokenCount(raw.prompt_cache_hit_tokens),
-        cacheWriteTokens: streamTokenCount(raw.cache_creation_input_tokens),
+        inputTokens: tokenCount(raw.prompt_tokens),
+        outputTokens: tokenCount(raw.completion_tokens),
+        cacheReadTokens: tokenCount(raw.prompt_tokens_details?.cached_tokens) ?? tokenCount(raw.prompt_cache_hit_tokens),
+        cacheWriteTokens: tokenCount(raw.cache_creation_input_tokens),
       };
       const counters = Object.keys(usage) as (keyof typeof usage)[];
       if (this.lastUsage && !counters.some(key => (usage[key] ?? 0) > 0)) {

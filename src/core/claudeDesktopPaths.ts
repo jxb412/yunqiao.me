@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { sameConfigPath } from './clientPaths.js';
 
 export const CLAUDE_DESKTOP_PROFILE = '753cb857-baa9-45ce-a04b-000000003425';
 export interface ClaudeDesktopPathOptions {
@@ -92,7 +93,7 @@ export function resolveClaudeDesktopConfig(options: ClaudeDesktopPathOptions = {
 export function claudeDesktopRestorePaths(backup: string | undefined, options: ClaudeDesktopPathOptions = {}): string[] {
   if (!backup || !path.isAbsolute(backup)) throw new Error('没有有效的 Claude 桌面接入备份');
   const resolution = resolveClaudeDesktopConfig(options);
-  const candidate = resolution.candidates.find(item => item.safe && path.resolve(path.dirname(backup)) === path.resolve(path.join(item.root, 'Claude', '.aurora-backups')));
+  const candidate = resolution.candidates.find(item => item.safe && sameConfigPath(path.dirname(backup), path.join(item.root, 'Claude', '.aurora-backups')));
   if (!candidate) throw new Error('备份不属于已核对的 Claude 桌面配置目录，已停止恢复');
   return claudeDesktopConfigFiles(candidate.root);
 }

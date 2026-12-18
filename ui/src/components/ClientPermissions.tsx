@@ -5,7 +5,7 @@ import { call, type AgentCatalogItem } from '../lib/api';
 import { Btn, Modal } from './ui';
 
 export default function ClientPermissions({ agent, onRestored, onActiveChange }: {
-  agent: AgentCatalogItem; onRestored?: () => void | Promise<void>; onActiveChange?: (active: boolean) => void;
+  agent: AgentCatalogItem; onRestored?: () => void | Promise<unknown>; onActiveChange?: (active: boolean) => void;
 }) {
   const [open, setOpen] = useState(false), [busy, setBusy] = useState<'preview' | 'restore' | null>(null);
   const [preview, setPreview] = useState<PermissionPreview | null>(null);

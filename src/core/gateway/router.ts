@@ -41,23 +41,37 @@ export class Router {
     });
   }
 
-  private pickKey(p: Provider): ApiKey | undefined {
-    const keys = this.keysOf(p);
-    if (!keys.length) return undefined;
-    if (keys.length === 1) return keys[0];
-    const n = this.counters.get(`key:${p.id}`) ?? 0;
-    this.counters.set(`key:${p.id}`, n + 1);
-    const weight = (k: ApiKey) => Math.min(1000, Math.max(1, Math.floor(Number(k.weight) || 1)));
-    let slot = n % keys.reduce((sum, k) => sum + weight(k), 0);
-    for (const key of keys) { slot -= weight(key); if (slot < 0) return key; }
-    return keys[0];
+  private firstCandidate(member: Candidate[]): Candidate {
+    if (member.length === 1) return member[0];
+    const n = this.counters.get(`key:${member[0].provider.id}`) ?? 0;
+    const weight = (c: Candidate) => Math.min(1000, Math.max(1, Math.floor(Number(c.key.weight) || 1)));
+    let slot = n % member.reduce((sum, candidate) => sum + weight(candidate), 0);
+    for (const candidate of member) { slot -= weight(candidate); if (slot < 0) return candidate; }
+    return member[0];
   }
 
   private candidatesFor(p: Provider, pm: ProviderModel, model: string): Candidate[] {
-    const first = this.pickKey(p);
-    if (!first) return [];
-    const keys = [first, ...this.keysOf(p).filter((key) => key.id !== first.id)];
-    return keys.map((key) => ({ provider: p, providerModel: pm, key, model }));
+    return this.keysOf(p).map((key) => ({ provider: p, providerModel: pm, key, model }));
+  }
+
+  /** Pick the leading key when the gateway reaches each member, including after an awaited failover. */
+  *attemptCandidates(candidates: Candidate[]): Generator<Candidate> {
+    for (let start = 0; start < candidates.length;) {
+      const { provider, model } = candidates[start];
+      let end = start + 1;
+      while (end < candidates.length && candidates[end].provider.id === provider.id && candidates[end].model === model) end++;
+      const member = candidates.slice(start, end);
+      const leading = this.firstCandidate(member);
+      yield leading;
+      for (const candidate of member) if (candidate !== leading) yield candidate;
+      start = end;
+    }
+  }
+
+  /** Charge a key rotation slot only when the gateway actually contacts this provider. */
+  beginProviderAttempt(providerId: string): void {
+    const counter = `key:${providerId}`;
+    this.counters.set(counter, (this.counters.get(counter) ?? 0) + 1);
   }
 
   /** History aliases must not resolve through names, groups or unknown-model fallbacks. */

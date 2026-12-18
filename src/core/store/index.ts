@@ -84,6 +84,10 @@ function validUsageRecord(record: any): record is UsageRecord {
       .every(field => typeof record[field] === 'number' && Number.isFinite(record[field]) && record[field] >= 0);
 }
 
+function usageDate(today: Date, daysAgo: number): string {
+  return dayKey(new Date(today.getFullYear(), today.getMonth(), today.getDate() - daysAgo, 12));
+}
+
 /** Recover all committed files after a write failure, even when one rollback also fails. */
 function commitStoreFiles(changes: Array<{ file: JsonFile<any>; before: any; after: any }>): void {
   const revisions = changes.map(change => change.file.revision(change.before));
@@ -466,10 +470,10 @@ export class AuroraStore {
 
   readUsage(days = 14): UsageRecord[] {
     days = Math.max(1, Math.min(3650, Math.floor(Number(days) || 14)));
+    const today = new Date(Date.now());
     const out: UsageRecord[] = [];
     for (let i = days - 1; i >= 0; i--) {
-      const d = new Date(Date.now() - i * 86400000);
-      const file = path.join(this.usageDir, `${dayKey(d)}.jsonl`);
+      const file = path.join(this.usageDir, `${usageDate(today, i)}.jsonl`);
       if (!fs.existsSync(file)) continue;
       for (const record of new JsonLines(file).read(0, validUsageRecord)) out.push(record);
     }
@@ -498,9 +502,10 @@ export class AuroraStore {
 
   recentRequests(limit = 200): UsageRecord[] {
     const maximum = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 200)));
+    const today = new Date(Date.now());
     const out: UsageRecord[] = [];
     for (let i = 0; i < 7 && out.length < maximum; i++) {
-      const file = path.join(this.usageDir, `${dayKey(new Date(Date.now() - i * 86400000))}.jsonl`);
+      const file = path.join(this.usageDir, `${usageDate(today, i)}.jsonl`);
       if (fs.existsSync(file)) out.push(...new JsonLines(file).read(maximum - out.length, validUsageRecord).reverse());
     }
     return out;

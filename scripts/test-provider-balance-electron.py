@@ -76,5 +76,9 @@ try:
         (ROOT/'tmp/balance-electron-validation.json').write_text(json.dumps(report,indent=2),encoding='utf-8');print(json.dumps(report))
         browser.close()
 finally:
-    if process and process.poll() is None:process.terminate();process.wait(timeout=10)
-    log.close();server.shutdown();server.server_close()
+    try:
+        if process and process.poll() is None:
+            process.terminate()
+            process.wait(timeout=45)
+    finally:
+        log.close();server.shutdown();server.server_close()

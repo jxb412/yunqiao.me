@@ -18,7 +18,7 @@ import UpdateActions from './components/UpdateActions';
 import { reconcileWorkspaceSnapshot } from './lib/workspaceSnapshot';
 
 export type PageId = 'overview' | 'agents' | 'catalog' | 'providers' | 'models' | 'groups' | 'accounts' | 'codex' | 'plugins' | 'sessions' | 'usage' | 'settings' | 'membership';
-export interface PageProps { state: AppState; reload: () => Promise<void>; go: (p: PageId) => void; }
+export interface PageProps { state: AppState; reload: () => Promise<boolean>; go: (p: PageId) => void; }
 const NAV: Array<{ group: string; items: Array<{ id: PageId; label: string; icon: string; hint: string }> }> = [
   { group: '工作空间', items: [
     { id: 'agents', label: '客户端接入', icon: 'robot', hint: '选择客户端，连接你的 AI' },
@@ -41,28 +41,31 @@ const NAV: Array<{ group: string; items: Array<{ id: PageId; label: string; icon
 ];
 const ALL_NAV = [...NAV.flatMap(g => g.items), { id: 'settings' as PageId, label: '系统设置', icon: 'gear', hint: '外观、网络、数据与更新' }];
 const PAGES = { agents: Agents, overview: Overview, catalog: Catalog, providers: Providers, models: Models, groups: Groups, accounts: Accounts, codex: CodexEnhance, plugins: Plugins, sessions: Sessions, usage: Usage, settings: SettingsPage, membership: Membership };
+function pageFromLocation(): PageId {
+  const id = window.location.hash.slice(1).split('-')[0] as PageId;
+  return Object.hasOwn(PAGES, id) ? id : 'agents';
+}
 const PageContent = memo(function PageContent({ page, ...props }: PageProps & { page: PageId }) {
   const Page = PAGES[page];
   return <Page {...props} />;
 });
 
 function Shell() {
-  const initial = window.location.hash.slice(1).split('-')[0] as PageId;
-  const [page, setPage] = useState<PageId>(initial in PAGES ? initial : 'agents');
+  const [page, setPage] = useState<PageId>(pageFromLocation);
   const [state, setState] = useState<AppState | null>(null);
   const [err, setErr] = useState('');
   const [token, setToken] = useState('');
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const refreshFlight = useRef<Promise<void> | null>(null);
+  const refreshFlight = useRef<Promise<boolean> | null>(null);
   const refreshQueued = useRef(false);
   const lifecycle = useRef(0);
   const alive = useRef(true);
   const toast = useToast();
   const go = useCallback((p: PageId) => { setPage(p); window.history.replaceState(null, '', `#${p}`); setSearchOpen(false); }, []);
-  const refresh = useCallback((afterChange = false): Promise<void> => {
-    if (!alive.current) return Promise.resolve();
+  const refresh = useCallback((afterChange = false): Promise<boolean> => {
+    if (!alive.current) return Promise.resolve(false);
     if (refreshFlight.current) {
       // A save/detection event needs a snapshot taken after that change; timer ticks can share a read.
       if (afterChange) refreshQueued.current = true;
@@ -70,24 +73,32 @@ function Shell() {
     }
     const epoch = lifecycle.current;
     const flight = (async () => {
-      do {
+      while (true) {
         refreshQueued.current = false;
         try {
           const next = await call<AppState>('state.get');
-          if (!alive.current || epoch !== lifecycle.current) return;
+          if (!alive.current || epoch !== lifecycle.current) return false;
           if (refreshQueued.current) continue;
           startTransition(() => setState(previous => reconcileWorkspaceSnapshot(previous, next)));
           setErr('');
+          return true;
         } catch (e: any) {
-          if (!alive.current || epoch !== lifecycle.current) return;
-          if (!refreshQueued.current) setErr(e.message || String(e));
+          if (!alive.current || epoch !== lifecycle.current) return false;
+          if (refreshQueued.current) continue;
+          setErr(e.message || String(e));
+          return false;
         }
-      } while (refreshQueued.current);
+      }
     })().finally(() => { if (refreshFlight.current === flight) refreshFlight.current = null; });
     refreshFlight.current = flight;
     return flight;
   }, []);
   const reload = useCallback(() => refresh(true), [refresh]);
+  useEffect(() => {
+    const onHashChange = () => { setPage(pageFromLocation()); setSearchOpen(false); };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
   useEffect(() => {
     alive.current = true;
     void refresh();

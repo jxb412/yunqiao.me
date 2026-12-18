@@ -42,7 +42,7 @@ const uiFile = path.join(__dirname, '..', 'ui', 'index.html');
 
 // Settings migration belongs to startup/save; diagnostic getters must not write it back.
 function gatewayUrl() { const s = { ...DEFAULT_SETTINGS(), ...store.settings.read() }; const host = s.gatewayHost === '0.0.0.0' || s.gatewayHost === '::' ? '127.0.0.1' : s.gatewayHost; return `http://${host.includes(':') ? `[${host}]` : host}:${s.gatewayPort}`; }
-function status() { return { ...(gateway?.getStatus() || { running: false, host: '127.0.0.1', port: store.settings.read().gatewayPort ?? DEFAULT_SETTINGS().gatewayPort, requests: 0, errors: 0 }), ...(gatewayError ? { lastError: gatewayError } : {}) }; }
+function status() { return { ...(gateway?.getStatus() || { running: false, host: '127.0.0.1', port: store.settings.read().gatewayPort ?? DEFAULT_SETTINGS().gatewayPort, requests: 0, errors: 0 }), ...(gatewayError ? { lastError: gatewayError, startupError: gatewayError } : {}) }; }
 function refreshLocalClients(force = false) {
   localClientWarnings = [];
   try {
@@ -76,7 +76,7 @@ async function ensureGateway(): Promise<void> {
       },
     });
     try { await gateway.start(settings.gatewayHost, settings.gatewayPort); }
-    catch (e: any) { gatewayError = e.code === 'EADDRINUSE' ? `端口 ${settings.gatewayPort} 已被占用，请在系统设置中更换端口。` : String(e.message || e); throw new Error(gatewayError); }
+    catch { gatewayError = gateway.getStatus().startupError || '网关未能启动，请检查系统设置中的监听地址和端口。'; throw new Error(gatewayError); }
     finally { refreshTray(); if (win && !win.isDestroyed()) win.webContents.send('aurora:gateway', status()); }
   });
   gatewayChange = change;

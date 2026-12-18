@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { PageProps } from '../App';
 import { Btn, Stat, Ico, copyText, useToast } from '../components/ui';
 import { call, fmtCost, fmtNum, fmtTime, UsageRecord, UsageSummary, maskKey } from '../lib/api';
@@ -7,6 +7,20 @@ export default function Overview({ state, reload, go }: PageProps) {
   const toast = useToast();
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [recent, setRecent] = useState<UsageRecord[]>([]);
+  const changingGateway = useRef(false);
+  const [gatewayBusy, setGatewayBusy] = useState(false);
+  async function changeGateway(action: 'start' | 'stop' | 'restart') {
+    if (changingGateway.current) return;
+    changingGateway.current = true; setGatewayBusy(true);
+    try {
+      await call('gateway.' + action);
+      toast.push(action === 'stop' ? '网关已停止' : action === 'restart' ? '网关已重启' : '网关已启动', 'ok');
+    } catch {
+      toast.push(action === 'stop' ? '停止网关失败，请重试。' : '网关启动失败，请查看网关状态。', 'bad');
+    } finally {
+      try { await reload(); } finally { changingGateway.current = false; setGatewayBusy(false); }
+    }
+  }
 
   useEffect(() => {
     let alive = true;
@@ -28,17 +42,13 @@ export default function Overview({ state, reload, go }: PageProps) {
           <p>查看通过云桥网关的请求、模型用量与连接状态。</p>
         </div>
         <div className="actions">
-          <Btn disabled={!window.aurora} onClick={() => call('gateway.restart').then(reload)}>
+          <Btn disabled={!window.aurora || gatewayBusy} onClick={() => void changeGateway('restart')}>
             <Ico name="refresh" size={13} /> 重启网关
           </Btn>
           <Btn
             variant={state.gateway.running ? 'danger' : 'primary'}
-            disabled={!window.aurora}
-            onClick={async () => {
-              await call(state.gateway.running ? 'gateway.stop' : 'gateway.start');
-              await reload();
-              toast.push(state.gateway.running ? '网关已停止' : '网关已启动', 'ok');
-            }}
+            disabled={!window.aurora || gatewayBusy}
+            onClick={() => void changeGateway(state.gateway.running ? 'stop' : 'start')}
           >
             <Ico name={state.gateway.running ? 'stop' : 'play'} size={13} />
             {state.gateway.running ? '停止' : '启动'}
@@ -46,6 +56,7 @@ export default function Overview({ state, reload, go }: PageProps) {
         </div>
       </div>
 
+      {!state.gateway.running && state.gateway.startupError && <div className="notice warning" role="alert">{state.gateway.startupError}</div>}
       <div className="grid cols-4" style={{ marginBottom: 14 }}>
         <div className="card">
           <Stat k="网关状态" v={state.gateway.running ? '运行中' : '已停止'} />

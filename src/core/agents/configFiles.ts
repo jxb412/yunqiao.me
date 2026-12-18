@@ -5,6 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import { parseTree, getNodeValue, type ParseError } from 'jsonc-parser/lib/esm/main.js';
 import { CLAUDE_DESKTOP_PROFILE } from '../claudeDesktopPaths.js';
+import { sameConfigPath } from '../clientPaths.js';
 import { previewEnv } from './dotenvConfig.js';
 import { readProjectTrust, mergeProjectTrust } from './codexProjectTrust.js';
 export { patchEnv } from './dotenvConfig.js';
@@ -110,8 +111,9 @@ function validateOwnership(agentId: string, file: { path: string; ownedJson?: Ow
     || path.basename(allowed[0]) !== 'settings.json' || path.basename(file.path) !== '.claude.json'
     || !allowed.some(candidate => path.resolve(candidate) === path.resolve(file.path))) throw new Error('备份中的受管字段范围无效');
   const directory = path.dirname(allowed[0]);
-  const candidates = [path.join(directory, '.claude.json'), ...(path.basename(directory) === '.claude' ? [path.join(path.dirname(directory), '.claude.json')] : [])];
-  if (!candidates.some(candidate => path.resolve(candidate) === path.resolve(file.path))) throw new Error('引导设置不属于此 Claude 配置目录');
+  const parent = path.dirname(directory);
+  const candidates = [path.join(directory, '.claude.json'), ...(sameConfigPath(directory, path.join(parent, '.claude')) ? [path.join(parent, '.claude.json')] : [])];
+  if (!candidates.some(candidate => sameConfigPath(candidate, file.path))) throw new Error('引导设置不属于此 Claude 配置目录');
 }
 function validatePermissionScope(agentId: string, file: { path: string; permissionScope?: PermissionScope | null }, allowed: string[]): void {
   const scope = file.permissionScope;
@@ -163,7 +165,7 @@ export function codexRuntimeHash(file: string, text: string): string | undefined
 const desktopPreferenceKeys = ['preferences', 'coworkUserFilesPath'] as const;
 function claudePreferencesHash(text: string): string | undefined {
   try {
-    const value = JSON.parse(text);
+    const value = JSON.parse(text.replace(/^\uFEFF/, ''));
     if (!value || Array.isArray(value) || value.deploymentMode !== '3p') return undefined;
     if (Object.hasOwn(value, 'preferences') && (!value.preferences || typeof value.preferences !== 'object' || Array.isArray(value.preferences))) return undefined;
     if (Object.hasOwn(value, 'coworkUserFilesPath') && typeof value.coworkUserFilesPath !== 'string') return undefined;
@@ -201,7 +203,7 @@ function installedMatches(agentId: string, entry: BackupEntry, current: string):
 function desktopSealedConflict(agentId: string, file: string, current: string): string | undefined {
   if (agentId !== 'claude-desktop' || path.basename(file) !== CLAUDE_DESKTOP_PROFILE + '.json') return;
   try {
-    const key = JSON.parse(current).inferenceGatewayApiKey;
+    const key = JSON.parse(current.replace(/^\uFEFF/, '')).inferenceGatewayApiKey;
     if (typeof key === 'string' && key.startsWith('__sealed__:v1:')) return 'Claude 桌面版的网关配置已变化，当前密钥由客户端加密保存。云桥无法核实它与接入时的密钥一致，已保留此配置。请在 Claude 桌面版的第三方配置中核对或切换网关，原始备份仍可供核对。';
   } catch { /* Use the standard conflict message for an unreadable profile. */ }
 }
@@ -224,7 +226,7 @@ function restoredContent(agentId: string, entry: BackupEntry, current: string): 
   }
   if (entry.claudePreferencesHash) {
     const original = originalText === null ? {} : JSON.parse(originalText.replace(/^\uFEFF/, ''));
-    const latest = JSON.parse(current);
+    const latest = JSON.parse(current.replace(/^\uFEFF/, ''));
     if (desktopPreferenceKeys.some(key => JSON.stringify(latest[key]) !== JSON.stringify(original[key]))) {
       for (const key of desktopPreferenceKeys) {
         if (Object.hasOwn(latest, key)) original[key] = latest[key]; else delete original[key];
@@ -250,8 +252,10 @@ function loadManifest(file: string, agentId: string, allowed: string[]): BackupM
   if (!manifest || manifest.format !== 'aurora-client-backup-v1' || manifest.agentId !== agentId || !Array.isArray(manifest.files) || !manifest.files.length)
     throw new Error('备份格式不匹配；请手动检查旧版备份');
   for (const e of manifest.files) {
-    if (!e || typeof e.path !== 'string' || !/^[a-f0-9]{64}$/.test(e.installedHash) || (e.originalHash !== undefined && (e.backup === null || !/^[a-f0-9]{64}$/.test(e.originalHash))) || (e.backup !== null && typeof e.backup !== 'string') || !allowed.some(p => path.resolve(p) === path.resolve(e.path)) || (e.backup !== null && !isWithin(root, e.backup)))
+    const allowedPath = e && typeof e.path === 'string' && allowed.find(p => sameConfigPath(p, e.path));
+    if (!allowedPath || !/^[a-f0-9]{64}$/.test(e.installedHash) || (e.originalHash !== undefined && (e.backup === null || !/^[a-f0-9]{64}$/.test(e.originalHash))) || (e.backup !== null && typeof e.backup !== 'string') || (e.backup !== null && !isWithin(root, e.backup)))
       throw new Error('备份包含不属于此客户端的文件');
+    e.path = allowedPath;
     if (e.codexRuntimeHash !== undefined && (agentId !== 'codex-cli' || path.basename(e.path) !== 'config.toml' || !/^[a-f0-9]{64}$/.test(e.codexRuntimeHash))) throw new Error('运行时配置校验记录无效');
     if (e.codexProjectTrustHash !== undefined && (agentId !== 'codex-cli' || path.basename(e.path) !== 'config.toml' || typeof e.codexProjectTrustHash !== 'string' || !/^[a-f0-9]{64}$/.test(e.codexProjectTrustHash))) throw new Error('Codex 项目信任配置校验记录无效');
     if (e.claudePreferencesHash !== undefined && (!isClaudePreferencesFile(agentId, e.path, allowed) || !/^[a-f0-9]{64}$/.test(e.claudePreferencesHash))) throw new Error('Claude 桌面偏好校验记录无效');
@@ -326,13 +330,9 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
   }
   const previous = previousBackup ? loadManifest(previousBackup, agentId, allowed) : undefined;
   const root = backupRoot(allowed);
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  checkBackupDirectory(root);
-  // mkdir's mode is ignored for existing directories. Credentials must also
-  // stay private when a directory was created by an older build or a user.
-  if (process.platform !== 'win32') fs.chmodSync(root, 0o700);
   const stamp = `${Date.now()}-${randomBytes(4).toString('hex')}`;
   const manifest: BackupManifest = { format: 'aurora-client-backup-v1', agentId, files: [] };
+  const originals = new Map<string, string>();
   // Detect edits since preview/build, before creating backups or changing the configuration.
   for (const f of files) {
     if (fs.existsSync(f.path) !== f.existed || readText(f.path) !== f.before) throw new Error('配置刚被其他程序修改，请重新预览');
@@ -351,7 +351,7 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
     }
     if (!old) {
       backup = f.existed ? path.join(root, `${stamp}-${manifest.files.length}.original`) : null;
-      if (backup) { fs.writeFileSync(backup, f.before, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); originalHash = digest(f.before); }
+      if (backup) { originals.set(backup, f.before); originalHash = digest(f.before); }
       else originalAbsent = true;
     }
     const permissionScope = f.permissionScope === undefined ? old?.permissionScope : f.permissionScope;
@@ -362,7 +362,26 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
     manifest.files.push({ path: f.path, backup: backup ?? null, installedHash: digest(f.after), ...(runtimeHash ? { codexRuntimeHash: runtimeHash } : {}), ...(trustHash ? { codexProjectTrustHash: trustHash } : {}), ...(preferencesHash ? { claudePreferencesHash: preferencesHash } : {}), ...(originalHash ? { originalHash } : {}), ...(originalAbsent ? { originalAbsent } : {}), ...(f.ownedJson ? { ownedJson: f.ownedJson } : {}), ...(permissionScope ? { permissionScope } : {}) });
   }
   const manifestPath = path.join(root, `${agentId}-${stamp}.json`);
-  atomicWrite(manifestPath, JSON.stringify(manifest, null, 2));
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  checkBackupDirectory(root);
+  // mkdir's mode is ignored for directories created by older builds.
+  if (process.platform !== 'win32') fs.chmodSync(root, 0o700);
+  const created: string[] = [];
+  try {
+    for (const [file, content] of originals) {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      created.push(file);
+      try { fs.writeFileSync(fd, content); } finally { fs.closeSync(fd); }
+    }
+    atomicWrite(manifestPath, JSON.stringify(manifest, null, 2));
+  } catch (error) {
+    const remaining: string[] = [];
+    for (const file of created) {
+      try { fs.rmSync(file, { force: true }); } catch { remaining.push(file); }
+    }
+    if (remaining.length) throw new Error(`创建接入备份失败，请检查未清除的备份文件：${remaining.join('、')}`);
+    throw error;
+  }
   const written: PlannedFile[] = [];
   let attempted = '';
   try {

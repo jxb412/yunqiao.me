@@ -1,6 +1,6 @@
 {
   "passed": true,
-  "count": 24,
+  "count": 28,
   "checks": [
     "Plugin marketplace unlock is first, explains waiting status, retries connection failure and opens the public market only after active status",
     "All five bundled packages use product-facing descriptions while retaining their original license in details",
@@ -21,10 +21,14 @@
     "Delisted plugins remain manageable and uninstall failures stay visible without dismissing details",
     "Connection validation stays in its modal and a new client version requires a new compatibility acknowledgement",
     "Custom middleware validates JSON, displays backend save errors in the editor and starts disabled",
+    "A committed new middleware closes its editor if the following read fails, and retries only the read until the list recovers",
     "Middleware separates enabled state from waiting, successful, failed and blocked execution with verification time",
     "Custom middleware deletion keeps failure visible and removes the card only after success",
     "Workspace asset failure preserves the last list and the native-plugin card links to managed plugins",
-    "Saving an unchanged context repairs a stale 90 percent threshold; typing or failed saves preserve manual drafts, and an empty window can clear a leftover threshold",
+    "Unconfigured advanced settings show 272000/244800 without writing; applying defaults saves both through one context write",
+    "Refreshing preserves a manual threshold; typing and failed saves keep both drafts, and resaving the window recalculates the threshold",
+    "A saved 128000-token window shows its 115200-token suggestion and stays intact until the user applies the default pair",
+    "Clearing the window removes both saved overrides and redisplays the uncommitted default suggestions",
     "Remote mode exposes no desktop mutation controls or editable middleware scripts; no renderer exceptions"
   ],
   "scope": "Chromium UI with real bundled manifest schemas and controlled IPC responses; no real client injection or downloads"

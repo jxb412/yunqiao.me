@@ -18,8 +18,10 @@ async function windowsFirmwareUuid(): Promise<string | null> {
   if (firmwareUuid !== undefined) return firmwareUuid;
   const shell = path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   try {
+    // A cold PowerShell + CIM startup can exceed the short registry lookup timeout.
     const { stdout } = await execute(shell, ['-NoProfile', '-NonInteractive', '-Command',
-      '(Get-CimInstance -ClassName Win32_ComputerSystemProduct -Property UUID -ErrorAction Stop).UUID'], options);
+      '(Get-CimInstance -ClassName Win32_ComputerSystemProduct -Property UUID -ErrorAction Stop).UUID'],
+      { ...options, timeout: 30000 });
     const uuid = stdout.trim().toLowerCase();
     const valid = new RegExp('^' + guid + '$').test(uuid)
       && !/^([0f])\1+$/.test(uuid.replaceAll('-', '')) && !placeholderUuids.has(uuid);
