@@ -53,6 +53,22 @@ ConvertTo-Json -InputObject $found -Compress`;
   }
   return result;
 }
+function removeFixtureDirectory() {
+  if (process.platform === 'win32') {
+    // Codex installs bundled skills and Git marks the copied packfiles read-only.
+    // Node 24's native recursive rm can return EPERM on their parent directory.
+    const directories = [temp];
+    while (directories.length) {
+      const dir = directories.pop();
+      for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+        const file = path.join(dir, item.name);
+        if (item.isDirectory() && !item.isSymbolicLink()) directories.push(file);
+        else if (item.isFile() && !(fs.lstatSync(file).mode & 0o200)) fs.chmodSync(file, 0o600);
+      }
+    }
+  }
+  fs.rmSync(temp, { recursive: true, force: true, maxRetries: 15, retryDelay: 250 });
+}
 function buildCocoaFixture() {
   assert.equal(process.platform, 'darwin');
   const bundle = path.join(temp, 'Codex.app'), contents = path.join(bundle, 'Contents');
@@ -76,8 +92,11 @@ int main(int argc, const char **argv) { @autoreleasepool {
       ![pid writeToFile:[sqlite stringByAppendingPathComponent:@"fixture-pid"] atomically:YES encoding:NSUTF8StringEncoding error:nil]) return 3;
   NSApplication *app = [NSApplication sharedApplication];
   [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+  [app finishLaunching];
   NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 120, 400, 250) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
-  [window setTitle:@"Codex multi-instance test"]; [window center]; [window makeKeyAndOrderFront:nil];
+  [window setTitle:@"Codex multi-instance test"]; [window center]; [window makeKeyAndOrderFront:nil]; [window orderFrontRegardless];
+  NSDictionary *observation = @{@"number": @(window.windowNumber), @"visible": @(window.visible), @"pid": @(info.processIdentifier)};
+  [observation writeToFile:[sqlite stringByAppendingPathComponent:@"window.plist"] atomically:YES];
   [app activateIgnoringOtherApps:YES];
   [NSTimer scheduledTimerWithTimeInterval:180 repeats:NO block:^(NSTimer *timer) { [app terminate:nil]; }];
   [app run];
@@ -108,10 +127,23 @@ try {
   const results = await Promise.all(profiles.map(profile => launchCodexInstance(profile, () => { launchAttempted = true; return profile; })));
   for (const result of results) console.log(result.message);
   if (cocoaFixture && results.some(result => !result.ok)) {
-    for (const pid of fixtureProcesses()) {
-      try { console.log('Cocoa fixture window probe:', pid, await native.window(pid, 'darwin', new AbortController().signal)); }
-      catch (error) { console.log('Cocoa fixture window probe:', String(error.stderr || error.message).slice(0, 1200)); }
+    const pids = fixtureProcesses();
+    for (const profile of profiles) {
+      const report = path.join(profile.sqliteHome, 'window.plist');
+      console.log('Fixture AppKit window:', fs.existsSync(report) ? fs.readFileSync(report, 'utf8').slice(0, 650) : 'did not reach AppKit window creation');
     }
+    const diagnostic = `ObjC.import('CoreGraphics');
+function run(argv) {
+  var pids = JSON.parse(argv[0]), output = {};
+  [16, 17].forEach(function(option) {
+    var data = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(option, 0));
+    output[option] = data.filter(function(w) { return pids.indexOf(w.kCGWindowOwnerPID) >= 0; })
+      .map(function(w) { return {pid: w.kCGWindowOwnerPID, layer: w.kCGWindowLayer, bounds: w.kCGWindowBounds}; });
+  });
+  return JSON.stringify(output);
+}`;
+    try { console.log('Cocoa fixture windows:', pids, execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', diagnostic, JSON.stringify(pids)], { encoding: 'utf8', timeout: 5000 }).trim()); }
+    catch (error) { console.log('Cocoa fixture window probe:', String(error.stderr || error.message).slice(0, 1200)); }
   }
   for (const result of results) assert.ok(result.ok, result.message);
   console.log('Verified independent startup windows');
@@ -139,5 +171,5 @@ try {
     while (remaining.length && Date.now() < deadline) { await sleep(100); remaining = fixtureProcesses(); }
     assert.equal(remaining.length, 0, 'Timed out waiting for disposable windows to close');
   }
-  fs.rmSync(temp, { recursive: true, force: true, maxRetries: 15, retryDelay: 250 });
+  removeFixtureDirectory();
 }

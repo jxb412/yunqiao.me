@@ -156,12 +156,18 @@ foreach ($p in @(Get-CimInstance Win32_Process -Filter $names -Property SessionI
 const macWindowScript = `ObjC.import('Foundation'); ObjC.import('CoreGraphics');
 function run(argv) {
   const pid = Number(argv[0]);
-  for (var i = 0; i < 400; i++) {
-    // CGWindowListCopyWindowInfo is toll-free bridged to NSArray by JXA.
-    var windows = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(17, 0));
-    for (var j = 0; j < windows.length; j++) {
-      var w = windows[j], b = w.kCGWindowBounds;
-      if (Number(w.kCGWindowOwnerPID) === pid && Number(w.kCGWindowLayer) === 0 && b && b.Width > 100 && b.Height > 100) return 'ready';
+  var deadline = Date.now() + 100000;
+  while (Date.now() < deadline) {
+    // Include windows on other Spaces and inactive displays. No title, pixels or
+    // accessibility data is needed; the owner PID, level and bounds identify a window.
+    var windows = $.CGWindowListCopyWindowInfo(16, 0);
+    var count = Number(windows.count);
+    for (var j = 0; j < count; j++) {
+      var row = windows.objectAtIndex(j);
+      if (Number(ObjC.unwrap(row.objectForKey('kCGWindowOwnerPID'))) !== pid ||
+          Number(ObjC.unwrap(row.objectForKey('kCGWindowLayer'))) !== 0) continue;
+      var bounds = row.objectForKey('kCGWindowBounds');
+      if (Number(ObjC.unwrap(bounds.objectForKey('Width'))) > 100 && Number(ObjC.unwrap(bounds.objectForKey('Height'))) > 100) return 'ready';
     }
     $.NSThread.sleepForTimeInterval(0.25);
   }
