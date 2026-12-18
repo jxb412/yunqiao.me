@@ -27,6 +27,8 @@ export interface ToolDef {
   description?: string;
   /** JSON Schema */
   parameters: Record<string, any>;
+  /** The incoming Gemini declaration explicitly selected parametersJsonSchema. */
+  geminiJsonSchema?: true;
 }
 
 export type ToolChoice =
