@@ -64,14 +64,24 @@ function officialStoreAliases() {
   if (!local || !path.win32.isAbsolute(local)) return [];
   const family = 'OpenAI.Codex_2p2nqsd0c76g0';
   const folder = path.win32.join(local, 'Microsoft', 'WindowsApps', family);
+  // The alias directory is user writable. Only this system-protected installation
+  // root qualifies for discovery without an AppX manifest lookup.
+  const roots = new Set<string>();
+  for (const programs of [process.env.ProgramW6432, process.env.ProgramFiles]) {
+    if (!programs || !path.win32.isAbsolute(programs)) continue;
+    try { roots.add(normalizedImage(fs.realpathSync.native(path.win32.join(programs, 'WindowsApps')))); } catch { /* An architecture-specific root may be absent. */ }
+  }
   const aliases = [];
   for (const name of ['chatgpt-desktop.exe', 'codex.exe', 'codex-desktop.exe']) {
     const command = path.win32.join(folder, name);
     const target = windowsAliasTarget(command);
     // Do not trust an arbitrary executable from a user-writable alias folder.
-    const packageDir = target && path.win32.dirname(path.win32.dirname(target));
-    if (target && packageDir && /^OpenAI\.Codex_[\d.]+_(?:x64|x86|arm64|neutral)__2p2nqsd0c76g0$/i.test(path.win32.basename(packageDir)) &&
-        path.win32.basename(path.win32.dirname(packageDir)).toLowerCase() === 'windowsapps') aliases.push({ command, target });
+    if (!target) continue;
+    let real: string;
+    try { real = fs.realpathSync.native(target); } catch { continue; }
+    const packageDir = path.win32.dirname(path.win32.dirname(real));
+    if (roots.has(normalizedImage(path.win32.dirname(packageDir))) &&
+        /^OpenAI\.Codex_[\d.]+_(?:x64|x86|arm64|neutral)__2p2nqsd0c76g0$/i.test(path.win32.basename(packageDir))) aliases.push({ command, target: real });
   }
   return aliases;
 }

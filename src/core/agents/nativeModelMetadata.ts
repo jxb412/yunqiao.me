@@ -97,9 +97,9 @@ export function validatedNativeModel(value: unknown): Record<string, any> | unde
 }
 
 /** Optional local metadata discovery only; no auth.json, account data, network, or writes. */
-export function readNativeModelMetadata(): Record<string, any>[] {
+export function readNativeModelMetadata(codexHome = path.dirname(codexConfigPath())): Record<string, any>[] {
   try {
-    const file = path.join(path.dirname(codexConfigPath()), 'models_cache.json');
+    const file = path.join(codexHome, 'models_cache.json');
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_CACHE_BYTES) return [];
     const cache = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));

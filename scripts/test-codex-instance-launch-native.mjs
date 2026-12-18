@@ -40,7 +40,7 @@ $found=@(foreach($row in @(Get-CimInstance Win32_Process -Filter ("ParentProcess
 })
 ConvertTo-Json -InputObject $found -Compress`;
     const binary = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    return JSON.parse(execFileSync(binary, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 40000, windowsHide: true }));
+    return JSON.parse(execFileSync(binary, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 120000, windowsHide: true }));
   }
   const result = [];
   for (const id of ids) {
@@ -135,8 +135,9 @@ try {
   if (launchAttempted) {
     fixtureProcesses(true);
     const deadline = Date.now() + 15000;
-    while (fixtureProcesses().length && Date.now() < deadline) await sleep(100);
-    assert.equal(fixtureProcesses().length, 0, 'Timed out waiting for disposable windows to close');
+    let remaining = fixtureProcesses();
+    while (remaining.length && Date.now() < deadline) { await sleep(100); remaining = fixtureProcesses(); }
+    assert.equal(remaining.length, 0, 'Timed out waiting for disposable windows to close');
   }
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 15, retryDelay: 250 });
 }

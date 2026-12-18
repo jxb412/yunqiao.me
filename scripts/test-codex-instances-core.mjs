@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { build } from 'esbuild';
 import { parse as parseToml } from 'smol-toml';
@@ -57,6 +59,31 @@ async function sendNative(prepared, cli, proxy) {
     LOCALAPPDATA: path.join(work, 'local'), TMP: work, TEMP: work, XDG_CONFIG_HOME: work, XDG_DATA_HOME: work,
     HTTPS_PROXY: proxy, HTTP_PROXY: proxy, ALL_PROXY: proxy, https_proxy: proxy, http_proxy: proxy, all_proxy: proxy,
     NO_PROXY: '127.0.0.1,localhost,::1', no_proxy: '127.0.0.1,localhost,::1' });
+  const app = spawn(cli, ['app-server'], { cwd: work, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const closed = new Promise((resolve, reject) => { app.once('error', reject); app.once('close', resolve); });
+  const timeout = setTimeout(() => app.kill(), 25000);
+  app.stderr.resume();
+  const send = value => app.stdin.write(JSON.stringify(value) + '\n');
+  const lines = createInterface({ input: app.stdout });
+  let listed;
+  try {
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'yunqiao-instance-test', version: '1' } } });
+    for await (const line of lines) {
+      const msg = JSON.parse(line);
+      if (msg.error) throw new Error(JSON.stringify(msg.error));
+      if (msg.id === 1) {
+        send({ method: 'initialized' });
+        send({ id: 2, method: 'model/list', params: { includeHidden: false } });
+      }
+      if (msg.id === 2) { listed = msg.result.data; break; }
+    }
+  } finally {
+    app.stdin.end();
+    await closed;
+    clearTimeout(timeout);
+  }
+  const selected = parseToml(read(path.join(prepared.codexHome, 'config.toml'))).model;
+  assert.deepEqual(listed?.map(model => model.model), [selected], 'The desktop model picker should get only the bound model');
   const out = path.join(work, 'answer.txt');
   const execution = run(cli, ['exec', '--strict-config', '--skip-git-repo-check', '--sandbox', 'read-only', '--color', 'never',
     '--output-last-message', out, 'Return the fixture answer without using tools.'],
@@ -109,6 +136,14 @@ try {
     assert.equal(configs[i].sqlite_home, instance.sqliteHome);
     assert.equal(instance.env.CODEX_HOME, instance.codexHome);
     assert.equal(instance.env.CODEX_SQLITE_HOME, instance.sqliteHome);
+    assert.equal(path.dirname(configs[i].model_catalog_json), instance.codexHome);
+    const entries = JSON.parse(read(configs[i].model_catalog_json)).models;
+    assert.deepEqual(entries.map(entry => entry.slug), [drafts[i].model]);
+    assert.deepEqual(entries[0].input_modalities, ['text']);
+    assert.deepEqual(entries[0].supported_reasoning_levels, []);
+    assert.equal(entries[0].context_window, undefined);
+    assert.equal(createHash('sha256').update(entries[0].base_instructions).digest('hex'),
+      'ac8ae107a0d72fe3476b430afb161ea4e67da2e446d778aefc44828160559807');
     assert.equal(Object.keys(configs[i].model_providers).length, 1);
     assert.equal(managed[i].base_url, suppliers[i].baseUrl + '/v1');
     assert.equal(instance.env[managed[i].env_key], `fixture-only-selected-${i}`);
@@ -118,6 +153,17 @@ try {
   assert.equal(new Set(prepared.flatMap(v => [v.sqliteHome, v.codexHome, v.userDataDir])).size, 6);
   assert.notEqual(managed[0].env_key, managed[1].env_key);
   console.log('PASS persisted profiles, public key slots, unique state directories and credential bindings');
+
+  const sibling = save(store, { ...drafts[0], keyId: 'unused', name: '同一供应商的第二把密钥' });
+  const siblingLaunch = prepare(store, sibling.id);
+  const siblingConfig = parseToml(read(path.join(siblingLaunch.codexHome, 'config.toml')));
+  const siblingTransport = siblingConfig.model_providers[siblingConfig.model_provider];
+  assert.equal(siblingTransport.base_url, managed[0].base_url);
+  assert.notEqual(siblingTransport.env_key, managed[0].env_key);
+  assert.equal(siblingLaunch.env[siblingTransport.env_key], 'fixture-only-unused-0');
+  assert(!Object.hasOwn(siblingLaunch.env, managed[0].env_key));
+  assert(!Object.hasOwn(prepared[0].env, siblingTransport.env_key));
+  console.log('PASS two instances of the same provider select independent key slots');
 
   if (native) {
     const binary = process.platform === 'win32' ? 'codex.exe' : 'codex';
@@ -165,6 +211,20 @@ try {
     return [config.model_context_window, config.model_auto_compact_token_limit];
   }
   assert.deepEqual(limits(), [128000, 115200]);
+  const nativeCache = path.join(path.dirname(contextFile), 'models_cache.json');
+  fs.writeFileSync(nativeCache, JSON.stringify({ models: [{
+    slug: 'listed-model', display_name: 'native', base_instructions: 'Verified native model instructions.',
+    shell_type: 'shell_command', visibility: 'list', supported_in_api: true, priority: 2,
+    support_verbosity: false, supported_reasoning_levels: [{ effort: 'medium', description: 'Medium' }],
+    experimental_supported_tools: [], input_modalities: ['text', 'image'], truncation_policy: { mode: 'tokens', limit: 8000 },
+    access_token: 'fixture-private-cache-field',
+  }] }));
+  prepare(store, contextProfile.id);
+  const nativeCatalog = read(parseToml(read(contextFile)).model_catalog_json);
+  const nativeEntries = JSON.parse(nativeCatalog).models;
+  assert.equal(nativeEntries[0].base_instructions, 'Verified native model instructions.');
+  assert.deepEqual(nativeEntries[0].input_modalities, ['text', 'image']);
+  assert(!nativeCatalog.includes('fixture-private-cache-field'));
   save(store, { ...contextProfile, model: 'gpt-5.4' });
   prepare(store, contextProfile.id);
   assert.deepEqual(limits(), [272000, 244800]);

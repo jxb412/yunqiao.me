@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { parse as parseToml } from 'smol-toml';
-import type { AuroraStore, Provider } from './store/index.js';
+import type { AuroraStore, Provider, ProviderModel } from './store/index.js';
 import { configuredProviderKeys } from './providerCredentials.js';
 import { nativeDirectParameters } from './agents/directConnection.js';
 import { atomicWrite, patchToml, snapshotConfigText } from './agents/configFiles.js';
 import { applyContextDefaults, defaultAutoCompactTokenLimit, isValidContextWindow } from './modelContext.js';
+import { nativeModelId, readNativeModelMetadata } from './agents/nativeModelMetadata.js';
+import fallbackInstructions from '../../third_party/openai-codex/fallback-prompt.json';
 
 export interface CodexInstance {
   id: string;
@@ -90,7 +92,7 @@ function resolveSelection(store: InstanceStore, profile: CodexInstance) {
   const key = matches[0].key.trim();
   if (/[\x00-\x1f\x7f]/.test(key)) throw new Error('所选 API Key 格式无效');
   const model = provider.models.find(entry => entry.id === profile.model) ?? { id: profile.model };
-  return { name: provider.name, baseUrl, key, contextWindow: applyContextDefaults(model).contextWindow };
+  return { name: provider.name, baseUrl, key, model: applyContextDefaults(model) };
 }
 
 export function listCodexInstances(store: InstanceStore): CodexInstanceList {
@@ -155,6 +157,33 @@ function withModelContext(text: string, nextWindow?: number): string {
   return next === null ? updated : `# YunQiao managed context window = ${next}\n${updated}`;
 }
 
+// Codex desktop picks a model from its model/list response for a new thread.
+// A single unprefixed slug also preserves the exact model ID on direct Responses requests.
+function instanceCatalog(codexHome: string, model: ProviderModel): string {
+  const matches = (models: Record<string, any>[]) => models.filter(item => nativeModelId(item.slug) === nativeModelId(model.id));
+  let candidates = matches(readNativeModelMetadata(codexHome));
+  if (!candidates.length) candidates = matches(readNativeModelMetadata());
+  const native = candidates.length === 1 ? candidates[0] : undefined;
+  // Unknown models get Codex's upstream fallback prompt and text input only, unless the supplier
+  // declares vision. Never copy another model's reasoning levels, context or paid tiers.
+  const entry = native ?? {
+    base_instructions: fallbackInstructions,
+    shell_type: 'shell_command', support_verbosity: false, input_modalities: ['text'],
+    truncation_policy: { mode: 'tokens', limit: 10000 }, experimental_supported_tools: [], supported_reasoning_levels: [],
+  };
+  const inputs = new Set<string>(entry.input_modalities ?? ['text']);
+  if (model.capabilities?.vision === true) inputs.add('image');
+  if (model.capabilities?.vision === false) inputs.delete('image');
+  const window = model.contextWindow ?? entry.context_window;
+  const metadata = { ...entry, slug: model.id, display_name: model.displayName || model.id,
+    description: model.displayName || model.id, visibility: 'list', priority: 0, supported_in_api: true,
+    prefer_websockets: false, input_modalities: [...inputs],
+    ...(model.capabilities?.thinking === false || model.thinkingField === 'none' ? { default_reasoning_level: null, supported_reasoning_levels: [] } : {}),
+    ...(isValidContextWindow(window) ? { context_window: window, max_context_window: window, auto_compact_token_limit: defaultAutoCompactTokenLimit(window) } : {}),
+  };
+  return JSON.stringify({ models: [metadata] }) + '\n';
+}
+
 /** Contains a credential. Main-process launch code only, never an IPC return value. */
 export function prepareCodexInstance(store: InstanceStore, value: string) {
   const id = checkedId(value);
@@ -168,8 +197,11 @@ export function prepareCodexInstance(store: InstanceStore, value: string) {
   const sqliteHome = checkedDirectory(codexHome, 'sqlite', true)!;
   const file = path.join(codexHome, 'config.toml');
   const snapshot = snapshotConfigText(file);
+  const catalogText = instanceCatalog(codexHome, selection.model);
+  const hash = createHash('sha256').update(catalogText).digest('hex');
+  const catalogPath = path.join(codexHome, `yunqiao-model-${hash.slice(0, 24)}.json`);
   const settings = patchToml(snapshot.before, '', {
-    model: profile.model, model_provider: providerAlias, sqlite_home: sqliteHome, profile: null,
+    model: profile.model, model_provider: providerAlias, model_catalog_json: catalogPath, sqlite_home: sqliteHome, profile: null,
     cli_auth_credentials_store: 'file', mcp_oauth_credentials_store: 'file',
   });
   const binding = JSON.stringify([id, profile.providerId, profile.keyId, selection.baseUrl]);
@@ -178,12 +210,15 @@ export function prepareCodexInstance(store: InstanceStore, value: string) {
     name: selection.name, base_url: selection.baseUrl, wire_api: 'responses',
     env_key: selection.key ? keyVariable : null, requires_openai_auth: false, stream_idle_timeout_ms: 300000,
   };
-  const config = withModelContext(patchToml(settings, `model_providers.${providerAlias}`, transport), selection.contextWindow);
+  const config = withModelContext(patchToml(settings, `model_providers.${providerAlias}`, transport), selection.model.contextWindow);
   // A manually added auth command, query parameter or header could override the selected key.
   const table = (parseToml(config).model_providers as Record<string, Record<string, unknown>>)[providerAlias];
   if (Object.keys(table).some(key => !Object.hasOwn(transport, key))) {
     throw new Error('实例的云桥供应商表含有额外设置，请移除后再启动');
   }
+  const catalog = snapshotConfigText(catalogPath);
+  if (catalog.existed && catalog.before !== catalogText) throw new Error('实例模型目录已被修改，请检查后重新启动');
+  if (!catalog.existed) atomicWrite(catalogPath, catalogText, { existed: false, content: '' });
   if (config !== snapshot.before) atomicWrite(file, config, { existed: snapshot.existed, content: snapshot.before });
   const env: Record<string, string> = { CODEX_HOME: codexHome, CODEX_SQLITE_HOME: sqliteHome };
   if (selection.key) env[keyVariable] = selection.key;
