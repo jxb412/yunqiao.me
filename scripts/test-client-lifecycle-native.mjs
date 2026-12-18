@@ -69,7 +69,9 @@ internal static class WindowlessFixture {
     string pid = Process.GetCurrentProcess().Id.ToString();
     File.AppendAllText(Path.Combine(root, "launches.txt"), pid + Environment.NewLine);
     File.WriteAllText(Path.Combine(root, "ready.txt"), pid);
-    DateTime deadline = DateTime.UtcNow.AddSeconds(180);
+    // The same sentinel spans several Windows process inventory calls on slow hosts.
+    // The stop file ends a normal run immediately. This deadline is only crash cleanup.
+    DateTime deadline = DateTime.UtcNow.AddMinutes(10);
     while (DateTime.UtcNow < deadline && !File.Exists(Path.Combine(root, "stop.txt"))) {
       File.WriteAllText(Path.Combine(root, "heartbeat.txt"), DateTime.UtcNow.Ticks.ToString());
       Thread.Sleep(100);

@@ -48,8 +48,50 @@ $rows = @(foreach ($p in @(Get-AppxPackage | Where-Object { $_.InstallLocation -
 ConvertTo-Json -InputObject $rows -Compress
 `;
 
+async function windowsAliasTarget(command: string, family: string, appId?: string): Promise<string | undefined> {
+  // Node follows this Windows reparse tag in existsSync/stat and can report an
+  // installed alias as missing. lstat checks the registration entry itself.
+  try { if (!fs.lstatSync(command, { throwIfNoEntry: false })) return undefined; } catch { return undefined; }
+  // IO_REPARSE_TAG_APPEXECLINK includes the actual package, app ID and executable.
+  // Verify its data before a process inheriting the selected credential can start.
+  const { stdout } = await exec(path.win32.join(system32(), 'fsutil.exe'), ['reparsepoint', 'query', command], { windowsHide: true, timeout: 20000 }).catch(() => ({ stdout: '' }));
+  if (!/0x8000001b\b/i.test(stdout)) return undefined;
+  const bytes = Array.from(stdout.matchAll(/^\s*[\da-f]{4,8}:\s*((?:[\da-f]{2}[ \t]+){1,16})/gim), line => line[1].replace(/\s+/g, '')).join('');
+  const [targetFamily, aumid, target] = Buffer.from(bytes, 'hex').subarray(4).toString('utf16le').split('\0');
+  if (targetFamily !== family || !aumid?.startsWith(family + '!') || (appId && aumid !== family + '!' + appId)) return undefined;
+  if (target && path.win32.isAbsolute(target) && /^(?:ChatGPT(?: Beta)?|Codex)\.exe$/i.test(path.win32.basename(target))) return target;
+}
+
+async function officialStoreAliases() {
+  const local = process.env.LOCALAPPDATA;
+  if (!local || !path.win32.isAbsolute(local)) return [];
+  const family = 'OpenAI.Codex_2p2nqsd0c76g0';
+  const folder = path.win32.join(local, 'Microsoft', 'WindowsApps', family);
+  const aliases = [];
+  for (const name of ['chatgpt-desktop.exe', 'codex.exe', 'codex-desktop.exe']) {
+    const command = path.win32.join(folder, name);
+    const target = await windowsAliasTarget(command, family);
+    if (target) aliases.push({ command, target });
+  }
+  return aliases;
+}
+
+async function detectDesktop(): Promise<CodingDesktopDetection> {
+  const configured = getDetectionContext().exePath;
+  if (!configured && process.platform === 'win32' && !process.env.AURORA_CLIENT_HOME) {
+    // The official package-specific entry avoids a full AppX/registry/shortcut scan.
+    for (const { target } of await officialStoreAliases()) {
+      const detected = await inspectDesktopAsync(target);
+      if (detected.supportsCodexConfig) return detected;
+    }
+  }
+  return inspectDesktopAsync(configured);
+}
+
 async function windowsCommand(executable: string): Promise<string> {
   if (!executable.split(/[\\/]/).some(segment => segment.toLowerCase() === 'windowsapps')) return executable;
+  const official = (await officialStoreAliases()).find(alias => alias.target.toLowerCase() === executable.toLowerCase());
+  if (official) return official.command;
   const failure = new LaunchError('此商店安装的桌面执行别名不可用，请在 Windows 设置的“应用执行别名”中启用官方桌面程序，或重新安装客户端。');
   try {
     const aliases = JSON.parse(await powershell(packageAliasScript, { exe: executable }));
@@ -58,13 +100,8 @@ async function windowsCommand(executable: string): Promise<string> {
     for (const { family, appId, alias } of aliases) {
       if (!/^[a-z0-9_.-]+$/i.test(family) || !/^[a-z0-9_.-]+$/i.test(appId) || !/^[a-z0-9_.-]+\.exe$/i.test(alias)) continue;
       const command = path.win32.join(local, 'Microsoft', 'WindowsApps', family, alias);
-      // IO_REPARSE_TAG_APPEXECLINK includes the actual package, app ID and executable.
-      // Verify its data before a process inheriting the selected credential can start.
-      const { stdout } = await exec(path.win32.join(system32(), 'fsutil.exe'), ['reparsepoint', 'query', command], { windowsHide: true, timeout: 5000 }).catch(() => ({ stdout: '' }));
-      if (!/0x8000001b\b/i.test(stdout)) continue;
-      const bytes = Array.from(stdout.matchAll(/^\s*[\da-f]{4,8}:\s*((?:[\da-f]{2}[ \t]+){1,16})/gim), line => line[1].replace(/\s+/g, '')).join('');
-      const [targetFamily, aumid, target] = Buffer.from(bytes, 'hex').subarray(4).toString('utf16le').split('\0');
-      if (targetFamily === family && aumid === family + '!' + appId && target?.toLowerCase() === executable.toLowerCase()) return command;
+      const target = await windowsAliasTarget(command, family, appId);
+      if (target?.toLowerCase() === executable.toLowerCase()) return command;
     }
   } catch { /* Only registered aliases with matching native data can receive credentials. */ }
   throw failure;
@@ -89,12 +126,12 @@ async function isRunning(id: string, platform: NodeJS.Platform): Promise<boolean
   if (platform === 'win32') {
     const result = await powershell(`
 $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-$names = "Name='ChatGPT.exe' OR Name='ChatGPT Beta.exe' OR Name='Codex.exe'"
+$names = "SessionId=$session AND (Name='ChatGPT.exe' OR Name='ChatGPT Beta.exe' OR Name='Codex.exe')"
 $pattern = '(?:^|[\\s"])' + [Regex]::Escape($d.marker) + '(?=$|[\\s"])'
 foreach ($p in @(Get-CimInstance Win32_Process -Filter $names -Property SessionId,CommandLine)) {
   if ($p.SessionId -eq $session -and $p.CommandLine -match $pattern) { 'running'; exit }
 }
-'closed'`, { marker: switchName });
+'closed'`, { marker: switchName }, 60000);
     if (result === 'running') return true;
     if (result === 'closed') return false;
     throw new Error();
@@ -109,7 +146,7 @@ foreach ($p in @(Get-CimInstance Win32_Process -Filter $names -Property SessionI
 const macWindowScript = `ObjC.import('Foundation'); ObjC.import('CoreGraphics');
 function run(argv) {
   const pid = Number(argv[0]);
-  for (let i = 0; i < 240; i++) {
+  for (let i = 0; i < 400; i++) {
     const windows = ObjC.deepUnwrap($.CFBridgingRelease($.CGWindowListCopyWindowInfo(17, 0)));
     if (windows.some(w => w.kCGWindowOwnerPID === pid && w.kCGWindowLayer === 0 && w.kCGWindowBounds.Width > 100 && w.kCGWindowBounds.Height > 100)) return 'ready';
     delay(0.25);
@@ -119,7 +156,7 @@ function run(argv) {
 
 async function waitForWindow(pid: number, platform: NodeJS.Platform, signal: AbortSignal): Promise<boolean> {
   if (platform === 'darwin') {
-    const { stdout } = await exec('/usr/bin/osascript', ['-l', 'JavaScript', '-e', macWindowScript, String(pid)], { timeout: 65000, signal });
+    const { stdout } = await exec('/usr/bin/osascript', ['-l', 'JavaScript', '-e', macWindowScript, String(pid)], { timeout: 110000, signal });
     return stdout.trim() === 'ready';
   }
   const source = `
@@ -127,14 +164,14 @@ $p = Get-Process -Id $d.pid -ErrorAction SilentlyContinue
 if (!$p) { 'gone'; exit }
 $null = $p.Handle
 $clock = [Diagnostics.Stopwatch]::StartNew()
-while ($clock.ElapsedMilliseconds -lt 60000) {
+while ($clock.ElapsedMilliseconds -lt 100000) {
   $p.Refresh()
   if ($p.HasExited) { 'gone'; exit }
   if ($p.MainWindowHandle -ne 0) { 'ready'; exit }
   Start-Sleep -Milliseconds 250
 }
 'timeout'`;
-  return (await powershell(source, { pid }, 65000, signal)) === 'ready';
+  return (await powershell(source, { pid }, 110000, signal)) === 'ready';
 }
 
 function nativeStart(command: string, args: string[], profile: Prepared) {
@@ -150,7 +187,7 @@ function nativeStart(command: string, args: string[], profile: Prepared) {
 
 export const nativeCodexInstanceRuntime = {
   platform: process.platform,
-  detect: () => inspectDesktopAsync(getDetectionContext().exePath),
+  detect: detectDesktop,
   command: resolveCommand,
   running: isRunning,
   start: nativeStart,

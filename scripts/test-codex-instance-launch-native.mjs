@@ -15,9 +15,42 @@ if (!['win32', 'darwin'].includes(process.platform)) {
 }
 const repo = path.resolve(import.meta.dirname, '..');
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'yunqiao-codex-windows-')));
-const children = [];
+const profiles = [];
 const common = { absWorkingDir: repo, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' };
 const cocoaFixture = process.argv[2] === '--cocoa-fixture';
+function fixtureProcesses(close = false) {
+  const ids = profiles.map(profile => profile.id);
+  if (!ids.length) return [];
+  // Only children of this Node process with one of our freshly generated UUIDs qualify.
+  if (process.platform === 'win32') {
+    const script = `$ErrorActionPreference='Stop'
+$owner=${process.pid}
+$ids=@('${ids.join("','")}')
+$found=@(foreach($row in @(Get-CimInstance Win32_Process -Filter ("ParentProcessId="+$owner))) {
+  if ($row.CommandLine -notmatch '--yunqiao-codex-instance=([a-f0-9-]{36})(?=$|[\\s"])' -or $ids -notcontains $Matches[1]) { continue }
+  $p=Get-Process -Id $row.ProcessId -ErrorAction SilentlyContinue
+  if (!$p -or $p.HasExited) { continue }
+  $null=$p.Handle
+  $check=Get-CimInstance Win32_Process -Filter ("ProcessId="+$p.Id+" AND ParentProcessId="+$owner)
+  if (!$check -or $check.CommandLine -cne $row.CommandLine -or $p.HasExited) { continue }
+  [int]$p.Id
+  ${close ? '$p.Kill(); $null=$p.WaitForExit(10000)' : ''}
+})
+ConvertTo-Json -InputObject $found -Compress`;
+    const binary = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    return JSON.parse(execFileSync(binary, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 40000, windowsHide: true }));
+  }
+  const result = [];
+  for (const id of ids) {
+    const args = ['-P', String(process.pid), '-f', '(^|[[:space:]])--yunqiao-codex-instance=' + id + '([[:space:]]|$)'];
+    try {
+      const pids = execFileSync('/usr/bin/pgrep', args, { encoding: 'utf8' }).trim();
+      result.push(...pids.split(/\s+/).map(Number));
+      if (close) execFileSync('/usr/bin/pkill', ['-TERM', ...args]);
+    } catch (error) { if (error.status !== 1) throw error; }
+  }
+  return result;
+}
 function buildCocoaFixture() {
   assert.equal(process.platform, 'darwin');
   const bundle = path.join(temp, 'Codex.app'), contents = path.join(bundle, 'Contents');
@@ -61,28 +94,24 @@ try {
   else if (process.argv[2]) configureDesktopPath(path.resolve(process.argv[2]));
   const detected = await native.detect();
   assert.ok(detected.installed && detected.supportsCodexConfig, 'Install Codex desktop or pass its verified .exe / .app path');
-  const runtime = { ...native, detect: async () => detected, start(...args) {
-    const child = native.start(...args);
-    children.push(child);
-    console.log('Starting disposable window process', child.pid);
-    return child;
-  } };
-  const profiles = ['窗口 A', '窗口 B'].map(name => {
+  console.log('Detected desktop main executable:', detected.executable);
+  for (const name of ['窗口 A', '窗口 B']) {
     const root = path.join(temp, name), codexHome = path.join(root, 'codex'), sqliteHome = path.join(codexHome, 'sqlite');
     const userDataDir = path.join(root, 'desktop');
     fs.mkdirSync(sqliteHome, { recursive: true });
     fs.mkdirSync(userDataDir, { recursive: true });
     fs.writeFileSync(path.join(codexHome, 'config.toml'), 'cli_auth_credentials_store = "file"\nsqlite_home = ' + JSON.stringify(sqliteHome) + '\n');
-    return { id: randomUUID(), codexHome, userDataDir, sqliteHome, env: {} };
-  });
-  const results = await Promise.all(profiles.map(profile => launchCodexInstance(profile, () => profile, runtime)));
+    profiles.push({ id: randomUUID(), codexHome, userDataDir, sqliteHome, env: {} });
+  }
+  const results = await Promise.all(profiles.map(profile => launchCodexInstance(profile, () => profile)));
   for (const result of results) console.log(result.message);
   for (const result of results) assert.ok(result.ok, result.message);
   console.log('Verified independent startup windows');
-  assert.equal(children.length, 2);
-  assert.notEqual(children[0].pid, children[1].pid);
+  const pids = fixtureProcesses();
+  assert.equal(pids.length, 2);
+  assert.notEqual(pids[0], pids[1]);
   // Both actual, distinct PID-owned windows are still present concurrently.
-  for (const child of children) assert.ok(await native.window(child.pid, process.platform, new AbortController().signal));
+  for (const pid of pids) assert.ok(await native.window(pid, process.platform, new AbortController().signal));
   for (const profile of profiles) {
     assert.ok(fs.existsSync(path.join(profile.userDataDir, 'Local State')) || fs.existsSync(path.join(profile.userDataDir, 'Default')));
     const until = Date.now() + 15000;
@@ -90,18 +119,14 @@ try {
     assert.ok(fs.readdirSync(profile.sqliteHome).length, 'Codex must write its private SQLite directory');
   }
   let preparedAgain = false;
-  const repeated = await launchCodexInstance(profiles[0], () => { preparedAgain = true; return profiles[0]; }, runtime);
+  const repeated = await launchCodexInstance(profiles[0], () => { preparedAgain = true; return profiles[0]; });
   assert.equal(repeated.ok, false); assert.match(repeated.message, /已经打开/); assert.equal(preparedAgain, false);
   console.log('PASS: two simultaneous native desktop windows with separate Chromium profiles and SQLite data; repeated launch preserves running configuration');
-  console.log('Window process IDs:', ...children.map(child => child.pid));
+  console.log('Window process IDs:', ...pids);
 } finally {
-  // These are the retained handles returned by our own disposable launches.
-  for (const child of children) {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
-    child.ref();
-    const stopped = new Promise(resolve => child.once('exit', resolve));
-    child.kill();
-    await stopped;
-  }
+  fixtureProcesses(true);
+  const deadline = Date.now() + 15000;
+  while (fixtureProcesses().length && Date.now() < deadline) await sleep(100);
+  assert.equal(fixtureProcesses().length, 0, 'Timed out waiting for disposable windows to close');
   fs.rmSync(temp, { recursive: true, force: true, maxRetries: 15, retryDelay: 250 });
 }
