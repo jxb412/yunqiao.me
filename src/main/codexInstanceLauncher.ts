@@ -160,7 +160,9 @@ function run(argv) {
   while (Date.now() < deadline) {
     // Include windows on other Spaces and inactive displays. No title, pixels or
     // accessibility data is needed; the owner PID, level and bounds identify a window.
-    var windows = $.CGWindowListCopyWindowInfo(16, 0);
+    // CoreGraphics returns CFArrayRef as an opaque JXA Ref; bridge it explicitly
+    // before accessing NSArray.count or NSDictionary rows.
+    var windows = ObjC.castRefToObject($.CGWindowListCopyWindowInfo(16, 0));
     var count = Number(windows.count);
     for (var j = 0; j < count; j++) {
       var row = windows.objectAtIndex(j);

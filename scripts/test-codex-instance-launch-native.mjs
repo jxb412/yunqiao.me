@@ -136,7 +136,7 @@ try {
 function run(argv) {
   var pids = JSON.parse(argv[0]), output = {};
   [16, 17].forEach(function(option) {
-    var data = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(option, 0));
+    var data = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(option, 0)));
     output[option] = data.filter(function(w) { return pids.indexOf(w.kCGWindowOwnerPID) >= 0; })
       .map(function(w) { return {pid: w.kCGWindowOwnerPID, layer: w.kCGWindowLayer, bounds: w.kCGWindowBounds}; });
   });
