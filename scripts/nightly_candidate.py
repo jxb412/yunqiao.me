@@ -91,14 +91,14 @@ def inventory(root):
         raise ValueError('Candidate must start at origin/main')
     tracked = set(git(root, 'ls-files', '-z').decode().split('\0')) & (ALLOWED | REFERENCE)
     entries = {}
-    for row in git(root, 'ls-tree', '-rlz', sha, '--', *sorted(ALLOWED)).split(b'\0'):
+    for row in git(root, 'ls-tree', '-rlz', sha, '--', *sorted(ALLOWED | REFERENCE)).split(b'\0'):
         if row:
             meta, rawname = row.split(b'\t', 1)
             mode, kind, blob, size = meta.split()
             name = rawname.decode()
             if name in tracked and mode in (b'100644', b'100755') and kind == b'blob' and int(size) <= MAX_SOURCE:
                 entries[name] = (blob.decode(), int(size))
-    return entries
+    return sha, entries
 
 
 def evidence_rows(evidence):
@@ -241,42 +241,52 @@ def propose(worktree: Path, evidence: dict) -> dict:
     if not rows:
         return no_change('本次时间窗口内未收到可引用的上游变更。', [])
     root = Path(worktree).resolve()
-    files = inventory(root)
+    sha, files = inventory(root)
+    target = {'repository': 'https://' + ORIGIN, 'commit': sha}
     research = 'third_party/research/REFERENCE-RESEARCH.md'
-    prior_research = blob_text(root, files[research])[:7500] if research in files else ''
+    prior_research = blob_text(root, files[research]).encode()[:7500].decode(errors='ignore') if research in files else ''
+    provenance = ('All listed paths and supplied file content belong to target_repository at its verified commit. '
+                  'Evidence rows describe external upstream repositories. Use them to investigate an analogous '
+                  'issue in the target; they do not establish that the target has the same behavior. ')
     pick = request_model(
-        'Select up to ten relevant paths within a total 200000 source bytes and cite at most eight exact '
+        provenance + 'This first step selects files to inspect. If an upstream report plausibly affects a '
+        'listed YunQiao implementation, select the relevant paths so the next step can read their source '
+        'before deciding whether to edit. Select editable paths and optional read-only references from their respective lists. '
+        'Select up to ten files in total within 200000 source bytes and cite at most eight exact '
         'evidence URLs. Include an appropriate regression test alongside logic whenever one exists. Output '
-        '{"paths":[...],"sources":[...],"reason":"Chinese assessment"}. Empty paths means no change.',
-        {'evidence': rows, 'already_researched': prior_research,
-         'read_only_reference_paths': sorted(REFERENCE),
-         'public_files_and_bytes': {n: size for n, (_, size) in files.items()},
+        '{"paths":[...],"references":[...],"sources":[...],"reason":"Chinese assessment"}. Empty paths means no change.',
+        {'target_repository': target, 'evidence': rows, 'already_researched': prior_research,
+         'read_only_reference_files_and_bytes': {n: size for n, (_, size) in files.items() if n in REFERENCE},
+         'editable_files_and_bytes': {n: size for n, (_, size) in files.items() if n in ALLOWED},
          'paired_regressions': REGRESSION}, 3500)
     if not isinstance(pick, dict):
         raise ValueError('Malformed file selection')
-    paths = subset(pick.get('paths'), files, 10)
+    paths = subset(pick.get('paths'), files.keys() & ALLOWED, 10)
+    references = subset(pick.get('references', []), files.keys() & REFERENCE, 10 - len(paths))
     sources = subset(pick.get('sources'), {row['url'] for row in rows}, 8)
     reason = text(pick.get('reason'), 3000, chinese=True)
     if not paths:
         return no_change(reason, sources)
-    if not sources or sum(files[n][1] for n in paths) > MAX_CONTEXT:
+    total_bytes = sum(files[n][1] for n in paths + references)
+    if not sources or total_bytes > MAX_CONTEXT:
         raise ValueError('Selected evidence or source budget is invalid')
     for name in list(paths):
         fixture = REGRESSION.get(name)
         if fixture and fixture in files and fixture not in paths:
-            if len(paths) == 10 or sum(files[n][1] for n in [*paths, fixture]) > MAX_CONTEXT:
+            if len(paths) + len(references) == 10 or total_bytes + files[fixture][1] > MAX_CONTEXT:
                 raise ValueError('Insufficient source budget for the matching regression fixture')
             paths = [*paths, fixture]
+            total_bytes += files[fixture][1]
     original = {n: blob_text(root, files[n]) for n in paths}
-    data = {'evidence': [row for row in rows if row['url'] in sources],
-            'assessment': reason, 'public_files': original}
-    task = ('Return {"title":"Chinese title","notes":"Chinese user-facing summary or no-change reason",'
+    data = {'target_repository': target, 'evidence': [row for row in rows if row['url'] in sources],
+            'assessment': reason, 'public_files': original,
+            'read_only_reference_files': {n: blob_text(root, files[n]) for n in references}}
+    task = (provenance + 'Return {"title":"Chinese title","notes":"Chinese user-facing summary or no-change reason",'
             '"sources":["exact cited URL"],"edits":[{"path":"exact selected path","before":"unique literal '
             'from original text","after":"replacement text"}]}. Use no more than 16 non-overlapping small '
-            'changes over the original source. Paths in read_only_reference_paths are for context only. '
+            'changes over the original source in public_files. read_only_reference_files are for context only. '
             'Include a regression fixture for logic when possible. Preserve '
             'line endings as LF in edits. Test-only or documentation-only proposals are insufficient.')
-    data['read_only_reference_paths'] = sorted(REFERENCE)
     for attempt in range(2):
         try:
             result = request_model(task, data, 7500)
@@ -305,9 +315,10 @@ def apply_edits(worktree: Path, edits) -> list[str]:
     if edits == []:
         return []
     root = Path(worktree).resolve()
-    files = inventory(root)
+    _, files = inventory(root)
     if not isinstance(edits, list) or len(edits) > 16 or not all(
-            isinstance(e, dict) and isinstance(e.get('path'), str) and e['path'] in files for e in edits):
+            isinstance(e, dict) and isinstance(e.get('path'), str) and e['path'] in files
+            and e['path'] in ALLOWED for e in edits):
         raise ValueError('Invalid tracked edit target')
     originals, raw, line_ends = {}, {}, {}
     for name in sorted({e['path'] for e in edits}):
