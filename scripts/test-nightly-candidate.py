@@ -11,6 +11,8 @@ import nightly_candidate as c
 
 FILE = 'src/core/modelContext.ts'
 TEST = 'scripts/test-model-context.mjs'
+ACTION = 'src/core/actions.ts'
+RESEARCH = 'third_party/research/REFERENCE-RESEARCH.md'
 URL = 'https://github.com/farion1231/cc-switch/issues/42'
 
 
@@ -33,6 +35,10 @@ class CandidateTests(unittest.TestCase):
         self.test.parent.mkdir()
         self.file.write_bytes(b'export const limit = 2;\n')
         self.test.write_bytes(b'assert.equal(limit, 2);\n')
+        (self.root / ACTION).write_bytes(b'// target actions\n')
+        research = self.root / RESEARCH
+        research.parent.mkdir(parents=True)
+        research.write_text('参考调研' * 700, encoding='utf-8')
         subprocess.run(['git', 'init', '-q', '-b', 'main', self.root], check=True)
         def git(*args):
             subprocess.run(['git', '-C', self.root, *args], check=True, capture_output=True)
@@ -54,6 +60,50 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(result, self.candidate)
         self.assertEqual(c.apply_edits(self.root, result['edits']), [FILE, TEST])
         self.assertEqual(self.file.read_bytes(), b'export const limit = 3;\r\n')
+
+    def test_both_stages_identify_verified_target_and_use_only_committed_references(self):
+        sha = c.git(self.root, 'rev-parse', 'HEAD').decode().strip()
+        (self.root / ACTION).write_text('uncommitted local content', encoding='utf-8')
+        with patch.object(c, 'request_model', side_effect=[
+            dict(self.selection, references=[ACTION]), self.candidate
+        ]) as model:
+            self.assertEqual(c.propose(self.root, evidence()), self.candidate)
+        first, second = (call.args for call in model.call_args_list)
+        for task, data, _ in (first, second):
+            self.assertEqual(data['target_repository'], {'repository': 'https://' + c.ORIGIN, 'commit': sha})
+            self.assertIn('external upstream repositories', task)
+            self.assertEqual(data['evidence'][0]['repo'], c.REPOSITORIES[0])
+        self.assertEqual([first[2], second[2]], [3500, 7500])
+        self.assertEqual(set(first[1]['read_only_reference_files_and_bytes']), {ACTION, RESEARCH})
+        self.assertTrue(c.REFERENCE.isdisjoint(first[1]['editable_files_and_bytes']))
+        self.assertEqual(len(first[1]['already_researched'].encode()), 7500)
+        self.assertEqual(second[1]['read_only_reference_files'], {ACTION: '// target actions\n'})
+        self.assertTrue(c.REFERENCE.isdisjoint(second[1]['public_files']))
+
+    def test_read_only_references_cannot_be_selected_for_edit_or_applied(self):
+        with patch.object(c, 'request_model', return_value=dict(self.selection, paths=[ACTION])):
+            with self.assertRaisesRegex(ValueError, 'unexpected'):
+                c.propose(self.root, evidence())
+        edit = dict(path=ACTION, before='target actions', after='changed actions')
+        invalid = dict(self.candidate, edits=[edit])
+        with patch.object(c, 'request_model', side_effect=[
+            dict(self.selection, references=[ACTION]), invalid, invalid
+        ]):
+            with self.assertRaisesRegex(ValueError, 'Unexpected edit target'):
+                c.propose(self.root, evidence())
+        with self.assertRaisesRegex(ValueError, 'Invalid tracked edit target'):
+            c.apply_edits(self.root, [edit])
+        self.assertEqual((self.root / ACTION).read_bytes(), b'// target actions\n')
+
+    def test_read_only_bytes_count_towards_selected_and_paired_source_budgets(self):
+        selection = dict(self.selection, paths=[FILE], references=[ACTION])
+        selected = sum((self.root / path).stat().st_size for path in (FILE, ACTION))
+        for limit, message in [(selected - 1, 'source budget'), (selected, 'matching regression')]:
+            with self.subTest(limit=limit), patch.object(c, 'MAX_CONTEXT', limit), \
+                    patch.object(c, 'request_model', return_value=selection) as model:
+                with self.assertRaisesRegex(ValueError, message):
+                    c.propose(self.root, evidence())
+                self.assertEqual(model.call_count, 1)
 
     def test_no_data_or_partial_collection_never_calls_model(self):
         with patch.object(c, 'request_model') as model:
