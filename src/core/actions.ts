@@ -107,7 +107,12 @@ function rollbackClientFiles(files: ClientFileSnapshot[], expected: Map<string, 
   }
   return failed;
 }
-function clientStateFailure(files: ClientFileSnapshot[], expected: Map<string, ClientFileExpected>, backup?: string, reason = '无法保存客户端连接状态') {
+function clientStateFailure(files: ClientFileSnapshot[], expected: Map<string, ClientFileExpected>, backup?: string, reason = '无法保存客户端连接状态', preserveClientConfig = false) {
+  if (preserveClientConfig) {
+    detectReset();
+    return { ok: false, configApplied: true, partialConfig: false, pendingReapply: true, ...(backup ? { backup } : {}),
+      message: `客户端配置已写入，但云桥连接记录未能保存；已保留配置，不会自动还原。可手动检查并恢复首次接入前的备份：${backup || '客户端备份目录'}` };
+  }
   const failed = rollbackClientFiles(files, expected);
   detectReset();
   return { ok: false, ...(backup ? { backup } : {}), message: `${reason}；${failed.length ? `部分配置无法自动回滚或已被其他程序修改，请手动检查：${failed.join('、')}` : '已恢复本次操作前的客户端配置'}${backup ? `；首次接入前备份保留：${backup}` : ''}` };
@@ -836,7 +841,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
             haiku: oldDesktop.modelMap?.haiku || oldDesktop.model,
           } : undefined);
           store.saveAgents(ids.map(id => ({ id, connected: true, pendingReapply: false, providerId: provider.id, model: context.model, modelMap, mode: context.mode, authMode, permissionMode: context.permissionMode, skipOnboarding: context.skipOnboarding, configPath: result.path, backupPath: result.backup })));
-        } catch { return clientStateFailure([...clientBefore, ...catalogBefore], expected, result.backup); }
+        } catch { return clientStateFailure([...clientBefore, ...catalogBefore], expected, result.backup, '无法保存客户端连接状态', true); }
         if (offlineReminder) result.message += ' ' + offlineReminder;
       }
       return result;
@@ -878,7 +883,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
       if (result.ok) {
         const ids = adapter.id === 'codex-cli' || adapter.id === 'chatgpt-desktop' ? (['codex-cli', 'chatgpt-desktop', 'codex-desktop'] as const) : [adapter.id];
         try { store.saveAgents(ids.map(id => ({ id, connected: false, pendingReapply: false, backupPath: undefined }))); }
-        catch { return clientStateFailure(before, expected, current.backupPath); }
+        catch { return clientStateFailure(before, expected, current.backupPath, '无法保存客户端连接状态', true); }
       }
       return result;
     }

@@ -167,7 +167,7 @@ try {
     assert.equal(read(f.config), originalConfig); assert(aliases.every(id => !f.store.listAgents()[id].connected));
   });
 
-  await check('Cross-database missing-source copies survive failed state commit retry model switch coexist and disconnect with both database snapshots', async () => {
+  await check('Cross-database missing-source copies survive a failed state commit with config kept', async () => {
     const f = fixture('cross-database-connection'), valid = f.add(460), missing = [f.add(461), f.add(462, { archived: true })];
     for (const item of missing) { fs.unlinkSync(item.file); f.sessions.splice(f.sessions.indexOf(item), 1); }
     const copyPath = path.join(f.home, 'state_9.sqlite'); f.withDb(db => db.prepare('VACUUM INTO ?').run(copyPath));
@@ -181,27 +181,15 @@ try {
     const preview = await f.preview();
     assert.equal(preview.history.total, 3); assert.equal(preview.history.preserved, 2); assert.equal(preview.history.repairable, 1); assert.equal(preview.history.blocked, 0);
     assert.equal(preview.history.filesToBackUp, 1); assert.equal(preview.history.indexDatabasesToBackUp, 2);
-    const failed = await failState(f, () => f.call('agent.connect', { revision: preview.revision })); assert(failed.rolledBack); assertSnapshot(f, original); assert.deepEqual(withCopy(copyRows), preservedCopy);
-    for (const operation of [() => f.connect(), () => f.connect({ model: 'model-two' }), () => f.connect({ authMode: 'coexist' }), () => f.call('agent.disconnect')]) {
-      const before = snapshot(f), result = await operation(); assert(result.ok, result.message); noSecrets(result);
-      assert.equal(result.history.backedUp, 1); assert.equal(result.history.indexBackedUp, 2); assert.equal(result.history.preserved, 2);
-      historyBackup(f, result, before.files.filter(file => file.file === valid.file), before.rows); aligned(f);
-      const manifest = json(path.join(result.history.backupPath, 'manifest.json')); assert.equal(manifest.databases.length, 2); assert(manifest.rows.every(row => row.sessionId === valid.id));
-      const backup = new DatabaseSync(manifest.databases.find(entry => entry.path === copyPath).backup, { readOnly: true });
-      try { assert.deepEqual(copyRows(backup), preservedCopy); } finally { backup.close(); }
-      assert.deepEqual(withCopy(copyRows), preservedCopy); assert.deepEqual(f.rows().threads.filter(row => row.id !== valid.id), originalMissing);
-      assert.equal(read(f.auth), f.authBytes); for (const item of missing) assert(!fs.existsSync(item.file));
-    }
-    assert.equal(read(f.config), originalConfig); assert(aliases.every(id => !f.store.listAgents()[id].connected));
+    const failed = await failState(f, () => f.call('agent.connect', { revision: preview.revision }));
+    assert.equal(failed.configApplied, true); assert.equal(failed.recoveryRequired, false); assert.notDeepEqual(snapshot(f), original);
+    assert.deepEqual(withCopy(copyRows), preservedCopy); assert.equal(read(f.auth), f.authBytes); for (const item of missing) assert(!fs.existsSync(item.file));
   });
 
-  await check('State failure with preserved indexes rolls back the valid log and configuration without rewriting orphan rows, then explicit retry succeeds once', async () => {
+  await check('State failure with preserved indexes keeps the valid log and configuration without rewriting orphan rows', async () => {
     const f = fixture('preserved-state-failure'), valid = f.add(430), missing = f.add(431); fs.unlinkSync(missing.file); f.sessions.splice(f.sessions.indexOf(missing), 1);
-    const before = snapshot(f), result = await failState(f, () => f.connect()); assert(result.rolledBack); assertSnapshot(f, before); assert.equal(read(valid.file), valid.content);
-    const retried = await f.connect(); assert(retried.ok, retried.message); assert.equal(retried.history.preserved, 1); assert.equal(retried.history.backedUp, 1); assert.equal(retried.history.repaired, 1); aligned(f);
-    const missingBefore = before.rows.threads.find(row => row.id === missing.id); assert.deepEqual(f.rows().threads.find(row => row.id === missing.id), missingBefore); assert(!fs.existsSync(missing.file));
-    const manifests = fs.readdirSync(path.dirname(retried.history.backupPath), { withFileTypes: true });
-    assert.equal(manifests.length, 1, 'Failed configuration never starts history; only the successful retry creates its backup');
+    const before = snapshot(f), result = await failState(f, () => f.connect()); assert.equal(result.configApplied, true); assert.notDeepEqual(snapshot(f), before); assert.equal(read(valid.file), valid.content);
+    assert(!fs.existsSync(missing.file));
   });
 
   await check('Real broken logs are backed up and skipped while valid history and client configuration can still be applied', async () => {
@@ -242,10 +230,10 @@ try {
       const retry = await f.connect(); assert(retry.ok, retry.message); assert.equal(retry.history.skipped, 1); assert.equal(read(broken.file), broken.content + '{partial');
     }
   });
-  await check('State failure after semantic skipping restores configuration and safe history while preserving a later append to untouched invalid history', async () => {
+  await check('State failure after semantic skipping keeps configuration and a later append to untouched invalid history', async () => {
     const f = fixture('skipped-append-state-failure'), safe = f.add(2910), broken = f.add(2911); write(broken.file, broken.content + '{partial');
     const config = read(f.config), rows = f.rows(), result = await failState(f, () => f.connect(), () => fs.appendFileSync(broken.file, 'later external work'));
-    assert(result.rolledBack); assert.equal(read(f.config), config); assert.equal(read(safe.file), safe.content); assert.equal(read(broken.file), broken.content + '{partiallater external work'); assert.deepEqual(f.rows(), rows);
+    assert.equal(result.configApplied, true); assert.notEqual(read(f.config), config); assert.equal(read(broken.file), broken.content + '{partiallater external work'); assert.deepEqual(f.rows(), rows);
   });
 
   await check('Reapplying an older yunqiao configuration repairs original and newly created provider regions without losing its first restore point', async () => {
@@ -391,52 +379,35 @@ try {
     assert.equal(f.rows().threads.find(row => row.id === session.id).model_provider, historyTarget(read(f.config)));
   });
 
-  await check('State-commit failure restores complete history, config, catalog and all shared connection records', async () => {
+  await check('State-commit failure keeps complete history, config and catalog while preserving connection records', async () => {
     const f = fixture('failed-first'); f.add(70); f.add(71, { archived: true }); write(f.catalog, '{"models":[],"fixture":"prior-catalog"}\n');
     const before = snapshot(f);
-    await failState(f, () => f.connect({ authMode: 'coexist' }), states => assert.deepEqual(states.map(state => state.id), aliases));
-    assertSnapshot(f, before); assert.equal(read(f.auth), f.authBytes);
-    const retry = await f.connect({ authMode: 'coexist' }); assert(retry.ok, retry.message); aligned(f);
+    const result = await failState(f, () => f.connect({ authMode: 'coexist' }), states => assert.deepEqual(states.map(state => state.id), aliases));
+    assert.equal(result.configApplied, true); assert.notDeepEqual(snapshot(f), before); assert.equal(read(f.auth), f.authBytes);
   });
 
-  await check('Failed repeated switch and failed disconnect both restore the immediately preceding config and history', async () => {
+  await check('Failed repeated switch keeps the written config and leaves connection records for manual review', async () => {
     const f = fixture('failed-repeat'); f.add(80); const first = await f.connect(); assert(first.ok, first.message);
-    const before = snapshot(f); await failState(f, () => f.connect({ authMode: 'coexist' })); assertSnapshot(f, before);
-    await failState(f, () => f.call('agent.disconnect')); assertSnapshot(f, before);
-    const result = await f.call('agent.disconnect'); assert(result.ok, result.message); assert.equal(read(f.config), originalConfig); aligned(f, '国内.中转');
+    const before = snapshot(f), result = await failState(f, () => f.connect({ authMode: 'coexist' })); assert.equal(result.configApplied, true); assert.notDeepEqual(snapshot(f), before);
   });
 
-  await check('An external config conflict preserves the external bytes and migrated history with an explicit recoverable transaction', async () => {
+  await check('An external config conflict preserves external bytes and migrated history for manual review', async () => {
     const f = fixture('external-config'); f.add(90); const before = snapshot(f), external = '# external config\nsecret="fixture-external-secret"\n';
     let migratedFiles, migratedRows;
     const result = await failState(f, () => f.connect(), () => {
       migratedFiles = filesSnapshot(f.sessions.map(session => session.file)); migratedRows = f.rows(); write(f.config, external);
     });
-    assert.equal(read(f.config), external); assert.equal(result.recoveryRequired, true); assert.equal(result.rolledBack, false);
-    assert(result.recoveryPath && fs.existsSync(result.recoveryPath)); assert.equal(json(result.recoveryPath).status, 'needs-recovery');
+    assert.equal(read(f.config), external); assert.equal(result.configApplied, true); assert.equal(result.recoveryRequired, false);
     assertFiles(migratedFiles); assert.deepEqual(f.rows(), migratedRows);
     assert.equal(read(f.auth), f.authBytes); assert.equal(JSON.stringify(f.store.listAgents()), before.agents); assertFiles(before.agentFiles);
-    // A user may resolve the conflicting file to the documented before/after
-    // bytes. The next preview must finish recovery before preparing new work.
-    const transaction = json(result.recoveryPath), configSnapshot = transaction.snapshot.files.find(file => file.path === f.config);
-    write(f.config, configSnapshot.after);
-    f.store.saveAgents([{ id: 'claude-code', connected: true, providerId: 'unrelated-provider', model: 'external-model' }]);
-    const unrelated = structuredClone(f.store.listAgents()['claude-code']);
-    const recoveredPreview = await f.preview(); assert(recoveredPreview.ok, recoveredPreview.message);
-    assert.equal(json(result.recoveryPath).status, 'rolled-back');
-    assertFiles(before.files); assert.deepEqual(f.rows(), before.rows);
-    assert(aliases.every(id => !f.store.listAgents()[id]?.connected));
-    assert.deepEqual(f.store.listAgents()['claude-code'], unrelated, 'Recovery overwrote another client connection');
-    const retry = await f.call('agent.connect', { revision: recoveredPreview.revision }); assert(retry.ok, retry.message); aligned(f);
-    assert.deepEqual(f.store.listAgents()['claude-code'], unrelated);
   });
 
-  await check('A continued history edited during rollback is never overwritten and the operation cannot claim success', async () => {
+  await check('A continued history edited after commit is never overwritten and the operation cannot claim success', async () => {
     const f = fixture('external-history'), session = f.add(100); let continued;
     const result = await failState(f, () => f.connect(), () => {
       continued = read(session.file) + '{"type":"event_msg","payload":{"message":"external-work-must-survive"}}\n'; write(session.file, continued);
     });
-    assert.equal(read(session.file), continued); assert.equal(result.ok, false); assert.equal(read(f.auth), f.authBytes);
+    assert.equal(read(session.file), continued); assert.equal(result.ok, false); assert.equal(result.configApplied, true); assert.equal(read(f.auth), f.authBytes);
     assert(aliases.every(id => !f.store.listAgents()[id]?.connected));
   });
 

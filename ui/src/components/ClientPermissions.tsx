@@ -9,12 +9,12 @@ export default function ClientPermissions({ agent, onRestored, onActiveChange }:
 }) {
   const [open, setOpen] = useState(false), [busy, setBusy] = useState<'preview' | 'restore' | null>(null);
   const [preview, setPreview] = useState<PermissionPreview | null>(null);
-  const [error, setError] = useState(''), [message, setMessage] = useState('');
+  const [error, setError] = useState(''), [message, setMessage] = useState(''), [appliedFailure, setAppliedFailure] = useState<any>(null);
   const generation = useRef(0), working = useRef<'preview' | 'restore' | null>(null);
   const callbacks = useRef({ onRestored, onActiveChange }); callbacks.current = { onRestored, onActiveChange };
   useEffect(() => {
     generation.current++; working.current = null;
-    setOpen(false); setBusy(null); setPreview(null); setError(''); setMessage('');
+    setOpen(false); setBusy(null); setPreview(null); setError(''); setMessage(''); setAppliedFailure(null);
     return () => { generation.current++; working.current = null; callbacks.current.onActiveChange?.(false); };
   }, [agent.id]);
   useEffect(() => { callbacks.current.onActiveChange?.(open); }, [open]);
@@ -28,7 +28,7 @@ export default function ClientPermissions({ agent, onRestored, onActiveChange }:
   async function inspect() {
     if (working.current) return;
     const request = ++generation.current;
-    working.current = 'preview'; setOpen(true); setBusy('preview'); setPreview(null); setError(''); setMessage('');
+    working.current = 'preview'; setOpen(true); setBusy('preview'); setPreview(null); setError(''); setMessage(''); setAppliedFailure(null);
     try {
       const response = await call<PermissionPreview & { message?: string }>('agent.permissions.preview', { agentId: agent.id });
       if (request !== generation.current) return;
@@ -41,12 +41,12 @@ export default function ClientPermissions({ agent, onRestored, onActiveChange }:
   async function restore() {
     if (working.current || !preview) return;
     const request = ++generation.current;
-    working.current = 'restore'; setBusy('restore'); setError('');
+    working.current = 'restore'; setBusy('restore'); setError(''); setAppliedFailure(null);
     try {
       const response = await call('agent.permissions.restore', { agentId: agent.id, revision: preview.revision, confirmed: true });
       if (request !== generation.current) return;
       setPreview(null);
-      if (!response?.ok || response.agentId !== agent.id) throw new Error(response?.message || '权限恢复未完成，请重新预览');
+      if (!response?.ok || response.agentId !== agent.id) { if (response?.configApplied === true) setAppliedFailure(response); throw new Error(response?.message || '权限恢复未完成，请重新预览'); }
       setMessage(response.message || '已恢复原执行权限，供应商连接保留。请重新启动客户端。');
       try { await callbacks.current.onRestored?.(); }
       catch { if (request === generation.current) setError('权限已恢复，但页面刷新失败，请关闭窗口后刷新客户端列表。'); }
@@ -61,7 +61,7 @@ export default function ClientPermissions({ agent, onRestored, onActiveChange }:
       {preview && <Btn variant="primary" disabled={!!busy} onClick={() => { void restore(); }}>{busy === 'restore' ? '正在恢复…' : '确认恢复原执行权限'}</Btn>}
     </>}>
       {busy === 'preview' && <p role="status">正在核验原始备份与当前权限…</p>}
-      {error && <div className="notice warning" role="alert">{error}</div>}
+      {error && <div className="notice warning" role="alert">{error}{appliedFailure?.configApplied === true && <div className="config-preview"><p><b>权限配置已经写入，云桥没有自动恢复。</b>请退出客户端检查当前配置，需要撤销时按备份清单手动处理。</p>{typeof appliedFailure.backup === 'string' && <p className="mono muted">{appliedFailure.backup}</p>}</div>}</div>}
       {message && <div className="notice" role="status">{message}</div>}
       {preview && <>
         <p>{preview.message}</p>

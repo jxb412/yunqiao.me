@@ -36,9 +36,10 @@ export interface ClientHistorySwitchResult<T = unknown> {
   ok: boolean; code?: 'CLIENT_HISTORY_BUSY' | 'CLIENT_HISTORY_CONFLICT' | 'CLIENT_HISTORY_RECOVERY_REQUIRED' | 'CLIENT_HISTORY_FAILED' | HistoryStorageCode;
   transactionId?: string; journalPath?: string; history?: ClientHistoryApplyReply; result?: T;
   rolledBack?: boolean; recoveryRequired?: boolean; canRebaseConfigBackup?: boolean; message: string;
+  configApplied?: boolean; partialConfig?: boolean; pendingReapply?: boolean; backup?: string; appliedFiles?: string[];
 }
 export interface ClientHistorySwitchRecoveryResult extends ClientHistorySwitchResult { recovered: number; pending: number }
-type Status = 'prepared' | 'history-prepared' | 'history-applied' | 'committing' | 'complete' | 'rolling-back' | 'rolled-back' | 'needs-recovery';
+type Status = 'prepared' | 'history-prepared' | 'history-applied' | 'committing' | 'complete' | 'manual-recovery' | 'rolling-back' | 'rolled-back' | 'needs-recovery';
 interface Journal {
   format: 'yunqiao-client-history-switch-v1'; id: string; home: string; sqliteHome: string; dataDir: string;
   createdAt: string; updatedAt: string; status: Status; snapshot: ClientHistorySwitchSnapshot; snapshotHash: string;
@@ -47,8 +48,8 @@ interface Journal {
 interface OwnedJournal { value: Journal; file: string; text: string }
 interface Context { ctx: HistoryContext; dataDir: string; root: string; configurationOnly?: boolean }
 const MAX_BYTES = 40 * 1024 * 1024;
-const statuses: Status[] = ['prepared', 'history-prepared', 'history-applied', 'committing', 'complete', 'rolling-back', 'rolled-back', 'needs-recovery'];
-const complete = (status: Status) => status === 'complete' || status === 'rolled-back';
+const statuses: Status[] = ['prepared', 'history-prepared', 'history-applied', 'committing', 'complete', 'manual-recovery', 'rolling-back', 'rolled-back', 'needs-recovery'];
+const complete = (status: Status) => status === 'complete' || status === 'manual-recovery' || status === 'rolled-back';
 const key = (value: string) => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 class SwitchError extends Error {
@@ -303,6 +304,7 @@ function configCommitMessage(message: unknown): string {
 export async function runClientHistorySwitch<T extends { ok: boolean }>(options: ClientHistorySwitchOptions<T>): Promise<ClientHistorySwitchResult<T>> {
   let release: (() => void) | undefined, c: Context | undefined, owned: OwnedJournal | undefined, history: ClientHistoryApplyReply | undefined;
   let commitFailure: { message: string; canRebaseBackup: boolean } | undefined;
+  let committedResult: T | undefined;
   try {
     c = context(options, false);
     if (!fs.statSync(c.dataDir).isDirectory()) throw conflict();
@@ -351,6 +353,18 @@ export async function runClientHistorySwitch<T extends { ok: boolean }>(options:
       const next = canonicalSnapshot(c!, { ...owned!.value.snapshot, stateAfter });
       owned!.value.snapshot = next; owned!.value.snapshotHash = hash(next); save(c!, owned!);
     } });
+    if (result?.ok) committedResult = result;
+    if (!result?.ok && 'configApplied' in result && result.configApplied === true) {
+      try { owned.value.status = 'manual-recovery'; save(c, owned); } catch { /* Keep the applied client files if the journal cannot be updated. */ }
+      return { ok: false, code: 'CLIENT_HISTORY_FAILED', transactionId: id, journalPath: owned.file,
+        rolledBack: false, recoveryRequired: false, configApplied: true,
+        ...('partialConfig' in result && typeof result.partialConfig === 'boolean' ? { partialConfig: result.partialConfig } : {}),
+        ...('pendingReapply' in result && typeof result.pendingReapply === 'boolean' ? { pendingReapply: result.pendingReapply } : {}),
+        ...('backup' in result && typeof result.backup === 'string' ? { backup: result.backup } : {}),
+        ...('appliedFiles' in result && Array.isArray(result.appliedFiles) ? { appliedFiles: result.appliedFiles } : {}),
+        message: 'message' in result && typeof result.message === 'string'
+          ? result.message : '客户端配置已写入，但连接记录未保存。已保留客户端配置和备份，请手动检查。' };
+    }
     if (!result?.ok) {
       const message = configCommitMessage(result && 'message' in result ? result.message : undefined);
       commitFailure = { message, canRebaseBackup: !!(c.configurationOnly && result && 'canRebaseConfigBackup' in result && result.canRebaseConfigBackup === true) };
@@ -363,6 +377,15 @@ export async function runClientHistorySwitch<T extends { ok: boolean }>(options:
   } catch (error) {
     const outcome = failure(error, options.configurationOnly) as ClientHistorySwitchResult<T>;
     if (!c || !owned || !owned.text) return outcome;
+    // The client configuration has already been committed. A journal or state
+    // follow-up failure must not silently undo those bytes.
+    if (committedResult?.ok) {
+      try { owned.value.status = 'manual-recovery'; save(c, owned); } catch { /* Preserve files if the journal itself cannot be updated. */ }
+      const backup = 'backup' in committedResult && typeof committedResult.backup === 'string' ? committedResult.backup : undefined;
+      return { ...outcome, code: 'CLIENT_HISTORY_FAILED', transactionId: owned.value.id, journalPath: owned.file,
+        rolledBack: false, recoveryRequired: false, configApplied: true, partialConfig: false, pendingReapply: true,
+        ...(backup ? { backup } : {}), message: '客户端配置已经写入，但连接记录或事务状态未能完成保存。已保留配置，不会自动恢复，请手动检查并按备份清单处理。' };
+    }
     const rolledBack = await recoverOne(c, options, owned);
     if (commitFailure) {
       const status = rolledBack

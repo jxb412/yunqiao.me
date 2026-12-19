@@ -1,10 +1,9 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import type { ActionDeps } from '../actions.js';
 import type { AgentId } from '../store/types.js';
 import { getAdapter, detectReset } from './adapters.js';
-import { applyPlan, atomicWrite, digest, managedPlanSnapshot, patchToml, readText, UnverifiedOriginalBackupError, type PermissionScope } from './configFiles.js';
+import { applyPlan, digest, managedPlanSnapshot, patchToml, UnverifiedOriginalBackupError, type PermissionScope } from './configFiles.js';
 
 export interface PermissionChange { scope: string; field: string; before: string; after: string }
 export interface PermissionPreview { ok: true; agentId: string; revision: string; changes: PermissionChange[]; warnings: string[]; alreadyOriginal: boolean; message: string }
@@ -101,18 +100,9 @@ export function runPermissionAction(deps: ActionDeps, action: string, payload: u
     try {
       deps.store.saveAgentsIfUnchanged(ids.map(id => ({ ...state, id, permissionMode: 'preserve', backupPath: backup })), agentSnapshot);
     } catch {
-      let failed = false;
-      for (const file of [...files].reverse()) {
-        if (file.before === file.after) continue;
-        try {
-          const current = readText(file.path);
-          if (fs.existsSync(file.path) && current === file.before) continue;
-          if (!fs.existsSync(file.path) || current !== file.after) { failed = true; continue; }
-          atomicWrite(file.path, file.before, { existed: true, content: current });
-        } catch { failed = true; }
-      }
       detectReset();
-      return failure(failed ? '无法保存连接记录，部分配置已被其他程序修改或无法回滚；原始备份保留，请检查配置后重新预览' : '无法保存连接记录，已撤回本次权限恢复；原始备份和供应商连接保留');
+      return { ok: false, configApplied: true, partialConfig: false, pendingReapply: true, backup,
+        message: `权限配置已写入，但云桥连接记录未能保存。已保留配置，不会自动还原。请手动检查，需要恢复时按备份清单处理：${backup}` };
     }
     detectReset();
     return { ok: true, agentId: input.agentId, restartRequired: true, message: prepared.preview.alreadyOriginal ? '已保留原有权限并结束云桥的高级权限管理；原权限本身未降低。请重新启动客户端核对。' : '已恢复原执行权限，供应商连接保留。请重新启动客户端或打开新终端。' };

@@ -16,6 +16,16 @@ export interface PlannedFile { path: string; before: string; after: string; exis
 interface BackupEntry { path: string; backup: string | null; installedHash: string; codexRuntimeHash?: string; codexProjectTrustHash?: string; claudePreferencesHash?: string; originalHash?: string; originalAbsent?: true; ownedJson?: OwnedJson; permissionScope?: PermissionScope }
 interface BackupManifest { format: 'aurora-client-backup-v1'; agentId: string; files: BackupEntry[] }
 
+export class PartialConfigApplyError extends Error {
+  readonly configApplied = true;
+  constructor(
+    message: string,
+    readonly backup: string,
+    readonly appliedFiles: string[],
+    readonly failedFile: string,
+  ) { super(message); }
+}
+
 export const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 export class UnverifiedOriginalBackupError extends Error {
   constructor() { super('旧版备份缺少原始配置校验记录，无法确认首次接入前的权限；未单独恢复权限。请先核对原始备份并在客户端中手动设置权限。'); }
@@ -392,17 +402,16 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
       atomicWrite(f.path, f.after, { existed: f.existed, content: f.before }); written.push(f);
     }
   } catch (error) {
-    const rollbackErrors: string[] = [];
-    for (const f of written.reverse()) {
-      try {
-        const exists = fs.existsSync(f.path), current = readText(f.path);
-        if (exists === f.existed && current === f.before) continue;
-        if (!exists || digest(current) !== digest(f.after)) { rollbackErrors.push(f.path); continue; }
-        if (f.existed) atomicWrite(f.path, f.before, { existed: true, content: current }); else fs.unlinkSync(f.path);
-      }
-      catch { rollbackErrors.push(f.path); }
-    }
-    throw new Error(`${configWriteReason(error) ?? '配置写入失败或遇到外部修改'}：${attempted}；配置备份：${manifestPath}${rollbackErrors.length ? `；以下路径已被修改或无法回滚，请手动检查：${rollbackErrors.join('、')}` : '；已撤回本次写入'}`);
+    // Every completed atomic rename is reported as applied, even when another
+    // process changed the file immediately afterwards. This keeps the manual
+    // recovery list complete and avoids suggesting that an external replacement
+    // can safely be overwritten by an automatic rollback.
+    const appliedFiles = written.map(f => f.path);
+    const reason = configWriteReason(error) ?? '配置写入失败或遇到外部修改';
+    const message = appliedFiles.length
+      ? `${reason}：${attempted}；已有部分配置写入，已保留，不会自动恢复。已写入路径：${appliedFiles.join('、')}。请先检查客户端配置，需要恢复时根据备份清单手动还原：${manifestPath}`
+      : `${reason}：${attempted}；客户端配置尚未写入。原始备份已保留：${manifestPath}`;
+    throw new PartialConfigApplyError(message, manifestPath, appliedFiles, attempted);
   }
   return manifestPath;
 }

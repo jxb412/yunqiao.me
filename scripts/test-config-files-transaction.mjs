@@ -286,7 +286,7 @@ try {
     });
   }
 
-  check('Persistent file errors report their category, preserve backups and roll back earlier files', () => {
+  check('Persistent file errors report their category, preserve backups and keep earlier writes', () => {
     for (const [code, expected] of [['EBUSY', /正在使用/], ['EPERM', /占用.*权限/], ['ENOSPC', /空间/], ['EROFS', /只读/]]) {
       const f = fixture(2);
       let attempts = 0;
@@ -296,16 +296,16 @@ try {
       });
       assert.match(error.message, expected);
       assert.equal(attempts, process.platform === 'win32' && ['EBUSY', 'EPERM'].includes(code) ? 4 : 1);
-      f.paths.forEach((file, i) => assert.equal(read(file), f.original[i])); assertOriginals(f);
+      assert.equal(read(f.paths[0]), f.installed[0]); assert.equal(read(f.paths[1]), f.original[1]); assertOriginals(f);
     }
   });
 
-  check('Apply failure restores earlier existing/new files and retains every original backup', () => {
+  check('Apply failure keeps earlier writes and retains every original backup', () => {
     const f = fixture(3, [1]);
     const error = fault(() => api.applyPlan('fixture-client', f.plan()), (_from, to, rename) => { if (to === f.paths[2]) throw Error(injectedSecret); return rename(); });
-    assert.equal(read(f.paths[0]), f.original[0]); assert(!fs.existsSync(f.paths[1])); assert.equal(read(f.paths[2]), f.original[2]); assertOriginals(f, [1]); assert(error.message.includes('已撤回'));
+    assert.equal(read(f.paths[0]), f.installed[0]); assert.equal(read(f.paths[1]), f.installed[1]); assert.equal(read(f.paths[2]), f.original[2]); assertOriginals(f, [1]); assert(error.message.includes('手动'));
   });
-  check('Apply rollback preserves external replacement of an already written file and names its path', () => {
+  check('Apply preserves external replacement of an already written file and names its path', () => {
     const f = fixture();
     const error = fault(() => api.applyPlan('fixture-client', f.plan()), (from, to, rename) => {
       if (to === f.paths[1]) throw Error(injectedSecret);
@@ -319,17 +319,17 @@ try {
       if (to === f.paths[1]) secondWrites++;
       const result = rename(); if (to === f.paths[0] && read(to) === f.installed[0]) write(f.paths[1], external); return result;
     });
-    assert.equal(secondWrites, 0); assert.equal(read(f.paths[0]), f.original[0]); assert.equal(read(f.paths[1]), external); assertOriginals(f);
+    assert.equal(secondWrites, 0); assert.equal(read(f.paths[0]), f.installed[0]); assert.equal(read(f.paths[1]), external); assertOriginals(f);
     assert(error.message.includes('外部修改')); assert(error.message.includes(f.paths[1]));
   });
-  check('Apply keeps recovering other files after one rollback write also fails', () => {
+  check('Apply leaves all completed writes after a later failure', () => {
     const f = fixture(3); let rollingBack = false;
     const error = fault(() => api.applyPlan('fixture-client', f.plan()), (_from, to, rename) => {
       if (to === f.paths[2]) { rollingBack = true; throw Error(injectedSecret); }
       if (rollingBack && to === f.paths[1]) throw Error(injectedSecret);
       return rename();
     });
-    assert.equal(read(f.paths[0]), f.original[0]); assert.equal(read(f.paths[1]), f.installed[1]); assert.equal(read(f.paths[2]), f.original[2]); assert(error.message.includes(f.paths[1])); assertOriginals(f);
+    assert.equal(read(f.paths[0]), f.installed[0]); assert.equal(read(f.paths[1]), f.installed[1]); assert.equal(read(f.paths[2]), f.original[2]); assert(error.message.includes(f.paths[0])); assertOriginals(f);
   });
   check('Apply never deletes a newly created file after another program replaces its content', () => {
     const f = fixture(2, [0]);
@@ -339,11 +339,11 @@ try {
     });
     assert.equal(read(f.paths[0]), external); assert(error.message.includes(f.paths[0])); assertOriginals(f, [0]);
   });
-  check('A failed later switch returns to the previous selection while preserving the first originals', () => {
+  check('A failed later switch keeps completed writes while preserving the first originals', () => {
     const f = installedFixture(); const next = f.paths.map((file, i) => api.planned(file, `second-${i}`));
-    fault(() => api.applyPlan('fixture-client', next, f.backup), (_from, to, rename) => { if (to === f.paths[1]) throw Error(injectedSecret); return rename(); });
-    f.paths.forEach((file, i) => assert.equal(read(file), f.installed[i])); assertOriginals(f);
-    api.restorePlan('fixture-client', f.backup, f.paths); f.paths.forEach((file, i) => assert.equal(read(file), f.original[i]));
+    const error = fault(() => api.applyPlan('fixture-client', next, f.backup), (_from, to, rename) => { if (to === f.paths[1]) throw Error(injectedSecret); return rename(); });
+    assert.equal(read(f.paths[0]), 'second-0'); assert.equal(read(f.paths[1]), f.installed[1]); assertOriginals(f);
+    assert.equal(typeof error.backup, 'string'); assert(error.message.includes('不会自动恢复'));
   });
   check('Restore failure reinstalls all previously restored/deleted files and keeps original backups', () => {
     const f = installedFixture(3, [1]);

@@ -186,13 +186,23 @@ export async function applyClientHistory<T extends { ok: boolean; message: strin
       if (identity(slice(fresh.states)) !== identity(stateBefore)) throw new Error('连接状态在处理期间发生变化');
       const states = options.states(committed), after = { ...fresh.states };
       for (const state of states) after[state.id] = { ...after[state.id], ...state };
-      control.setStateAfter(clone(slice(after)));
-      deps.store.saveAgentsIfUnchanged(states, fresh);
+      try { control.setStateAfter(clone(slice(after))); }
+      catch {
+        return { ...committed, ok: false, configApplied: true, partialConfig: false, pendingReapply: true, backup: committed.backup,
+          message: `客户端配置已写入，但事务记录未能保存；已保留配置，不会自动还原。可手动检查并恢复首次接入前的备份：${committed.backup || '备份目录中的配置清单'}` } as T;
+      }
+      try { deps.store.saveAgentsIfUnchanged(states, fresh); }
+      catch {
+        return { ...committed, ok: false, configApplied: true, partialConfig: false, pendingReapply: true, backup: committed.backup,
+          message: `客户端配置已写入，但云桥连接记录未能保存；已保留配置，不会自动还原。可手动检查并恢复首次接入前的备份：${committed.backup || '备份目录中的配置清单'}` } as T;
+      }
       return committed;
     },
   });
   detectReset();
   if (!switched.ok) return { ok: false, code: switched.code, message: switched.message,
+    ...(switched.configApplied ? { configApplied: true, partialConfig: switched.partialConfig, pendingReapply: switched.pendingReapply, appliedFiles: switched.appliedFiles } : {}),
+    ...(switched.backup ? { backup: switched.backup } : {}),
     ...(switched.canRebaseConfigBackup ? { canRebaseConfigBackup: true as const } : {}),
     ...(committed?.backup ? { backup: committed.backup } : {}), rolledBack: switched.rolledBack,
     recoveryRequired: switched.recoveryRequired, ...(switched.journalPath ? { recoveryPath: switched.journalPath } : {}) };

@@ -32,6 +32,7 @@ export default function Agents({ state, reload, go }: PageProps) {
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<AgentCatalogItem | null>(null);
   const [restoring, setRestoring] = useState<AgentCatalogItem | null>(null);
+  const [restoreFailure, setRestoreFailure] = useState<any>(null);
   const [busy, setBusy] = useState(false);
   const [detectError, setDetectError] = useState('');
   const toast = useToast();
@@ -67,14 +68,14 @@ export default function Agents({ state, reload, go }: PageProps) {
         <h3>{a.name}</h3>{found?.productName && <small className="hint">识别为 {found.productName}{found.version ? ` · ${found.version}` : ''}</small>}<div className="client-vendor">{a.vendor}<span>·</span>{a.category === 'desktop' ? '桌面应用' : a.category === 'cli' ? '命令行工具' : 'API / 服务'}</div>
         <p className="client-description">{a.description}</p>
         <div className="tag-list"><span className={`chip ${a.support === 'automatic' ? 'accent' : ''}`}>{a.support === 'automatic' ? '自动配置' : a.support === 'unsupported' ? '官方账号登录' : '手动接入'}</span>{st?.connected && <span className="chip ok ellipsis" title={st.model}>{st.model}</span>}{a.protocol && a.support !== 'unsupported' && <span className="chip">{PROTOCOL_TEXT[a.protocol] || a.protocol}</span>}</div>
-        <div className="client-card-actions"><button className="text-button" onClick={() => a.docsUrl ? call('app.openExternal', { url: a.docsUrl }) : setSelected(a)}>接入说明 <span>↗</span></button><div className="grow" />{st?.connected && <Btn variant="ghost" size="sm" onClick={() => setRestoring(a)}>恢复</Btn>}<Btn variant={a.support === 'unsupported' ? 'default' : 'primary'} size="sm" onClick={() => setSelected(a)}>{a.support === 'unsupported' ? '查看说明' : st?.connected ? '更换配置' : '开始配置'} <span>→</span></Btn></div>
+        <div className="client-card-actions"><button className="text-button" onClick={() => a.docsUrl ? call('app.openExternal', { url: a.docsUrl }) : setSelected(a)}>接入说明 <span>↗</span></button><div className="grow" />{st?.connected && <Btn variant="ghost" size="sm" onClick={() => { setRestoreFailure(null); setRestoring(a); }}>恢复</Btn>}<Btn variant={a.support === 'unsupported' ? 'default' : 'primary'} size="sm" onClick={() => setSelected(a)}>{a.support === 'unsupported' ? '查看说明' : st?.connected ? '更换配置' : '开始配置'} <span>→</span></Btn></div>
         <div className="client-tools"><ClientRestart agent={a} /><ClientDiagnostics agent={a} />{st?.connected && <ClientPermissions agent={a} onRestored={reload} />}</div>
       </article>;
     })}</div>
     {!clients.length && <Empty icon="⌕" title="没有匹配的客户端" hint="调整筛选条件，或搜索 Claude、Codex、WorkBuddy。" />}
     <div className="page-footnote"><Ico name="cloud" size={15} /><span>还没有模型服务？从厂商目录发现国内外供应商。</span><button className="text-button" onClick={() => go('catalog')}>浏览厂商目录 →</button></div>
     {selected && <ConnectWizard agent={state.agentCatalog.find(agent => agent.id === selected.id) || selected} state={state} reload={reload} onClose={() => setSelected(null)} />}
-    {restoring && <Modal title={`恢复 ${restoring.name} 的原配置`} sub="恢复接入前保存的配置备份。此操作会退出云桥的网关配置。" onClose={() => { if (!busy) setRestoring(null); }} foot={<><Btn disabled={busy} onClick={() => setRestoring(null)}>取消</Btn><Btn variant="primary" disabled={busy} onClick={async () => { setBusy(true); try { const r = await call('agent.disconnect', { agentId: restoring.id }); if (!r.ok) throw new Error(r.message); await reload(); setRestoring(null); toast.push(r.message || '原配置已恢复，重启客户端后生效', 'ok'); } catch (e: any) { toast.push(e.message, 'bad'); } finally { setBusy(false); } }}>{busy ? '正在恢复配置…' : '恢复原配置'}</Btn></>}><div className="notice">{['codex-cli', 'chatgpt-desktop', 'codex-desktop'].includes(restoring.id) ? '先恢复原配置，再尝试整理对应历史。客户端运行中或历史处理暂未完成，都不影响配置恢复；保存工作并重启客户端后生效。' : '恢复后，请重启对应客户端。你的历史会话不受此操作影响。'}</div></Modal>}
+    {restoring && <Modal title={`恢复 ${restoring.name} 的原配置`} sub="恢复接入前保存的配置备份。此操作会退出云桥的网关配置。" onClose={() => { if (!busy) setRestoring(null); }} foot={<><Btn disabled={busy} onClick={() => setRestoring(null)}>取消</Btn><Btn variant="primary" disabled={busy} onClick={async () => { setBusy(true); setRestoreFailure(null); try { const r = await call('agent.disconnect', { agentId: restoring.id }); if (!r.ok) { if (r.configApplied === true) setRestoreFailure(r); throw new Error(r.message); } await reload(); setRestoring(null); toast.push(r.message || '原配置已恢复，重启客户端后生效', 'ok'); } catch (e: any) { toast.push(e.message, 'bad'); } finally { setBusy(false); } }}>{busy ? '正在恢复配置…' : '恢复原配置'}</Btn></>}><div className="notice">{['codex-cli', 'chatgpt-desktop', 'codex-desktop'].includes(restoring.id) ? '先恢复原配置，再尝试整理对应历史。客户端运行中或历史处理暂未完成，都不影响配置恢复；保存工作并重启客户端后生效。' : '恢复后，请重启对应客户端。你的历史会话不受此操作影响。'}</div>{restoreFailure?.configApplied === true && <div className="notice warning" role="alert"><b>配置已经写入，但连接状态没有保存。</b>配置不会自动撤回。请退出客户端，按备份清单手动检查或恢复。{typeof restoreFailure.backup === 'string' && <p className="mono muted">{restoreFailure.backup}</p>}</div>}</Modal>}
   </>;
 }
 
@@ -107,6 +108,9 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
   const running = useRef(false);
   const [review, setPreview] = useState<any>(null);
   const [result, setResult] = useState<any>(null);
+  const [stateRefreshFailed, setStateRefreshFailed] = useState(false);
+  const [stateRefreshBusy, setStateRefreshBusy] = useState(false);
+  const [partialConfigFailure, setPartialConfigFailure] = useState<any>(null);
   const [error, setError] = useState('');
   const [backupOffer, setBackupOffer] = useState<{ token: string; scope: string } | null>(null);
   const [desktopDetection, setDesktopDetection] = useState<AgentDetection | null>(null);
@@ -221,28 +225,47 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
   }
   async function apply() {
     let r: any;
+    setPartialConfigFailure(null);
     try {
       r = await call('agent.connect', { ...preview.selection, revision: preview.revision });
       if (!r.ok) {
+        if (r.configApplied === true) setPartialConfigFailure(r);
         setBackupOffer(codex && typeof r.backupRecoveryToken === 'string' ? { token: r.backupRecoveryToken, scope: previewScope } : null);
         throw new Error(r.message || '应用失败');
       }
     }
     catch (error) { setPreview(null); setStep(1); throw error; }
-    setResult(r); await reload(); toast.push('客户端配置已保存', 'ok');
+    setResult(r);
+    let refreshed = false;
+    try { refreshed = await reload(); } catch { /* Keep the committed configuration visible. */ }
+    setStateRefreshFailed(!refreshed);
+    toast.push('客户端配置已保存', 'ok');
+  }
+  async function refreshCommittedState() {
+    if (stateRefreshBusy) return;
+    setStateRefreshBusy(true);
+    try { setStateRefreshFailed(!(await reload())); }
+    catch { setStateRefreshFailed(true); }
+    finally { setStateRefreshBusy(false); }
   }
   if (support === 'unsupported' && !codingDesktop) return <Modal title={agent.name} sub="客户端兼容性说明" onClose={onClose} foot={<><Btn onClick={onClose}>关闭</Btn>{agent.docsUrl && <Btn variant="primary" onClick={() => call('app.openExternal', { url: agent.docsUrl })}>打开官方说明 ↗</Btn>}</>}><div className="compatibility-info"><ClientMark id={agent.id} name={agent.name} /><h2>通过官方账号使用此客户端</h2><p>{agent.supportNote || agent.description}</p><p>如需自定义供应商，可选择支持自定义 API 的编程客户端或 API 工具。</p></div></Modal>;
   return <Modal title={`配置 ${agent.name}`} sub="选择供应商和模型，预览后再应用到客户端。" onClose={() => { if (!busy && !clientActionActive) onClose(); }} width={800} foot={<div style={{ width: '100%', minWidth: 0 }}>
     <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 }}><Btn variant="ghost" disabled={busy || clientActionActive} onClick={onClose}>{result ? '完成' : '取消'}</Btn>{!result && step > 0 && <Btn disabled={busy} onClick={() => { setStep(step - 1); clearSelectionFeedback(); setError(''); }}>上一步</Btn>}{!result && step === 0 && <Btn variant="primary" disabled={busy || (!creating && !provider?.enabled)} onClick={() => run(async () => { if (creating) await saveNew(); else setStep(1); })}>{busy ? '保存中…' : creating ? '保存并选模型 →' : '下一步：选择模型 →'}</Btn>}{!result && step === 1 && <Btn variant="primary" disabled={busy || connectionTestActive || !chosenModel || !!modelIssue} onClick={() => run(prepare)}>{busy ? '生成预览…' : '预览配置 →'}</Btn>}{!result && step === 2 && preview && support === 'automatic' && <Btn variant="primary" disabled={busy} onClick={() => run(apply)}>{busy ? '正在保存配置…' : '保存配置'}</Btn>}</div></div>}>
     <div className="wizard-steps">{['连接供应商', '选择模型', '预览并应用'].map((name, i) => <div key={name} className={step === i ? 'active' : step > i ? 'done' : ''}><span>{step > i ? '✓' : i + 1}</span>{name}</div>)}</div>
     {error && <div className="notice warning" role="alert">{error}
+      {partialConfigFailure?.configApplied === true && <div className="config-preview" role="status">
+        <p><b>客户端配置可能已部分写入，云桥没有自动恢复。</b>请先退出目标客户端并保留备份。需要撤销时，对照已写入文件清单和备份记录，手动将原文件副本复制回对应位置；不要重复提交配置。</p>
+        {Array.isArray(partialConfigFailure.appliedFiles) && partialConfigFailure.appliedFiles.some((file: unknown) => typeof file === 'string') && <details><summary>查看已写入的文件</summary>{partialConfigFailure.appliedFiles.filter((file: unknown): file is string => typeof file === 'string').map((file: string, index: number) => <p className="mono muted" key={`${file}-${index}`}>{file}</p>)}</details>}
+        {(typeof partialConfigFailure.backup === 'string' || typeof partialConfigFailure.backupPath === 'string') && <details><summary>查看原始配置备份清单位置</summary><p className="mono muted">{partialConfigFailure.backup || partialConfigFailure.backupPath}</p></details>}
+        {partialConfigFailure.pendingReapply === true && <p>云桥连接记录尚未完成保存。检查或手动恢复配置后，请重新检测客户端状态，再预览并应用。</p>}
+      </div>}
       {step === 1 && backupOffer?.scope === previewScope && <div>
         <p>若要沿用当前配置，可另建恢复点。旧备份文件会保留；今后恢复本轮接入时，将还原到这次保存前的配置。</p>
         <Btn disabled={busy || connectionTestActive} onClick={() => run(() => prepare(backupOffer.token))}>备份当前配置并重新预览</Btn>
       </div>}
     </div>}
     <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-    {result ? <div className="connection-success"><span><Ico name="check" size={32} /></span><h2>配置已保存，重启客户端后生效</h2>{result.message && result.message !== '配置已保存，重启客户端后生效' && <p>{result.message}</p>}{codex && result.history && <details className="config-preview" aria-label="历史会话处理结果"><summary>{result.history.status === 'completed' ? '历史处理已完成 · 查看详情' : result.history.status === 'failed' ? '历史处理未完成 · 配置已保存' : '历史稍后处理 · 配置已保存'}</summary><div role="status">
+    {result ? <div className="connection-success"><span><Ico name="check" size={32} /></span><h2>配置已保存，重启客户端后生效</h2>{result.message && result.message !== '配置已保存，重启客户端后生效' && <p>{result.message}</p>}{stateRefreshFailed && <div className="notice warning" role="alert"><span>配置已保存，但页面状态暂未刷新。可以重试读取当前状态，无需重复提交配置。</span><Btn size="sm" disabled={stateRefreshBusy} onClick={() => void refreshCommittedState()}>{stateRefreshBusy ? '正在读取…' : '重试读取状态'}</Btn></div>}{codex && result.history && <details className="config-preview" aria-label="历史会话处理结果"><summary>{result.history.status === 'completed' ? '历史处理已完成 · 查看详情' : result.history.status === 'failed' ? '历史处理未完成 · 配置已保存' : '历史稍后处理 · 配置已保存'}</summary><div role="status">
       {result.history.status === 'completed' ? <>
         <p>已备份 {result.history.backedUp} 个会话文件{typeof result.history.indexBackedUp === 'number' ? `和 ${result.history.indexBackedUp} 个索引数据库` : ''}。</p>
         <p>已修复 {result.history.repaired} 个会话，{result.history.unchanged} 个无需修改。</p>

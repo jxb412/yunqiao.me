@@ -18,7 +18,7 @@ import { updateGeminiSettings } from './geminiSettings.js';
 import { claudeDesktopModels, isClaudeDesktopModel } from './claudeDesktopModels.js';
 import { discoverHistoryProviderIds, detachManagedHistoryProviders, withHistoryProviderAliases, clearManagedHistoryTarget } from './historyProviders.js';
 import { isGatewayCatalogPath, readManagedGatewayModelCatalog } from './catalogStorage.js';
-import { applyPlan, restorePlan, backupPlanFiles, checkPlannedConfigSize, jsonObject, plannedJson, snapshotConfigText, patchToml, patchEnv, redactConfig, digest, type PlannedFile } from './configFiles.js';
+import { applyPlan, restorePlan, backupPlanFiles, checkPlannedConfigSize, jsonObject, plannedJson, snapshotConfigText, patchToml, patchEnv, redactConfig, digest, PartialConfigApplyError, type PlannedFile } from './configFiles.js';
 
 export interface ConnectContext {
   provider: Provider;
@@ -171,6 +171,10 @@ function makeAdapter(spec: AdapterSpec): AgentAdapter {
         return { ok: true, path: files[0].path, backup, extraFiles: files.slice(1).map(f => f.path), restartRequired: true, message: `${spec.name} 配置已保存并备份。${this.launchHint(ctx.model)}。` };
       } catch (error) {
         const message = String((error as Error).message);
+        if (error instanceof PartialConfigApplyError) return {
+          ok: false, configApplied: error.appliedFiles.length > 0, partialConfig: error.appliedFiles.length > 0,
+          backup: error.backup, appliedFiles: error.appliedFiles, failedFile: error.failedFile, message,
+        };
         const codex = this.id === 'codex-cli' || this.id === 'chatgpt-desktop';
         // Match only errors emitted by the validated Codex backup checks; never forward path suffixes as a reason.
         const io = error as NodeJS.ErrnoException & { path?: string };

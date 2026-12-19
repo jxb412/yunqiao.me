@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = """() => {
  window.generation=0;
  window.resetFixture=(agentId='chatgpt-desktop')=>{
-   window.generation++;window.calls=[];window.pending=[];window.holdApply=false;window.applyFailure=null;window.previewFailure=null;window.previewWarnings=[];
+   window.generation++;window.calls=[];window.pending=[];window.holdApply=false;window.applyFailure=null;window.previewFailure=null;window.previewWarnings=[];window.reloadFailure=false;window.reloadCount=0;
    window.historyPlan={status:'pending',total:12,repairable:8,unchanged:4,blocked:0,preserved:0,skipped:0,skippedReasons:[],filesToBackUp:12,indexDatabasesToBackUp:2,blockedReasons:[],backupRequired:true,requiresClientExit:true,message:'配置保存后尝试处理历史。',warnings:[]};
    window.historyResult={status:'completed',backedUp:12,indexBackedUp:2,preserved:0,skipped:0,skippedReasons:[],repaired:8,unchanged:4,backupId:'fixture-backup',backupPath:'C:/Fixture/history-backup',message:'历史备份和迁移均已完成。'};
    const claude=agentId==='claude-code';const cli=agentId!=='chatgpt-desktop';
@@ -45,7 +45,7 @@ def main():
         source = """import React from 'react';import {createRoot} from 'react-dom/client';
 import Agents from './ui/src/pages/Agents.tsx';import {ToastHost} from './ui/src/components/ui.tsx';
 const root=createRoot(document.getElementById('root'));
-window.renderAgents=()=>root.render(<ToastHost key={window.generation}><Agents state={structuredClone(window.state)} reload={async()=>window.renderAgents()} go={()=>{}}/></ToastHost>);
+window.renderAgents=()=>root.render(<ToastHost key={window.generation}><Agents state={structuredClone(window.state)} reload={async()=>{window.reloadCount++;if(window.reloadFailure)return false;window.renderAgents();return true;}} go={()=>{}}/></ToastHost>);
 window.renderAgents();"""
         options = {'stdin': {'contents': source, 'resolveDir': str(ROOT), 'loader': 'tsx'}, 'outfile': str(bundle),
                    'bundle': True, 'platform': 'browser', 'format': 'iife', 'define': {'process.env.NODE_ENV': '"production"'}}
@@ -137,6 +137,20 @@ window.renderAgents();"""
             assert count('agent.restart') == 1
             passed('Saving leaves the explicit restart action available without terminating a client automatically')
 
+            dialog = open_preview(setup='window.reloadFailure=true')
+            dialog.locator('.foot button').last.click()
+            expect(dialog.locator('.connection-success h2')).to_be_visible()
+            refresh_notice = dialog.locator('.connection-success .notice[role="alert"]')
+            expect(refresh_notice).to_be_visible()
+            expect(refresh_notice).to_contain_text('\u65e0\u9700\u91cd\u590d\u63d0\u4ea4\u914d\u7f6e')
+            expect(refresh_notice.get_by_role('button')).to_have_count(1)
+            assert count('agent.connect') == 1 and count('agent.restart') == 0
+            page.evaluate('window.reloadFailure=false')
+            refresh_notice.get_by_role('button').click()
+            expect(refresh_notice).to_have_count(0)
+            assert count('agent.connect') == 1 and page.evaluate('window.reloadCount') == 2
+            passed('A committed configuration stays successful if the follow-up state read fails; manual refresh retries only the read')
+
             page.set_viewport_size({'width': 800, 'height': 850})
             page.evaluate("document.documentElement.dataset.theme='dark'")
             dialog = open_preview(setup="""window.historyPlan={status:'deferred',message:'客户端正在运行，历史稍后处理。'};window.historyResult={status:'deferred',code:'CLIENT_HISTORY_BUSY',message:'客户端正在运行，历史暂未备份或修改；配置已保存。',backedUp:0,indexBackedUp:0,repaired:0}""")
@@ -172,6 +186,19 @@ window.renderAgents();"""
                 expect(outcome).to_contain_text('C:/Fixture/incomplete-history-record')
                 assert count('agent.connect') == 1 and count('agent.restart') == 0
             passed('Deferred or failed history stays separate from successful configuration and cannot turn partial counters into claims of complete backup')
+
+            dialog = open_preview(setup="window.applyFailure={ok:false,configApplied:true,pendingReapply:true,backup:'C:/Fixture/agent-backups/connect-1.json',appliedFiles:['C:/Fixture/.codex/config.toml'],message:'The connection record could not be saved'}")
+            dialog.locator('.foot button').last.click()
+            failure_notice = dialog.get_by_role('alert')
+            expect(failure_notice).to_be_visible()
+            expect(failure_notice).to_contain_text('\u90e8\u5206\u5199\u5165')
+            expect(failure_notice).to_contain_text('\u6ca1\u6709\u81ea\u52a8\u6062\u590d')
+            expect(failure_notice).to_contain_text('C:/Fixture/.codex/config.toml')
+            failure_notice.locator('.config-preview details').nth(1).locator('summary').click()
+            expect(failure_notice).to_contain_text('C:/Fixture/agent-backups/connect-1.json')
+            expect(dialog.locator('.connection-success')).to_have_count(0)
+            assert count('agent.connect') == 1 and count('agent.disconnect') == 0
+            passed('A partial committed write stays visible without automatic restoration, showing applied files and the original backup location')
 
             dialog = open_preview()
             page.evaluate("window.applyFailure={ok:false,message:'客户端配置写入失败，请检查配置目录权限。'}")

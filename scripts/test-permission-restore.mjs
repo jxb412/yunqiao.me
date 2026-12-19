@@ -152,27 +152,26 @@ try {
     const next = await f.preview(); assert(next.ok, next.message); assert((await f.restore(next)).ok);
     const saved = JSON.parse(read(agentFile)); assert.deepEqual(saved['gemini-cli'], external['gemini-cli']); assert.equal(saved['codex-cli'].model, 'two');
   });
-  await check('An agents-file edit after config writes triggers CAS rollback without erasing the external record', async () => {
+  await check('An agents-file edit after config writes keeps the applied permission config and external record', async () => {
     const f = await fixture('state-after-apply'), p = await f.preview(), before = read(f.config), agentFile = path.join(f.store.dir, 'agents.json');
     const external = { ...JSON.parse(read(agentFile)), 'gemini-cli': { id: 'gemini-cli', connected: true, model: 'external-model' } };
     const externalText = JSON.stringify(external, null, 2), save = f.store.saveAgentsIfUnchanged;
     let sawAppliedConfig = false;
     f.store.saveAgentsIfUnchanged = function (...args) { sawAppliedConfig = read(f.config) !== before; write(agentFile, externalText); return save.apply(this, args); };
     try {
-      const result = await f.restore(p); assert.equal(result.ok, false); assert.match(result.message, /已撤回/); assertSafe(result); assert(sawAppliedConfig);
-      assert.equal(read(f.config), before); assert.equal(read(agentFile), externalText); assert.deepEqual(f.store.listAgents(), external);
+      const result = await f.restore(p); assert.equal(result.ok, false); assert.match(result.message, /不会自动还原/); assertSafe(result); assert(sawAppliedConfig);
+      assert.notEqual(read(f.config), before); assert.equal(read(agentFile), externalText); assert.deepEqual(f.store.listAgents(), external);
     } finally { f.store.saveAgentsIfUnchanged = save; }
-    assert((await f.restore(await f.preview())).ok); assert.equal((await f.call('agent.disconnect')).ok, true); assert.equal(read(f.config), codexOriginal);
   });
-  await check('An agents-file edit during temporary-state write is detected immediately before rename', async () => {
+  await check('An agents-file edit during temporary-state write keeps the applied permission config', async () => {
     const f = await fixture('state-temp-race'), p = await f.preview(), before = read(f.config), agentFile = path.join(f.store.dir, 'agents.json');
     const external = { ...JSON.parse(read(agentFile)), 'gemini-cli': { id: 'gemini-cli', connected: true, model: 'external-model' } };
     const externalText = JSON.stringify(external, null, 2), rawWrite = fs.writeFileSync;
     let injected = false;
     fs.writeFileSync = (file, ...args) => { const result = rawWrite(file, ...args); if (String(file).startsWith(agentFile + '.') && String(file).endsWith('.tmp')) { injected = true; rawWrite(agentFile, externalText); } return result; };
     try {
-      const result = await f.restore(p); assert.equal(result.ok, false); assert.match(result.message, /已撤回/); assertSafe(result); assert(injected);
-      assert.equal(read(f.config), before); assert.equal(read(agentFile), externalText); assert.deepEqual(f.store.listAgents(), external);
+      const result = await f.restore(p); assert.equal(result.ok, false); assert.match(result.message, /不会自动还原/); assertSafe(result); assert(injected);
+      assert.notEqual(read(f.config), before); assert.equal(read(agentFile), externalText); assert.deepEqual(f.store.listAgents(), external);
     } finally { fs.writeFileSync = rawWrite; }
   });
   await check('Missing originals, foreign backup paths and unsupported clients refuse recovery', async () => {
@@ -188,19 +187,18 @@ try {
     for (const action of ['agent.permissions.preview', 'agent.permissions.restore']) assert(!api.REMOTE_ACTIONS.has(action));
     assert.equal(read(f.config), before); assert.equal(states(f), beforeStates);
   });
-  await check('Failed atomic connection-state save restores exact config and leaves all shared aliases unchanged', async () => {
+  await check('Failed atomic connection-state save keeps applied config and leaves all shared aliases unchanged', async () => {
     const f = await fixture('state-failure'), p = await f.preview(), before = read(f.config), beforeStates = states(f), beforeManifest = read(f.store.listAgents()['codex-cli'].backupPath);
     const agentFile = path.join(f.store.dir, 'agents.json'), rename = fs.renameSync;
     fs.renameSync = (from, to) => { if (to === agentFile) throw new Error('fixture-error-private'); return rename(from, to); };
-    try { const result = await f.restore(p); assert.equal(result.ok, false); assert.match(result.message, /已撤回/); assertSafe(result); assert.equal(read(f.config), before); assert.equal(states(f), beforeStates); assert.equal(read(f.store.listAgents()['codex-cli'].backupPath), beforeManifest); }
+    try { const result = await f.restore(p); assert.equal(result.ok, false); assert.match(result.message, /不会自动还原/); assertSafe(result); assert.notEqual(read(f.config), before); assert.equal(states(f), beforeStates); assert.equal(read(f.store.listAgents()['codex-cli'].backupPath), beforeManifest); }
     finally { fs.renameSync = rename; }
-    assert((await f.restore(await f.preview())).ok); assert.equal((await f.call('agent.disconnect')).ok, true); assert.equal(read(f.config), codexOriginal);
   });
-  await check('Rollback does not erase an external edit made during a failed state save', async () => {
+  await check('A failed state save keeps an external edit made during the write', async () => {
     const f = await fixture('rollback-race'), p = await f.preview(), beforeStates = states(f), save = f.store.saveAgentsIfUnchanged;
     const external = '# other process\nmodel="fixture-external"\n';
     f.store.saveAgentsIfUnchanged = () => { write(f.config, external); throw new Error('fixture-error-private'); };
-    try { const result = await f.restore(p); assert.equal(result.ok, false); assert.match(result.message, /其他程序修改|无法回滚/); assertSafe(result); assert.equal(read(f.config), external); assert.equal(states(f), beforeStates); }
+    try { const result = await f.restore(p); assert.equal(result.ok, false); assert.match(result.message, /不会自动还原/); assertSafe(result); assert.equal(read(f.config), external); assert.equal(states(f), beforeStates); }
     finally { f.store.saveAgentsIfUnchanged = save; }
   });
   await check('Config write failure preserves the original active manifest, full permissions and connection state', async () => {

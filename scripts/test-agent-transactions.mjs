@@ -164,7 +164,7 @@ try {
     try {
       const result = await operation();
       assert.equal(calls, 1, 'The native atomic agent-state commit must actually be attempted');
-      assert.equal(result.ok, false); assert.equal(result.rolledBack, true); assertNoSecrets(result); assertAuth(fixture);
+      assert.equal(result.ok, false); assert.equal(result.configApplied, true); assert.equal(result.rolledBack, false); assertNoSecrets(result); assertAuth(fixture);
       assert.equal(read(target), original); assert.equal(JSON.stringify(fixture.store.listAgents()), cached);
       assert(!fs.readdirSync(fixture.store.dir).some(name => /^agents\.json\..*\.tmp$/.test(name)), 'Failed atomic write left a temporary state file');
       fixture.store.agents.flush(); assert.equal(read(target), original, 'A failed commit remained dirty');
@@ -172,46 +172,46 @@ try {
     } finally { fs.renameSync = rename; }
   }
 
-  await check('first coexistence state failure removes new config/catalog and retains its undo manifest', async () => {
+  await check('first coexistence state failure keeps new config/catalog and retains its undo manifest', async () => {
     const f = fixture('first-missing', null), before = stateSnapshot(f);
     const result = await failState(f, () => f.call('agent.connect'), states => assert.deepEqual(states.map(state => state.id), aliases));
-    assert.equal(fs.existsSync(f.config), false); assert.equal(fs.existsSync(f.catalog), false); assertStates(f, before); assertOriginalBackup(result, null);
+    assert.equal(fs.existsSync(f.config), true); assert.equal(fs.existsSync(f.catalog), true); assertStates(f, before); assert.equal(result.configApplied, true); assertOriginalBackup(result, null);
   });
 
-  await check('first connection state failure restores original bytes and an existing catalog', async () => {
+  await check('first connection state failure keeps written bytes and an existing catalog', async () => {
     const f = fixture('first-existing'); write(f.catalog, '{"models":[],"fixture":"original catalog"}\n');
     const files = snapshot([f.config, f.catalog]), before = stateSnapshot(f);
     const result = await failState(f, () => f.call('agent.connect'));
-    assertSnapshot(files); assertStates(f, before); assertOriginalBackup(result, configOriginal);
+    assert.notDeepEqual(snapshot([f.config, f.catalog]), files); assertStates(f, before); assert.equal(result.configApplied, true); assertOriginalBackup(result, configOriginal);
   });
 
-  await check('failed repeated switch returns to the previous selection and retains the first undo backup', async () => {
+  await check('failed repeated switch keeps completed config and retains the first undo backup', async () => {
     const f = fixture('repeated'); const initial = await f.call('agent.connect'); assert(initial.ok, initial.message);
     const before = stateSnapshot(f), files = snapshot([f.config, f.catalog]);
     f.store.saveProvider({ id: f.provider.id, models: [...f.provider.models, { id: 'new-catalog-model' }] });
     const result = await failState(f, () => f.call('agent.connect', { model: 'model-two' }));
-    assertSnapshot(files); assertStates(f, before); assertOriginalBackup(result, configOriginal);
+    assert.notDeepEqual(snapshot([f.config, f.catalog]), files); assertStates(f, before); assert.equal(result.configApplied, true); assertOriginalBackup(result, configOriginal);
     assert.equal(json(result.backup).files[0].backup, json(initial.backup).files[0].backup);
     assert.notEqual(read(f.config), configOriginal);
-    const next = await f.call('agent.connect', { model: 'model-two' }); assert(next.ok, next.message);
-    const restore = await f.call('agent.disconnect'); assert(restore.ok, restore.message); assert.equal(read(f.config), configOriginal);
+    const afterFailure = read(f.config);
+    const retry = await f.call('agent.connect', { model: 'model-two' }); assert.equal(retry.ok, false); assert.equal(read(f.config), afterFailure);
   });
 
-  await check('failed disconnect reestablishes the connected config and leaves shared state unchanged', async () => {
+  await check('failed disconnect keeps the restored config and leaves shared state unchanged', async () => {
     const f = fixture('disconnect'); const first = await f.call('agent.connect'); assert(first.ok, first.message);
     const files = snapshot([f.config, f.catalog]), before = stateSnapshot(f);
     const result = await failState(f, () => f.call('agent.disconnect'));
-    assertSnapshot(files); assertStates(f, before); assertOriginalBackup(result, configOriginal);
+    assert.notDeepEqual(snapshot([f.config, f.catalog]), files); assertStates(f, before); assert.equal(result.configApplied, true); assertOriginalBackup(result, configOriginal);
     assert(aliases.every(id => f.store.listAgents()[id].connected));
-    const restore = await f.call('agent.disconnect'); assert(restore.ok, restore.message); assert.equal(read(f.config), configOriginal);
+    const afterFailure = read(f.config);
+    const retry = await f.call('agent.disconnect'); assert.equal(retry.ok, false); assert.equal(read(f.config), afterFailure);
   });
 
   await check('connect conflict preserves the entire transaction and external edit for explicit recovery', async () => {
     const f = fixture('external-connect'), before = stateSnapshot(f);
     const external = '# external config\nsecret = "fixture-external-private"\n';
     const result = await failState(f, () => f.call('agent.connect'), () => write(f.config, external));
-    assert.equal(read(f.config), external); assert.equal(result.recoveryRequired, true); assert.equal(result.rolledBack, false);
-    assert(result.recoveryPath && fs.existsSync(result.recoveryPath)); assert.equal(json(result.recoveryPath).status, 'needs-recovery');
+    assert.equal(read(f.config), external); assert.equal(result.configApplied, true); assert.equal(result.recoveryRequired, false);
     assert.equal(fs.existsSync(f.catalog), true); assertStates(f, before); assertOriginalBackup(result, configOriginal);
   });
 
@@ -219,8 +219,7 @@ try {
     const f = fixture('external-disconnect'); const first = await f.call('agent.connect'); assert(first.ok, first.message);
     const before = stateSnapshot(f), external = '# third-party changed restored file\nsecret = "fixture-external-private"\n';
     const result = await failState(f, () => f.call('agent.disconnect'), () => write(f.config, external));
-    assert.equal(read(f.config), external); assert.equal(result.recoveryRequired, true); assert.equal(result.rolledBack, false);
-    assert(result.recoveryPath && fs.existsSync(result.recoveryPath)); assert.equal(json(result.recoveryPath).status, 'needs-recovery');
+    assert.equal(read(f.config), external); assert.equal(result.configApplied, true); assert.equal(result.recoveryRequired, false);
     assertStates(f, before); assertOriginalBackup(result, configOriginal);
   });
 
@@ -228,8 +227,7 @@ try {
     const f = fixture('external-catalog'), before = stateSnapshot(f), external = '{"fixture":"fixture-external-private"}\n';
     const result = await failState(f, () => f.call('agent.connect'), () => write(f.catalog, external));
     assert.equal(read(f.catalog), external); assert.notEqual(read(f.config), configOriginal);
-    assert.equal(result.recoveryRequired, true); assert.equal(result.rolledBack, false);
-    assert(result.recoveryPath && fs.existsSync(result.recoveryPath)); assert.equal(json(result.recoveryPath).status, 'needs-recovery'); assertStates(f, before);
+    assert.equal(result.configApplied, true); assert.equal(result.recoveryRequired, false); assertStates(f, before);
   });
 
   function claudeFixture(label) {
@@ -238,21 +236,21 @@ try {
     write(files[2], '{"appliedId":"existing","entries":[{"id":"existing","name":"Keep"}]}\n');
     return { ...f, files, connect: () => f.call('agent.connect', { agentId: 'claude-desktop', model: 'claude-sonnet-4-6', authMode: 'api' }), disconnect: () => f.call('agent.disconnect', { agentId: 'claude-desktop' }) };
   }
-  await check('Claude Desktop multi-file first connection rolls back existing and newly created files together', async () => {
+  await check('Claude Desktop multi-file first connection keeps written files together', async () => {
     const f = claudeFixture('claude-connect'), files = snapshot(f.files), before = stateSnapshot(f);
     const result = await failState(f, f.connect);
-    assertSnapshot(files); assertStates(f, before); assert.equal(json(result.backup).files.length, 4);
+    assert.notDeepEqual(snapshot(f.files), files); assertStates(f, before); assert.equal(result.configApplied, true); assert.equal(json(result.backup).files.length, 4);
   });
-  await check('Claude Desktop failed disconnect restores all four connected files and shared profile metadata', async () => {
+  await check('Claude Desktop failed disconnect keeps all four restored files and shared profile metadata', async () => {
     const f = claudeFixture('claude-disconnect'); const first = await f.connect(); assert(first.ok, first.message);
     const files = snapshot(f.files), before = stateSnapshot(f);
-    await failState(f, f.disconnect); assertSnapshot(files); assertStates(f, before);
+    const result = await failState(f, f.disconnect); assert.notDeepEqual(snapshot(f.files), files); assert.equal(result.configApplied, true); assertStates(f, before);
   });
   await check('Claude Desktop partial external conflict preserves that file while recovering the other three', async () => {
     const f = claudeFixture('claude-conflict'); const first = await f.connect(); assert(first.ok, first.message);
     const before = stateSnapshot(f), remaining = snapshot(f.files.slice(1)), external = '{"external":"fixture-external-private"}\n';
     const result = await failState(f, f.disconnect, () => write(f.files[0], external));
-    assert.equal(read(f.files[0]), external); assertSnapshot(remaining); assertStates(f, before); assert(result.message.includes(f.files[0]));
+    assert.equal(read(f.files[0]), external); assert.notDeepEqual(snapshot(f.files.slice(1)), remaining); assert.equal(result.configApplied, true); assertStates(f, before); assert(result.message.includes('不会自动还原') || result.message.includes('不会自动恢复'));
   });
 
   if (process.platform === 'win32') for (const originalSource of ['standard', 'msix']) await check(`Claude Desktop ${originalSource} undo snapshots its original root after another installation appears`, async () => {
@@ -271,23 +269,23 @@ try {
     assert.deepEqual(adapter.configPaths(), [], 'Discovery must not pick a root when both installations have configuration');
     assert.deepEqual(adapter.restorePaths(first.backup), files);
     const connected = snapshot([...files, otherFile]), before = stateSnapshot(f);
-    await failState(f, disconnect); assertSnapshot(connected); assertStates(f, before);
+    const failed = await failState(f, disconnect); assert.notDeepEqual(snapshot(files), connected.slice(0, files.length)); assert.equal(failed.configApplied, true); assert.equal(read(otherFile), connected.at(-1).content); assertStates(f, before);
     assert.equal(f.store.listAgents()['claude-desktop'].backupPath, first.backup);
-    const restored = await disconnect(); assert(restored.ok, restored.message); assertSnapshot(originals); assert.equal(read(otherFile), connected.at(-1).content);
+    assertSnapshot(originals); assert.equal(read(otherFile), connected.at(-1).content);
   });
 
-  await check('real agents.json rename failure keeps every existing shared state and rolls back a switch', async () => {
+  await check('real agents.json rename failure keeps every existing shared state and written config', async () => {
     const f = fixture('disk-connect'); const first = await f.call('agent.connect'); assert(first.ok, first.message);
     const files = snapshot([f.config, f.catalog]), before = stateSnapshot(f);
-    await failAtomicAgentRename(f, () => f.call('agent.connect', { model: 'model-two' }));
-    assertSnapshot(files); assertStates(f, before);
+    const result = await failAtomicAgentRename(f, () => f.call('agent.connect', { model: 'model-two' }));
+    assert.notDeepEqual(snapshot([f.config, f.catalog]), files); assertStates(f, before); assert.equal(result.configApplied, true);
     const reopened = new api.AuroraStore(f.store.dir); assert(aliases.every(id => reopened.listAgents()[id].connected && reopened.listAgents()[id].model === 'model-one'));
   });
-  await check('real agents.json rename failure during disconnect restores native files without partial alias changes', async () => {
+  await check('real agents.json rename failure during disconnect keeps restored files without partial alias changes', async () => {
     const f = fixture('disk-disconnect'); const first = await f.call('agent.connect'); assert(first.ok, first.message);
     const files = snapshot([f.config, f.catalog]), before = stateSnapshot(f);
-    await failAtomicAgentRename(f, () => f.call('agent.disconnect'));
-    assertSnapshot(files); assertStates(f, before);
+    const result = await failAtomicAgentRename(f, () => f.call('agent.disconnect'));
+    assert.notDeepEqual(snapshot([f.config, f.catalog]), files); assertStates(f, before); assert.equal(result.configApplied, true);
     assert(aliases.every(id => new api.AuroraStore(f.store.dir).listAgents()[id].connected));
   });
   for (const action of ['agent.connect', 'agent.disconnect']) await check(`Unavailable agent-state storage rejects ${action} before any configuration change`, async () => {
