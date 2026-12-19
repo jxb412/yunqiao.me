@@ -293,6 +293,8 @@ export interface AppState {
 }
 
 export interface UsageRecord {
+  /** Reasoning effort requested by the client, when supplied. */
+  reasoningEffort?: 'off' | 'low' | 'medium' | 'high' | string;
   threadId?: string;
   cacheReadKnown?: boolean;
   cacheWriteKnown?: boolean;

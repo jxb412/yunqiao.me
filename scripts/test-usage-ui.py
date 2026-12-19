@@ -42,7 +42,7 @@ def test_external_cleanup(browser, bundle):
       window.populatedRecent=Array.from({length:72},(_,i)=>({ts,requestId:'isolated-'+i,
         status:200,agent:'isolated-client',providerId:'isolated-provider',providerName:'某某中转站',
         model:'Kimi',requestModel:'Kimi',inputTokens:100,outputTokens:20,cacheRead:0,cacheWrite:0,
-        latencyMs:10,cost:0.01,costKnown:true,attempts:1}));
+        latencyMs:10,cost:0.01,costKnown:true,attempts:1,reasoningEffort:i===0?'medium':undefined}));
       window.sourceSummary=structuredClone(window.populatedSummary);
       window.sourceRecent=structuredClone(window.populatedRecent);
       window.setPopulatedSource=()=>{window.sourceSummary=structuredClone(window.populatedSummary);window.sourceRecent=structuredClone(window.populatedRecent);};
@@ -77,6 +77,9 @@ def test_external_cleanup(browser, bundle):
 
     try:
         populated()
+        page.get_by_role('button', name='请求日志 (72)', exact=True).click()
+        expect(page.get_by_text('medium', exact=True)).to_be_visible()
+        page.get_by_role('button', name='概览', exact=True).click()
         baseline = page.evaluate('({...window.calls})')
         page.evaluate('window.setEmptySource()')
         page.clock.run_for(8000)

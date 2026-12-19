@@ -137,6 +137,8 @@ export interface AgentState {
 }
 
 export interface UsageRecord {
+  /** Reasoning effort requested by the client. Absent means the client did not provide one. */
+  reasoningEffort?: 'off' | 'low' | 'medium' | 'high' | string;
   /** False when the provider's price metadata was incomplete when the request ran. */
   costKnown?: boolean;
   threadId?: string;

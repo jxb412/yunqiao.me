@@ -30,6 +30,9 @@ export function parseGeminiRequest(body: any): IRRequest {
           id,
           name: p.functionCall.name,
           input: p.functionCall.args ?? {},
+          ...(typeof p.thoughtSignature === 'string' && p.thoughtSignature
+            ? { thoughtSignature: p.thoughtSignature }
+            : {}),
         });
       } else if (p.functionResponse) {
         const id = p.functionResponse.id ??
@@ -137,7 +140,10 @@ export function encodeGeminiRequest(ir: IRRequest, opt: GeminiTarget): any {
             ? { inlineData: { mimeType: b.mediaType, data: b.data } }
             : { fileData: { mimeType: b.mediaType, fileUri: b.data } },
         );
-      else if (b.type === 'tool_use') parts.push({ functionCall: { name: b.name, args: b.input ?? {} } });
+      else if (b.type === 'tool_use') parts.push({
+        functionCall: { name: b.name, args: b.input ?? {} },
+        ...(b.thoughtSignature ? { thoughtSignature: b.thoughtSignature } : {}),
+      });
       else if (b.type === 'tool_result')
         parts.push({ functionResponse: geminiToolResponse(b, nameById.get(b.toolUseId), opt, `image-${contents.length}-${parts.length}`) });
       else if (b.type === 'thinking' && b.text) parts.push({ text: b.text });
@@ -213,6 +219,9 @@ export function parseGeminiResponse(json: any): IRResponse {
         id: p.functionCall.id ?? openaiToolCallId(),
         name: p.functionCall.name,
         input: p.functionCall.args ?? {},
+        ...(typeof p.thoughtSignature === 'string' && p.thoughtSignature
+          ? { thoughtSignature: p.thoughtSignature }
+          : {}),
       });
   }
   const u = json?.usageMetadata ?? {};
@@ -264,6 +273,9 @@ export class GeminiStreamDecoder {
           index: idx,
           id: p.functionCall.id ?? openaiToolCallId(),
           name: p.functionCall.name,
+          ...(typeof p.thoughtSignature === 'string' && p.thoughtSignature
+            ? { thoughtSignature: p.thoughtSignature }
+            : {}),
         });
         out.push({ type: 'tool_delta', index: idx, json: JSON.stringify(p.functionCall.args ?? {}) });
         this.sentTool = true;
@@ -291,7 +303,7 @@ export class GeminiStreamDecoder {
 }
 
 export class GeminiStreamEncoder {
-  private toolParts = new Map<number, { id: string; name: string; json: string }>();
+  private toolParts = new Map<number, { id: string; name: string; json: string; thoughtSignature?: string }>();
   private usage: any = null;
   private finish = 'STOP';
   private completed = false;
@@ -305,7 +317,7 @@ export class GeminiStreamEncoder {
       case 'thinking_delta':
         return e.text ? this.emit([{ text: e.text, thought: true }]) : '';
       case 'tool_start':
-        this.toolParts.set(e.index, { id: e.id, name: e.name, json: '' });
+        this.toolParts.set(e.index, { id: e.id, name: e.name, json: '', thoughtSignature: e.thoughtSignature });
         return '';
       case 'tool_delta': {
         const tool = this.toolParts.get(e.index);
@@ -344,7 +356,12 @@ export class GeminiStreamEncoder {
     let out = '';
     const parts: any[] = [];
     for (const tool of this.toolParts.values()) {
-      try { parts.push({ functionCall: { id: tool.id, name: tool.name, args: JSON.parse(tool.json || '{}') } }); }
+      try {
+        parts.push({
+          functionCall: { id: tool.id, name: tool.name, args: JSON.parse(tool.json || '{}') },
+          ...(tool.thoughtSignature ? { thoughtSignature: tool.thoughtSignature } : {}),
+        });
+      }
       catch { return `data: ${JSON.stringify({ error: { code: 502, message: '上游返回了不完整的工具参数', status: 'INTERNAL' } })}\n\n`; }
     }
     out += `data: ${JSON.stringify({
@@ -365,7 +382,10 @@ export function buildGeminiResponse(res: IRResponse): any {
   const parts: any[] = [];
   for (const b of res.blocks) {
     if (b.type === 'text') parts.push({ text: b.text });
-    else if (b.type === 'tool_use') parts.push({ functionCall: { id: b.id, name: b.name, args: b.input ?? {} } });
+    else if (b.type === 'tool_use') parts.push({
+      functionCall: { id: b.id, name: b.name, args: b.input ?? {} },
+      ...(b.thoughtSignature ? { thoughtSignature: b.thoughtSignature } : {}),
+    });
   }
   return {
     candidates: [

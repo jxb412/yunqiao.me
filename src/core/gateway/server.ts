@@ -437,8 +437,10 @@ export class GatewayServer {
     const cand = { model: plan.model, providerModel: { id: plan.model },
       provider: { id: 'official', name: providerName, format: 'openai-responses', apiKeys: [] } };
     let recorded = false;
+    let reasoningEffort: string | undefined;
     try {
       const ir = parseClientRequest('openai-responses', body);
+      reasoningEffort = ir.reasoning;
       // The URL comes exclusively from the fixed-host plan. openUpstream never follows redirects.
       const upstream = await (this.deps.officialTransport || openUpstream)(plan.url, {
         method: 'POST', headers: plan.headers, body: plan.body, proxy: settings.proxy || undefined,
@@ -469,7 +471,7 @@ export class GatewayServer {
         res.end(JSON.stringify({ error: { type: 'official_upstream_error', message } }));
       } else if (!res.destroyed) res.end();
       this.record({ ts: nowIso(), agent, providerId: 'official', providerName, model: plan.model, requestModel: body.model,
-        protocol: 'openai-responses', stream: !!body.stream, status, error: message, inputTokens: 0, outputTokens: 0,
+        protocol: 'openai-responses', stream: !!body.stream, status, error: message, reasoningEffort, inputTokens: 0, outputTokens: 0,
         cacheRead: 0, cacheWrite: 0, cacheReadKnown: false, cacheWriteKnown: false, cost: 0, latencyMs: Date.now() - startedAt,
         attempts: 1, requestId });
       recorded = true;
@@ -738,6 +740,7 @@ export class GatewayServer {
       providerName: lastCandidate.provider.name,
       model: lastCandidate.model,
       requestModel: ir.model,
+      reasoningEffort: ir.reasoning,
       protocol: proto,
       stream: ir.stream,
       status: lastErr?.status || 502,
@@ -814,6 +817,7 @@ export class GatewayServer {
       providerName: cand.provider.name,
       model: cand.model,
       requestModel: ir.model,
+      reasoningEffort: ir.reasoning,
       protocol: proto,
       stream: false,
       status: 200,
@@ -978,6 +982,7 @@ export class GatewayServer {
       providerName: cand.provider.name,
       model: cand.model,
       requestModel: ir.model,
+      reasoningEffort: ir.reasoning,
       protocol: proto,
       stream: true,
       estimated: !reportedInput,

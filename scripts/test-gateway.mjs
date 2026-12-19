@@ -507,13 +507,14 @@ try {
   });
   const geminiEncoder = createEncoder('gemini', { requestId: 'gem-test', model: 'model', clientModel: 'model' });
   let geminiEvents = geminiEncoder.push({ type: 'text_delta', index: 0, text: '只出现一次' });
-  geminiEvents += geminiEncoder.push({ type: 'tool_start', index: 1, id: 'call-456', name: 'write_file' });
+  geminiEvents += geminiEncoder.push({ type: 'tool_start', index: 1, id: 'call-456', name: 'write_file', thoughtSignature: 'sig-stream' });
   geminiEvents += geminiEncoder.push({ type: 'tool_delta', index: 1, json: '{"text":"中' });
   geminiEvents += geminiEncoder.push({ type: 'tool_delta', index: 1, json: '文"}' });
   geminiEvents += geminiEncoder.end();
   const geminiData = eventsFrom(geminiEvents);
   check('Gemini stream does not repeat accumulated text at completion', () => assert.equal(geminiData.flatMap((item) => item.candidates[0].content.parts).map((part) => part.text || '').join(''), '只出现一次'));
   check('Gemini stream assembles fragmented tool arguments', () => assert.deepEqual(geminiData.at(-1).candidates[0].content.parts[0].functionCall.args, { text: '中文' }));
+  check('Gemini stream preserves tool thought signatures at completion', () => assert.equal(geminiData.at(-1).candidates[0].content.parts[0].thoughtSignature, 'sig-stream'));
   const geminiThinking = parseUpstreamJson('gemini', { candidates: [{ content: { parts: [{ text: 'private reasoning', thought: true }, { text: 'visible answer' }] }, finishReason: 'STOP' }] });
   check('Gemini non-streaming parser distinguishes thoughts from final answer text', () => assert.deepEqual(geminiThinking.blocks, [{ type: 'thinking', text: 'private reasoning' }, { type: 'text', text: 'visible answer' }]));
   check('Gemini thought-only conversions never fabricate final answer text', () => {
@@ -792,8 +793,21 @@ try {
     assert.equal(first.inputTokens, 12); assert.equal(first.cacheReadTokens, 2); assert.equal(first.outputTokens, undefined);
     assert.equal(second.outputTokens, 3); assert.equal(second.inputTokens, undefined); assert.equal(second.cacheReadTokens, undefined);
   });
+  check('Gemini thought signatures survive native history and never enter other protocols', () => {
+    const payload = { candidates: [{ content: { parts: [
+      { functionCall: { name: 'lookup', args: { value: 1 }, id: 'native' }, thoughtSignature: 'sig-native-1' },
+    ] } }] };
+    const parsed = parseUpstreamJson('gemini', payload);
+    const native = buildClientJson('gemini', parsed, { requestId: 'sig', model: 'test', clientModel: 'test', upstreamFormat: 'gemini' });
+    assert.equal(native.candidates[0].content.parts[0].thoughtSignature, 'sig-native-1');
+    const request = parseClientRequest('gemini', { contents: [{ role: 'model', parts: [payload.candidates[0].content.parts[0]] }] });
+    const other = JSON.parse(buildUpstreamHttp(request, { format: 'openai-chat', baseUrl: 'https://example.com', apiKey: '', model: 'test' }, 'gemini').body);
+    assert.equal(JSON.stringify(other).includes('sig-native-1'), false);
+    const stream = createDecoder('gemini').decode({ data: JSON.stringify(payload) }).find(event => event.type === 'tool_start');
+    assert.equal(stream.thoughtSignature, 'sig-native-1');
+  });
   check('Parallel Gemini calls with the same name retain distinct IDs through history and responses', () => {
-    const call = (value, id) => ({ functionCall: { name: 'lookup', args: { value }, id } });
+    const call = (value, id, thoughtSignature) => ({ functionCall: { name: 'lookup', args: { value }, id }, ...(thoughtSignature ? { thoughtSignature } : {}) });
     const reply = value => ({ functionResponse: { name: 'lookup', response: { value } } });
     const contents = [
       { role: 'model', parts: [call(1), call(2)] }, { role: 'user', parts: [reply(1), reply(2)] },
@@ -804,15 +818,17 @@ try {
     const messages = JSON.parse(buildUpstreamHttp(ir, target, 'gemini').body).messages;
     const ids = messages.flatMap(m => (m.tool_calls ?? []).map(tool => tool.id));
     assert.equal(new Set(ids).size, 3); assert.deepEqual(messages.filter(m => m.role === 'tool').map(m => m.tool_call_id), ids);
-    const payload = { candidates: [{ content: { parts: [call(1, 'native'), call(2), call(3)] } }] };
+    const payload = { candidates: [{ content: { parts: [call(1, 'native', 'sig-parallel'), call(2), call(3)] } }] };
     const parsed = parseUpstreamJson('gemini', payload);
     const returned = buildClientJson('gemini', parsed, { requestId: 'tools', model: 'test', clientModel: 'test', upstreamFormat: 'gemini' });
     const returnedIds = returned.candidates[0].content.parts.map(p => p.functionCall.id);
     assert.equal(returnedIds[0], 'native'); assert.equal(new Set(returnedIds).size, 3);
+    assert.equal(returned.candidates[0].content.parts[0].thoughtSignature, 'sig-parallel');
     const nextTurn = parseUpstreamJson('gemini', payload).blocks;
     assert.notEqual(nextTurn[1].id, returnedIds[1]);
     const stream = createDecoder('gemini').decode({ data: JSON.stringify(payload) }).filter(event => event.type === 'tool_start');
     assert.equal(stream[0].id, 'native'); assert.equal(new Set(stream.map(event => event.id)).size, 3);
+    assert.equal(stream[0].thoughtSignature, 'sig-parallel');
   });
   check('Chat stream usage keeps valid zero counts and ignores invalid or empty corrections', () => {
     const decoder = createDecoder('openai-chat');

@@ -189,6 +189,7 @@ export default function Usage({ state }: PageProps) {
                   <th style={{ width: 78 }}>时间</th>
                   <th style={{ width: 64 }}>状态</th>
                   <th>客户端 / 模型</th>
+                  <th style={{ width: 72 }}>思考</th>
                   <th style={{ width: 140 }}>供应商</th>
                   <th style={{ width: 90 }}>输入</th>
                   <th style={{ width: 90 }}>输出</th>
@@ -217,6 +218,7 @@ export default function Usage({ state }: PageProps) {
                         </div>
                       )}
                     </td>
+                    <td className="mono">{r.reasoningEffort || '—'}</td>
                     <td className="ellipsis">{r.providerName}</td>
                     <td className="mono">{fmtNum(r.inputTokens)}</td>
                     <td className="mono">{fmtNum(r.outputTokens)}</td>
