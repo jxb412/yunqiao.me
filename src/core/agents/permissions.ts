@@ -3,7 +3,7 @@ import { parse as parseToml } from 'smol-toml';
 import type { ActionDeps } from '../actions.js';
 import type { AgentId } from '../store/types.js';
 import { getAdapter, detectReset } from './adapters.js';
-import { applyPlan, digest, managedPlanSnapshot, patchToml, UnverifiedOriginalBackupError, type PermissionScope } from './configFiles.js';
+import { applyPlan, digest, managedPlanSnapshot, patchToml, PartialConfigApplyError, UnverifiedOriginalBackupError, type PermissionScope } from './configFiles.js';
 
 export interface PermissionChange { scope: string; field: string; before: string; after: string }
 export interface PermissionPreview { ok: true; agentId: string; revision: string; changes: PermissionChange[]; warnings: string[]; alreadyOriginal: boolean; message: string }
@@ -108,6 +108,9 @@ export function runPermissionAction(deps: ActionDeps, action: string, payload: u
     return { ok: true, agentId: input.agentId, restartRequired: true, message: prepared.preview.alreadyOriginal ? '已保留原有权限并结束云桥的高级权限管理；原权限本身未降低。请重新启动客户端核对。' : '已恢复原执行权限，供应商连接保留。请重新启动客户端或打开新终端。' };
   } catch (error) {
     if (error instanceof PermissionError || error instanceof UnverifiedOriginalBackupError) return failure(error.message);
+    if (error instanceof PartialConfigApplyError) return { ok: false, configApplied: error.appliedFiles.length > 0,
+      partialConfig: error.appliedFiles.length > 0, backup: error.backup, appliedFiles: error.appliedFiles,
+      failedFile: error.failedFile, message: error.message };
     // Parsers and storage errors may embed configuration contents or credentials.
     return failure('无法安全核验或写入权限配置；请检查配置、原始备份及外部修改后重新预览。本次未完成权限恢复');
   }

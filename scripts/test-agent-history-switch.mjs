@@ -30,6 +30,7 @@ try {
     "export * from './src/core/store/index.ts';", "export * from './src/core/actions.ts';",
     "export * from './src/core/agents/adapters.ts';", "export * from './src/core/agents/configFiles.ts';",
     "export * from './src/core/agents/historyProviders.ts';", "export * from './src/core/gateway/router.ts';",
+    "export * from './src/core/agentHistory.ts';",
   ].join('\n'), resolveDir: workspace, loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   for (const [input, output] of [['src/core/readOnlyWorker.ts', 'read-only-worker.cjs'], ['src/core/agents/detectionWorker.ts', 'detection-worker.cjs']]) {
     await build({ entryPoints: [path.join(workspace, input)], outfile: path.join(scratch, output), bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
@@ -384,6 +385,20 @@ try {
     const before = snapshot(f);
     const result = await failState(f, () => f.connect({ authMode: 'coexist' }), states => assert.deepEqual(states.map(state => state.id), aliases));
     assert.equal(result.configApplied, true); assert.notDeepEqual(snapshot(f), before); assert.equal(read(f.auth), f.authBytes);
+  });
+
+  await check('Post-write connection snapshot failure preserves config and returns structured manual recovery details', async () => {
+    const f = fixture('post-write-state-read-failure');
+    const before = read(f.config), after = before + '\n# applied before state snapshot failed\n';
+    const prepared = await api.prepareClientHistory(f.deps, before, false);
+    const result = await api.applyClientHistory(f.deps, { prepared,
+      files: [{ path: f.config, before, after, existed: true }], revalidate: () => {},
+      commit: () => { write(f.config, after); return { ok: true, message: 'saved', backup: path.join(f.store.dir, 'fixture-backup-manifest.json') }; },
+      states: () => { throw new Error('fixture-private-after-write-state-fault'); } });
+    assert.equal(result.ok, false); assert.equal(result.configApplied, true); assert.equal(result.partialConfig, false);
+    assert.equal(result.pendingReapply, true); assert(result.backup); assert(result.appliedFiles.includes(f.config));
+    assert.equal(result.backup, path.join(f.store.dir, 'fixture-backup-manifest.json'));
+    assert.equal(read(f.config), after); assert.equal(read(f.auth), f.authBytes); noSecrets(result);
   });
 
   await check('Failed repeated switch keeps the written config and leaves connection records for manual review', async () => {

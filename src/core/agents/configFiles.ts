@@ -26,6 +26,17 @@ export class PartialConfigApplyError extends Error {
   ) { super(message); }
 }
 
+export class PartialConfigRestoreError extends Error {
+  readonly configApplied: boolean;
+  readonly partialConfig: boolean;
+  constructor(
+    message: string,
+    readonly backup: string,
+    readonly appliedFiles: string[],
+    readonly failedFile: string,
+  ) { super(message); this.configApplied = appliedFiles.length > 0; this.partialConfig = this.configApplied; }
+}
+
 export const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 export class UnverifiedOriginalBackupError extends Error {
   constructor() { super('旧版备份缺少原始配置校验记录，无法确认首次接入前的权限；未单独恢复权限。请先核对原始备份并在客户端中手动设置权限。'); }
@@ -438,16 +449,27 @@ export function restorePlan(agentId: string, backup: string | undefined, allowed
       restored.push(f);
     }
   } catch (error) {
-    const failures: string[] = [];
-    for (const f of restored.reverse()) {
+    // A failed restore must leave every completed restore in place. A second
+    // write here could overwrite a client's newer configuration or fail again.
+    // Include paths known to have been restored, plus a path whose atomic
+    // rename completed before the operation reported its error. Keep external
+    // edits in place and let the failed path identify the point of conflict.
+    const appliedFiles = new Set(restored.map(file => file.entry.path));
+    for (const file of before) {
+      if (appliedFiles.has(file.entry.path)) continue;
       try {
-        const exists = fs.existsSync(f.entry.path), current = readText(f.entry.path);
-        if (exists && current === f.current) continue;
-        if (exists !== (f.restored !== null) || current !== (f.restored ?? '')) { failures.push(f.entry.path); continue; }
-        atomicWrite(f.entry.path, f.current, { existed: exists, content: current });
-      } catch { failures.push(f.entry.path); }
+        const exists = fs.existsSync(file.entry.path), current = readText(file.entry.path);
+        const matchesRestored = exists === (file.restored !== null) && current === (file.restored ?? '');
+        const differsFromCurrent = exists !== true || current !== file.current;
+        if (matchesRestored && differsFromCurrent) appliedFiles.add(file.entry.path);
+      } catch { /* The attempted path below is enough to direct manual inspection. */ }
     }
-    throw new Error(`${configWriteReason(error) ?? '恢复配置失败或遇到外部修改'}：${attempted}；原始备份仍保留：${backup}${failures.length ? `；以下路径已被修改或无法回滚，请手动检查：${failures.join('、')}` : '；已撤回本次恢复写入'}`);
+    const applied = [...appliedFiles];
+    const reason = configWriteReason(error) ?? '恢复配置失败或遇到外部修改';
+    const message = applied.length
+      ? `${reason}：${attempted}；原配置已有部分恢复，已保留，不会自动撤回。已恢复的路径：${applied.join('、')}。请先检查客户端配置，需要继续恢复时按备份清单手动处理：${backup}`
+      : `${reason}：${attempted}；原始配置尚未写入。原始备份仍保留：${backup}`;
+    throw new PartialConfigRestoreError(message, backup, applied, attempted);
   }
 }
 

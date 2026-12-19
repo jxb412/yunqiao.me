@@ -36,7 +36,7 @@ export interface ClientHistorySwitchResult<T = unknown> {
   ok: boolean; code?: 'CLIENT_HISTORY_BUSY' | 'CLIENT_HISTORY_CONFLICT' | 'CLIENT_HISTORY_RECOVERY_REQUIRED' | 'CLIENT_HISTORY_FAILED' | HistoryStorageCode;
   transactionId?: string; journalPath?: string; history?: ClientHistoryApplyReply; result?: T;
   rolledBack?: boolean; recoveryRequired?: boolean; canRebaseConfigBackup?: boolean; message: string;
-  configApplied?: boolean; partialConfig?: boolean; pendingReapply?: boolean; backup?: string; appliedFiles?: string[];
+  configApplied?: boolean; partialConfig?: boolean; pendingReapply?: boolean; backup?: string; appliedFiles?: string[]; failedFile?: string;
 }
 export interface ClientHistorySwitchRecoveryResult extends ClientHistorySwitchResult { recovered: number; pending: number }
 type Status = 'prepared' | 'history-prepared' | 'history-applied' | 'committing' | 'complete' | 'manual-recovery' | 'rolling-back' | 'rolled-back' | 'needs-recovery';
@@ -237,6 +237,14 @@ function lock(c: Context): () => void {
   catch (error) { if (historyStorageFailure(error)) throw error; throw new SwitchError('CLIENT_HISTORY_BUSY', '已有历史修复、恢复或配置切换正在执行，请稍后重试。'); }
 }
 async function recoverOne(c: Context, options: ClientHistorySwitchRecoveryOptions, owned: OwnedJournal): Promise<boolean> {
+  if (c.configurationOnly) {
+    // Configuration-only writes are customer-owned once started. A crash can
+    // leave any prefix of the planned files on disk, so startup must never
+    // replay the old snapshot over those files.
+    owned.value.status = 'manual-recovery';
+    try { save(c, owned); } catch { /* The next config operation ignores this journal too. */ }
+    return true;
+  }
   try {
     if (owned.value.historyUntracked) throw conflict();
     await stopped(c); checkFiles(c, owned.value.snapshot, false);
@@ -309,7 +317,7 @@ export async function runClientHistorySwitch<T extends { ok: boolean }>(options:
     c = context(options, false);
     if (!fs.statSync(c.dataDir).isDirectory()) throw conflict();
     await stopped(c); prepareHistoryHome(c); release = lock(c);
-    if (load(c).some(record => !complete(record.value.status))) throw new SwitchError('CLIENT_HISTORY_RECOVERY_REQUIRED', '存在未完成的配置和历史切换，请先恢复该批次再重试。');
+    if (!c.configurationOnly && load(c).some(record => !complete(record.value.status))) throw new SwitchError('CLIENT_HISTORY_RECOVERY_REQUIRED', '存在未完成的配置和历史切换，请先恢复该批次再重试。');
     if (!options.historyRevision || options.historyRevision.length > 256) throw conflict();
     const snapshot = canonicalSnapshot(c, options.snapshot);
     checkFiles(c, snapshot, true); await options.revalidate(); await stopped(c);
@@ -362,12 +370,29 @@ export async function runClientHistorySwitch<T extends { ok: boolean }>(options:
         ...('pendingReapply' in result && typeof result.pendingReapply === 'boolean' ? { pendingReapply: result.pendingReapply } : {}),
         ...('backup' in result && typeof result.backup === 'string' ? { backup: result.backup } : {}),
         ...('appliedFiles' in result && Array.isArray(result.appliedFiles) ? { appliedFiles: result.appliedFiles } : {}),
+        ...('failedFile' in result && typeof result.failedFile === 'string' ? { failedFile: result.failedFile } : {}),
         message: 'message' in result && typeof result.message === 'string'
           ? result.message : '客户端配置已写入，但连接记录未保存。已保留客户端配置和备份，请手动检查。' };
     }
     if (!result?.ok) {
       const message = configCommitMessage(result && 'message' in result ? result.message : undefined);
       commitFailure = { message, canRebaseBackup: !!(c.configurationOnly && result && 'canRebaseConfigBackup' in result && result.canRebaseConfigBackup === true) };
+      if (c.configurationOnly) {
+        const observed = observeConfigWrites(snapshot);
+        try { owned.value.status = 'manual-recovery'; save(c, owned); } catch { /* Keep the current client files. */ }
+        const reportedApplied = result && 'appliedFiles' in result && Array.isArray(result.appliedFiles) ? result.appliedFiles.filter((file): file is string => typeof file === 'string') : [];
+        const appliedFiles = [...new Set([...reportedApplied, ...observed.appliedFiles])];
+        const configApplied = ('configApplied' in result && result.configApplied === true) || observed.changedFiles.length > 0;
+        return { ok: false, code: 'CLIENT_HISTORY_FAILED', transactionId: id, journalPath: owned.file,
+          rolledBack: !configApplied, recoveryRequired: false, ...(configApplied ? { configApplied: true, partialConfig: appliedFiles.length > 0 && appliedFiles.length < snapshot.files.length, appliedFiles } : {}),
+          ...('pendingReapply' in result && typeof result.pendingReapply === 'boolean' ? { pendingReapply: result.pendingReapply } : {}),
+          ...('backup' in result && typeof result.backup === 'string' ? { backup: result.backup } : {}),
+          ...('failedFile' in result && typeof result.failedFile === 'string' ? { failedFile: result.failedFile } : {}),
+          ...(commitFailure.canRebaseBackup && !configApplied ? { canRebaseConfigBackup: true } : {}),
+          message: configApplied
+            ? `${message} 客户端配置可能已部分写入，已保留当前文件和备份，不会自动恢复。请检查已写入路径，需要恢复时按备份清单手动处理。`
+            : `${message} 未自动恢复现有配置，原始文件和备份已保留。` };
+      }
       throw new SwitchError('CLIENT_HISTORY_FAILED', message);
     }
     checkFiles(c, owned.value.snapshot, false, true);
@@ -377,6 +402,28 @@ export async function runClientHistorySwitch<T extends { ok: boolean }>(options:
   } catch (error) {
     const outcome = failure(error, options.configurationOnly) as ClientHistorySwitchResult<T>;
     if (!c || !owned || !owned.text) return outcome;
+    if (c.configurationOnly) {
+      const observed = observeConfigWrites(owned.value.snapshot);
+      const errorFields = error as Error & { backup?: unknown; appliedFiles?: unknown; failedFile?: unknown };
+      const reportedApplied = Array.isArray(errorFields.appliedFiles) ? errorFields.appliedFiles.filter((file): file is string => typeof file === 'string') : [];
+      const appliedFiles = [...new Set([...reportedApplied, ...observed.appliedFiles])];
+      const configApplied = !!committedResult?.ok || observed.changedFiles.length > 0 || appliedFiles.length > 0;
+      try { owned.value.status = 'manual-recovery'; save(c, owned); } catch { /* Never undo client files to repair the journal. */ }
+      if (committedResult?.ok) {
+        const backup = 'backup' in committedResult && typeof committedResult.backup === 'string' ? committedResult.backup : undefined;
+        return { ...outcome, code: 'CLIENT_HISTORY_FAILED', transactionId: owned.value.id, journalPath: owned.file,
+          rolledBack: false, recoveryRequired: false, configApplied: true, partialConfig: false,
+          ...(backup ? { backup } : {}), message: '客户端配置已经写入，连接记录已保存，但事务状态未能完成。已保留配置和备份，请手动检查。' };
+      }
+      return { ...outcome, code: 'CLIENT_HISTORY_FAILED', transactionId: owned.value.id, journalPath: owned.file,
+        rolledBack: !configApplied, recoveryRequired: false,
+        ...(configApplied ? { configApplied: true, partialConfig: appliedFiles.length > 0 && appliedFiles.length < owned.value.snapshot.files.length, pendingReapply: true, appliedFiles } : {}),
+        ...(typeof errorFields.backup === 'string' ? { backup: errorFields.backup } : {}),
+        ...(typeof errorFields.failedFile === 'string' ? { failedFile: errorFields.failedFile } : {}),
+        message: configApplied
+          ? '客户端配置可能已部分写入，已保留当前文件和备份，不会自动恢复。请检查已写入路径，需要恢复时按备份清单手动处理。'
+          : `${outcome.message} 客户端配置尚未写入，现有文件和备份均已保留。` };
+    }
     // The client configuration has already been committed. A journal or state
     // follow-up failure must not silently undo those bytes.
     if (committedResult?.ok) {
@@ -400,6 +447,21 @@ export async function runClientHistorySwitch<T extends { ok: boolean }>(options:
   } finally { release?.(); }
 }
 
+function observeConfigWrites(snapshot: ClientHistorySwitchSnapshot): { changedFiles: string[]; appliedFiles: string[] } {
+  const changedFiles: string[] = [], appliedFiles: string[] = [];
+  for (const file of snapshot.files) {
+    let exists = false, content = '';
+    try { content = ordinary(file.path, 4 * 1024 * 1024).toString('utf8'); exists = true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { changedFiles.push(file.path); continue; } }
+    const beforeExists = file.existed, afterExists = file.afterExisted !== false;
+    const matchesBefore = exists === beforeExists && (!exists || content === file.before);
+    const matchesAfter = exists === afterExists && (!exists || content === file.after);
+    if (!matchesBefore) changedFiles.push(file.path);
+    if (matchesAfter && !matchesBefore) appliedFiles.push(file.path);
+  }
+  return { changedFiles, appliedFiles };
+}
+
 export async function recoverClientHistorySwitches(options: ClientHistorySwitchRecoveryOptions): Promise<ClientHistorySwitchRecoveryResult> {
   let release: (() => void) | undefined, recovered = 0, pending = 0;
   try {
@@ -415,7 +477,10 @@ export async function recoverClientHistorySwitches(options: ClientHistorySwitchR
         message: '检测到未完成的配置切换及外部修改，已保留历史、配置和备份，未覆盖冲突内容。' };
       recovered++; pending--;
     }
-    return { ok: true, recovered, pending, message: recovered ? '已恢复上次中断的配置和历史切换，可以继续配置。' : '没有需要恢复的配置切换。' };
+    return { ok: true, recovered, pending, message: recovered
+      ? c.configurationOnly ? '发现上次中断的客户端配置写入，已保留当前文件和备份，可以继续配置。需要还原时请按备份清单手动处理。'
+        : '已恢复上次中断的配置和历史切换，可以继续配置。'
+      : '没有需要恢复的配置切换。' };
   } catch (error) { return { ...failure(error, options.configurationOnly), recovered, pending, recoveryRequired: true }; }
   finally { release?.(); }
 }

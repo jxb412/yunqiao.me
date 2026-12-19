@@ -108,9 +108,17 @@ await atest('selected plugin downloads verify every git object, preserve config,
     corrupt=false;const installed=await m.installNative(store,'public','fixture');assert.equal(installed.enabled,false);const changed=fs.readFileSync(config,'utf8');assert.ok(changed.includes('# retained comment'));assert.ok(changed.includes('[model_providers.existing]'));assert.ok(changed.includes('[plugins."other@user"]'));assert.ok(changed.includes('enabled = false'));assert.ok(fs.existsSync(path.join(m.packageRoot(store,installed),'skills','demo','SKILL.md')));assert.equal(m.nativeInstallStatus(store,'public','fixture').stage,'complete');if(process.platform!=='win32')assert.equal(fs.statSync(path.join(m.packageRoot(store,installed),'bin','tool.sh')).mode&0o777,0o700);
     const recordFile=path.join(store.dir,'extension-native.json'),beforeRecords=fs.readFileSync(recordFile,'utf8'),rename=fs.renameSync;
     fs.renameSync=(from,to)=>{if(path.resolve(to)===path.resolve(recordFile))throw new Error('fixture record write failed');return rename(from,to);};
-    try{assert.throws(()=>m.toggleNative(store,'public','fixture',true),/已撤回本次写入/);assert.equal(fs.readFileSync(config,'utf8'),changed);assert.equal(fs.readFileSync(recordFile,'utf8'),beforeRecords);assert.throws(()=>m.removeNative(store,'public','fixture'),/已撤回本次写入/);assert.equal(fs.readFileSync(config,'utf8'),changed);}finally{fs.renameSync=rename;}
+    const configApplyFailure=error=>error.configApplied===true&&error.appliedFiles.includes(config)&&typeof error.backup==='string'&&/不会自动恢复/.test(error.message);
+    try{
+      assert.throws(()=>m.toggleNative(store,'public','fixture',true),configApplyFailure);
+      const enabledConfig=fs.readFileSync(config,'utf8');assert.ok(enabledConfig.includes('enabled = true'));assert.equal(fs.readFileSync(recordFile,'utf8'),beforeRecords);
+      fs.writeFileSync(config,changed);
+      assert.throws(()=>m.removeNative(store,'public','fixture'),configApplyFailure);
+      assert.ok(!fs.readFileSync(config,'utf8').includes('[plugins."fixture-plugin@public"]'));assert.equal(fs.readFileSync(recordFile,'utf8'),beforeRecords);
+    }finally{fs.renameSync=rename;}
+    fs.writeFileSync(config,changed);
     fs.renameSync=(from,to)=>{if(path.resolve(to)===path.resolve(recordFile)){fs.appendFileSync(config,'\n# external edit during transaction\n');throw new Error('fixture record write failed');}return rename(from,to);};
-    try{assert.throws(()=>m.toggleNative(store,'public','fixture',true),/手动检查/);assert.ok(fs.readFileSync(config,'utf8').includes('# external edit during transaction'));assert.equal(fs.readFileSync(recordFile,'utf8'),beforeRecords);}finally{fs.renameSync=rename;fs.writeFileSync(config,changed);}
+    try{assert.throws(()=>m.toggleNative(store,'public','fixture',true),configApplyFailure);assert.ok(fs.readFileSync(config,'utf8').includes('# external edit during transaction'));assert.equal(fs.readFileSync(recordFile,'utf8'),beforeRecords);}finally{fs.renameSync=rename;fs.writeFileSync(config,changed);}
     const packageDir=m.packageRoot(store,installed),skill=path.join(packageDir,'skills','demo','SKILL.md'),skillContent=fs.readFileSync(skill);fs.writeFileSync(skill,'tampered');await assert.rejects(()=>m.installNative(store,'public','fixture'),/缓存与目录校验不一致/);fs.writeFileSync(skill,skillContent);
     m.toggleNative(store,'public','fixture',true);m.removeNative(store,'public','fixture');assert.ok(!m.installedPlugins(store)['public:fixture']);await m.installNative(store,'public','fixture');assert.equal(m.nativeInstallStatus(store,'public','fixture').stage,'complete');
     store.writeExtra('extension-catalog-public.json',{...index,plugins:[{...item,version:'2.0.0',tree:'a'.repeat(40)}]});let listed=(await m.listExtensions(store,{probeClient:false,source:'public'})).items[0];assert.equal(listed.version,'1.0.0');assert.equal(listed.availableVersion,'2.0.0');assert.equal(listed.updateAvailable,true);
@@ -139,10 +147,12 @@ test('desktop extensions resolve inherited and quoted profile providers with saf
     }
   }finally{fs.writeFileSync(file,before);}
 });
-await atest('work view rolls client preference and recovery record back when extension state fails',async()=>{
+await atest('work view keeps the client preference and recovery record when extension state fails',async()=>{
   const file=path.join(process.env.AURORA_CLIENT_HOME,'.codex','config.toml'),sidecar=path.join(store.dir,'extension-work-view.json'),before=fs.readFileSync(file,'utf8'),saved=fs.readFileSync(sidecar,'utf8'),rename=fs.renameSync;
   fs.renameSync=(from,to)=>{if(path.resolve(to)===path.join(store.dir,'extensions.json'))throw new Error('fixture extension state failed');return rename(from,to);};
-  try{await assert.rejects(()=>m.runExtensionAction({store},'extension.toggle',{id:'builtin:disable-work-view',enabled:true}),/已撤回本次写入/);assert.equal(fs.readFileSync(file,'utf8'),before);assert.equal(fs.readFileSync(sidecar,'utf8'),saved);assert.equal(m.effectiveEntry(m.loadState(store),'builtin:disable-work-view').enabled,false);}finally{fs.renameSync=rename;}
+  try{await assert.rejects(()=>m.runExtensionAction({store},'extension.toggle',{id:'builtin:disable-work-view',enabled:true}),error=>error.configApplied===true&&error.appliedFiles.includes(file)&&/不会自动恢复/.test(error.message));assert.ok(fs.readFileSync(file,'utf8').includes('conversationDetailMode = "STEPS_COMMANDS"'));assert.notEqual(fs.readFileSync(sidecar,'utf8'),saved);assert.equal(m.effectiveEntry(m.loadState(store),'builtin:disable-work-view').enabled,false);}finally{fs.renameSync=rename;}
+  const restoredState=await m.runExtensionAction({store},'extension.toggle',{id:'builtin:disable-work-view',enabled:true});assert.equal(restoredState.ok,true);assert.equal(m.effectiveEntry(m.loadState(store),'builtin:disable-work-view').enabled,true);assert.ok(fs.readFileSync(file,'utf8').includes('conversationDetailMode = "STEPS_COMMANDS"'));
+  const disabled=await m.runExtensionAction({store},'extension.toggle',{id:'builtin:disable-work-view',enabled:false});assert.equal(disabled.ok,true);assert.equal(m.effectiveEntry(m.loadState(store),'builtin:disable-work-view').enabled,false);assert.ok(fs.readFileSync(file,'utf8').includes('STEPS_PROSE'));
 });
 test('work view restoration stays bound to its original client and refuses damaged or unbound records',()=>{
   const originalHome=process.env.AURORA_CLIENT_HOME,file=path.join(originalHome,'.codex','config.toml'),before=fs.readFileSync(file,'utf8'),isolatedStore=new m.AuroraStore(path.join(tmp,'work-view-bound-store')),record=path.join(isolatedStore.dir,'extension-work-view.json');

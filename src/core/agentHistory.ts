@@ -202,6 +202,7 @@ export async function applyClientHistory<T extends { ok: boolean; message: strin
   detectReset();
   if (!switched.ok) return { ok: false, code: switched.code, message: switched.message,
     ...(switched.configApplied ? { configApplied: true, partialConfig: switched.partialConfig, pendingReapply: switched.pendingReapply, appliedFiles: switched.appliedFiles } : {}),
+    ...(switched.failedFile ? { failedFile: switched.failedFile } : {}),
     ...(switched.backup ? { backup: switched.backup } : {}),
     ...(switched.canRebaseConfigBackup ? { canRebaseConfigBackup: true as const } : {}),
     ...(committed?.backup ? { backup: committed.backup } : {}), rolledBack: switched.rolledBack,

@@ -168,15 +168,16 @@ try {
     const restored = await api.runAction(deps, 'agent.disconnect', { agentId: 'claude-code' }); assert(restored.ok, restored.message);
     assert.equal(read(f.config), claudeOriginal); assert.equal(fs.existsSync(f.adapter.configPaths()[1]), false);
   });
-  await test('optional onboarding files roll back with settings when persisting agent state fails', async () => {
+  await test('optional onboarding files stay restored when persisting agent state fails', async () => {
     const f = fixture('action-state-failure', 'claude-code', claudeOriginal);
     const deps = { store: f.store, dataDir: f.store.dir, gatewayStatus: () => ({ running: true }), gatewayUrl: () => f.context.gatewayUrl };
     f.store.saveAgents = () => { throw new Error('fixture-state-failure-secret'); };
     const result = await api.runAction(deps, 'agent.connect', { agentId: 'claude-code', providerId: f.context.provider.id, model: f.context.model, permissionMode: 'full-access', skipOnboarding: true });
     assert.equal(result.ok, false); assert(!JSON.stringify(result).includes('fixture-state-failure-secret'));
-    assert.equal(read(f.config), claudeOriginal); assert.equal(fs.existsSync(f.adapter.configPaths()[1]), false);
+    assert.equal(result.configApplied, true); assert.equal(result.pendingReapply, true); assert.match(result.message, /不会自动还原/);
+    assert.notEqual(read(f.config), claudeOriginal); assert.equal(fs.existsSync(f.adapter.configPaths()[1]), true);
   });
-  await test('diagnostics and failed disconnect preserve native runtime updates with an owned onboarding marker', async () => {
+  await test('disconnect retains completed restoration when saving the connection state fails', async () => {
     const f = fixture('runtime-action-restore', 'claude-code', claudeOriginal), global = f.adapter.configPaths()[1];
     const deps = { store: f.store, dataDir: f.store.dir, gatewayStatus: () => ({ running: true }), gatewayUrl: () => f.context.gatewayUrl };
     const selection = { agentId: 'claude-code', providerId: f.context.provider.id, model: f.context.model, skipOnboarding: true };
@@ -186,9 +187,22 @@ try {
     for (const id of ['parameters', 'backup', 'drift']) assert.equal(diagnostic.checks.find(check => check.id === id).status, 'ok', id);
     const save = f.store.saveAgents.bind(f.store); f.store.saveAgents = () => { throw new Error('fixture-failure-after-merged-restore'); };
     const failed = await api.runAction(deps, 'agent.disconnect', { agentId: 'claude-code' });
-    assert.equal(failed.ok, false); assert.equal(read(f.config), installed); assert.equal(read(global), native); assert.equal(f.store.listAgents()['claude-code'].connected, true);
-    f.store.saveAgents = save; const restored = await api.runAction(deps, 'agent.disconnect', { agentId: 'claude-code' });
-    assert(restored.ok, restored.message); assert.deepEqual(JSON.parse(read(global)), { numStartups: 4, oauthAccount: { id: 'native-account' } }); assert.equal(read(f.config), claudeOriginal);
+    assert.equal(failed.ok, false); assert.equal(read(f.config), claudeOriginal); assert.deepEqual(JSON.parse(read(global)), { numStartups: 4, oauthAccount: { id: 'native-account' } }); assert.equal(f.store.listAgents()['claude-code'].connected, true);
+    f.store.saveAgents = save; const retry = await api.runAction(deps, 'agent.disconnect', { agentId: 'claude-code' });
+    assert.equal(retry.ok, false); assert.equal(read(f.config), claudeOriginal); assert.deepEqual(JSON.parse(read(global)), { numStartups: 4, oauthAccount: { id: 'native-account' } }); assert.equal(f.store.listAgents()['claude-code'].connected, true);
+  });
+  await test('partial restore reports written and failed paths without restoring gateway settings', () => {
+    const f = fixture('partial-restore', 'claude-code', claudeOriginal), onboarding = f.adapter.configPaths()[1];
+    write(onboarding, '{"hasCompletedOnboarding":false,"numStartups":1}\n');
+    const first = apply(f, { skipOnboarding: true }), installedSettings = read(f.config), rename = fs.renameSync;
+    const currentOnboarding = read(onboarding);
+    let attempts = 0;
+    fs.renameSync = (from, to) => { if (to === onboarding && attempts++ === 0) throw Error('fixture-restore-denied'); return rename(from, to); };
+    let result;
+    try { result = f.adapter.disconnect(first.backup); } finally { fs.renameSync = rename; }
+    assert.equal(result.ok, false); assert.equal(result.configApplied, true); assert.equal(result.partialConfig, true);
+    assert.deepEqual(result.appliedFiles, [f.config]); assert.equal(result.failedFile, onboarding); assert.equal(result.backup, first.backup);
+    assert.equal(read(f.config), claudeOriginal); assert.equal(read(onboarding), currentOnboarding); assert.notEqual(read(f.config), installedSettings);
   });
   await test('failed repeated application keeps current runtime fields and the original managed-field backup', async () => {
     const f = fixture('runtime-action-apply', 'claude-code', claudeOriginal), global = f.adapter.configPaths()[1];
@@ -199,17 +213,18 @@ try {
     const installed = read(f.config), native = '{"hasCompletedOnboarding":true,"numStartups":9}\n'; write(global, native);
     f.store.saveAgents = () => { throw new Error('fixture-repeat-state-failure'); };
     const result = await api.runAction(deps, 'agent.connect', { ...selection, permissionMode: 'full-access' });
-    assert.equal(result.ok, false); assert.equal(read(f.config), installed); assert.equal(read(global), native); assert.equal(f.store.listAgents()['claude-code'].backupPath, first.backup);
-    const restored = f.adapter.disconnect(first.backup); assert(restored.ok, restored.message); assert.deepEqual(JSON.parse(read(global)), { hasCompletedOnboarding: false, numStartups: 9 });
+    assert.equal(result.ok, false); assert.notEqual(read(f.config), installed); assert.equal(read(global), native); assert.equal(f.store.listAgents()['claude-code'].backupPath, first.backup);
+    assert.equal(result.configApplied, true); assert.equal(result.pendingReapply, true); assert.notEqual(result.backup, first.backup);
+    const restored = f.adapter.disconnect(result.backup); assert(restored.ok, restored.message); assert.deepEqual(JSON.parse(read(global)), { hasCompletedOnboarding: false, numStartups: 9 });
   });
   await test('an external native edit during restore wins the full-file compare-and-swap', () => {
     const f = fixture('runtime-cas', 'claude-code', claudeOriginal), global = f.adapter.configPaths()[1];
-    const first = apply(f, { skipOnboarding: true }), installed = read(f.config), external = '{"hasCompletedOnboarding":true,"numStartups":11}\n';
+    const first = apply(f, { skipOnboarding: true }), external = '{"hasCompletedOnboarding":true,"numStartups":11}\n';
     write(global, '{"hasCompletedOnboarding":true,"numStartups":10}\n');
     const rename = fs.renameSync; let injected = false;
     fs.renameSync = (from, to) => { const result = rename(from, to); if (to === f.config && !injected) { injected = true; write(global, external); } return result; };
     let result; try { result = f.adapter.disconnect(first.backup); } finally { fs.renameSync = rename; }
-    assert.equal(result.ok, false); assert.equal(read(global), external); assert.equal(read(f.config), installed);
+    assert.equal(result.ok, false); assert.equal(result.configApplied, true); assert.equal(result.partialConfig, true); assert.equal(read(global), external); assert.equal(read(f.config), claudeOriginal);
   });
   await test('native changes while preparing a temporary replacement are rechecked before rename', () => {
     const f = fixture('runtime-pre-rename', 'claude-code', claudeOriginal), global = f.adapter.configPaths()[1];
@@ -218,7 +233,7 @@ try {
     let injected = false;
     fs.writeFileSync = (file, ...args) => { const result = writeFile(file, ...args); if (String(file).startsWith(global + '.aurora-') && !injected) { injected = true; writeFile(global, external); } return result; };
     let result; try { result = f.adapter.connect({ ...f.context, skipOnboarding: true }); } finally { fs.writeFileSync = writeFile; }
-    assert.equal(result.ok, false); assert.equal(injected, true); assert.equal(read(global), external); assert.equal(read(f.config), claudeOriginal);
+    assert.equal(result.ok, false); assert.equal(result.configApplied, true); assert.equal(result.partialConfig, true); assert.equal(injected, true); assert.equal(read(global), external); assert.notEqual(read(f.config), claudeOriginal);
     assert(!fs.readdirSync(path.dirname(global)).some(name => name.endsWith('.tmp')));
   });
   await test('import retains reviewed options without applying client files and rejects malformed option types', () => {

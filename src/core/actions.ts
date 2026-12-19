@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { codexBackupRecoveryRevision } from './agents/codexBackupRecovery.js';
 import { applyContextDefaults, isChatgptTextModel, isValidContextWindow } from './modelContext.js';
-import { readText, atomicWrite, digest, expectedPlanFiles, planned, restorePlanSnapshot, type PlannedFile } from './agents/configFiles.js';
+import { readText, atomicWrite, digest, planned, restorePlanSnapshot, type PlannedFile } from './agents/configFiles.js';
 import { runPermissionAction } from './agents/permissions.js';
 import { getCoexistCatalog } from './gateway/coexist.js';
 import { buildGatewayModelCatalog, isDiscoverableChatModel } from './agents/modelCatalog.js';
@@ -107,15 +107,25 @@ function rollbackClientFiles(files: ClientFileSnapshot[], expected: Map<string, 
   }
   return failed;
 }
-function clientStateFailure(files: ClientFileSnapshot[], expected: Map<string, ClientFileExpected>, backup?: string, reason = '无法保存客户端连接状态', preserveClientConfig = false) {
-  if (preserveClientConfig) {
-    detectReset();
-    return { ok: false, configApplied: true, partialConfig: false, pendingReapply: true, ...(backup ? { backup } : {}),
-      message: `客户端配置已写入，但云桥连接记录未能保存；已保留配置，不会自动还原。可手动检查并恢复首次接入前的备份：${backup || '客户端备份目录'}` };
-  }
+function clientStateFailure(backup?: string) {
+  detectReset();
+  return { ok: false, configApplied: true, partialConfig: false, pendingReapply: true, ...(backup ? { backup } : {}),
+    message: `云桥连接记录未能保存；客户端配置已写入并保留，不会自动还原。可手动检查并恢复首次接入前的备份：${backup || '客户端备份目录'}` };
+}
+function clientPrewriteFailure(files: ClientFileSnapshot[], expected: Map<string, ClientFileExpected>, backup: string | undefined, reason: string) {
   const failed = rollbackClientFiles(files, expected);
   detectReset();
-  return { ok: false, ...(backup ? { backup } : {}), message: `${reason}；${failed.length ? `部分配置无法自动回滚或已被其他程序修改，请手动检查：${failed.join('、')}` : '已恢复本次操作前的客户端配置'}${backup ? `；首次接入前备份保留：${backup}` : ''}` };
+  return { ok: false, ...(backup ? { backup } : {}), message: `${reason}；${failed.length ? `部分目录文件无法安全清理或已被其他程序修改，请手动检查：${failed.join('、')}` : '已清理本次未应用的目录变更'}${backup ? `；首次接入前备份保留：${backup}` : ''}` };
+}
+/** Remove or restore a managed model catalog only when the client config is confirmed unchanged. */
+function cleanupUnappliedCatalog(plan: PlannedFile): string[] {
+  const file: ClientFileSnapshot = { path: plan.path, existed: plan.existed, content: plan.before };
+  const expected = new Map([[plan.path, { existed: true, hash: digest(plan.after) }]]);
+  return rollbackClientFiles([file], expected);
+}
+function compareClientFilePath(file: string): string {
+  try { return path.resolve(fs.realpathSync.native(file)); }
+  catch { return path.resolve(file); }
 }
 
 const settingsQueues = new WeakMap<AuroraStore, Promise<unknown>>();
@@ -771,7 +781,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
         const files = codexPlan(context);
         if (planRevision(files) !== clientRevision) return { ok: false, message: '配置在检查历史期间已变化，请重新预览' };
         if (catalogPlan) files.push(catalogPlan);
-        const result = await applyClientHistory(deps, {
+        let result = await applyClientHistory(deps, {
           prepared: history, files,
           revalidate: () => {
             if (recoveryOffer && !recoveryStillCurrent()) throw new Error('恢复点在预览后已变化，请重新预览');
@@ -795,6 +805,20 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
             modelMap: context.modelMap, mode: context.mode, authMode, permissionMode: context.permissionMode, skipOnboarding: context.skipOnboarding,
             configPath: result.path, backupPath: result.backup })),
         });
+        if (!result.ok && catalogPlan) {
+          const appliedFiles = Array.isArray(result.appliedFiles) ? result.appliedFiles : undefined;
+          const appliedClientFiles = appliedFiles?.filter(file => compareClientFilePath(file) !== compareClientFilePath(catalogPlan!.path));
+          const clientConfigApplied = result.configApplied === true && (appliedFiles === undefined
+            || appliedClientFiles!.length > 0 || (result.pendingReapply === true && appliedFiles.length === 0));
+          if (clientConfigApplied) result.message += ` 配套模型目录已保留：${catalogPlan.path}。`;
+          else {
+            const failed = cleanupUnappliedCatalog(catalogPlan);
+            const reason = result.message.split(' 客户端配置可能已部分写入')[0];
+            result = { ...result, configApplied: false, partialConfig: false, pendingReapply: false,
+              appliedFiles: appliedClientFiles || [], rolledBack: failed.length === 0, recoveryRequired: false,
+              message: `${reason} 客户端配置尚未写入。${failed.length ? `配套目录未能安全清理，请手动检查：${failed.join('、')}。` : '本次临时模型目录已清理。'}` };
+          }
+        }
         if (result.ok && recoveryOffer) backupRecoveryOffers.delete(recoveryToken);
         if (!result.ok && result.canRebaseConfigBackup === true && 'rolledBack' in result && result.rolledBack && !result.recoveryRequired
           && !recoveryOffer && prior?.backupPath && context.previousBackup && typeof payload.revision === 'string') {
@@ -809,29 +833,27 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
         if (result.ok && offlineReminder) result.message += ' ' + offlineReminder;
         return result;
       }
-      let clientBefore: ClientFileSnapshot[], catalogBefore: ClientFileSnapshot[];
+      let catalogBefore: ClientFileSnapshot[];
       try {
         const allowedPaths = new Set(adapter.configPaths().map(file => path.resolve(file)));
         const plannedPaths = preview.files.map(file => file.path);
         if (plannedPaths.some(file => !allowedPaths.has(path.resolve(file)))) throw new Error('客户端预览包含未知配置位置');
-        clientBefore = snapshotClientFiles(plannedPaths);
         catalogBefore = coexist ? snapshotClientFiles([catalogFile]) : [];
       } catch { return { ok: false, message: '无法安全读取本次操作前的配置，未应用连接。请检查客户端配置与云桥数据目录权限。' }; }
       const catalogExpected = coexist ? new Map([[catalogFile, { existed: true, hash: digest(JSON.stringify(coexist.nativeCatalog, null, 2)) }]]) : new Map<string, ClientFileExpected>();
       if (coexist) {
         try { store.writeExtra('codex-model-catalog.json', coexist.nativeCatalog); }
-        catch { return clientStateFailure(catalogBefore, catalogExpected, prior?.backupPath, '无法保存共存模型目录'); }
+        catch { return clientPrewriteFailure(catalogBefore, catalogExpected, prior?.backupPath, '无法保存共存模型目录'); }
       }
       const result = adapter.connect(context);
       if (coexist && !result.ok) {
+        if (result.configApplied === true) return { ...result, message: `${result.message} 配套模型目录已保留：${catalogFile}。` };
         const failed = rollbackClientFiles(catalogBefore, catalogExpected);
         if (failed.length) return { ...result, message: `${result.message}；模型目录无法自动回滚或已被其他程序修改，请手动检查：${failed.join('、')}` };
       }
       if (result.ok) {
         const ids = sharedCodex ? (['codex-cli', 'chatgpt-desktop', 'codex-desktop'] as const) : [adapter.id];
-        let expected = new Map(catalogExpected);
         try {
-          expected = new Map([...expectedPlanFiles(sharedCodex ? 'codex-cli' : adapter.id, result.backup, clientBefore), ...catalogExpected]);
           // Old Claude Desktop conversations store role aliases. Reapplying the same provider
           // should preserve their routing even when the new menu default changes.
           const oldDesktop = adapter.id === 'claude-desktop' && prior?.providerId === provider.id ? prior : undefined;
@@ -841,7 +863,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
             haiku: oldDesktop.modelMap?.haiku || oldDesktop.model,
           } : undefined);
           store.saveAgents(ids.map(id => ({ id, connected: true, pendingReapply: false, providerId: provider.id, model: context.model, modelMap, mode: context.mode, authMode, permissionMode: context.permissionMode, skipOnboarding: context.skipOnboarding, configPath: result.path, backupPath: result.backup })));
-        } catch { return clientStateFailure([...clientBefore, ...catalogBefore], expected, result.backup, '无法保存客户端连接状态', true); }
+        } catch { return clientStateFailure(result.backup); }
         if (offlineReminder) result.message += ' ' + offlineReminder;
       }
       return result;
@@ -874,16 +896,11 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
             });
         } catch { return { ok: false, message: '无法安全核验原配置和历史备份，当前连接保持不变。请检查备份目录与客户端配置。' }; }
       }
-      let before: ClientFileSnapshot[], expected: Map<string, ClientFileExpected>;
-      try {
-        before = snapshotClientFiles(adapter.restorePaths?.(current.backupPath) ?? adapter.configPaths());
-        expected = expectedPlanFiles(adapter.id === 'chatgpt-desktop' ? 'codex-cli' : adapter.id, current.backupPath, before, true);
-      } catch { return { ok: false, message: '无法安全读取当前配置或原始备份，未断开连接。请检查客户端配置与备份目录权限。' }; }
       const result = adapter.disconnect(current?.backupPath);
       if (result.ok) {
         const ids = adapter.id === 'codex-cli' || adapter.id === 'chatgpt-desktop' ? (['codex-cli', 'chatgpt-desktop', 'codex-desktop'] as const) : [adapter.id];
         try { store.saveAgents(ids.map(id => ({ id, connected: false, pendingReapply: false, backupPath: undefined }))); }
-        catch { return clientStateFailure(before, expected, current.backupPath, '无法保存客户端连接状态', true); }
+        catch { return clientStateFailure(current.backupPath); }
       }
       return result;
     }

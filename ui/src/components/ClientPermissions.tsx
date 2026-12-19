@@ -61,7 +61,7 @@ export default function ClientPermissions({ agent, onRestored, onActiveChange }:
       {preview && <Btn variant="primary" disabled={!!busy} onClick={() => { void restore(); }}>{busy === 'restore' ? '正在恢复…' : '确认恢复原执行权限'}</Btn>}
     </>}>
       {busy === 'preview' && <p role="status">正在核验原始备份与当前权限…</p>}
-      {error && <div className="notice warning" role="alert">{error}{appliedFailure?.configApplied === true && <div className="config-preview"><p><b>权限配置已经写入，云桥没有自动恢复。</b>请退出客户端检查当前配置，需要撤销时按备份清单手动处理。</p>{typeof appliedFailure.backup === 'string' && <p className="mono muted">{appliedFailure.backup}</p>}</div>}</div>}
+      {error && <div className="notice warning" role="alert">{error}{appliedFailure?.configApplied === true && <div className="config-preview"><p><b>{appliedFailure.partialConfig ? '权限配置可能只写入了一部分，云桥没有自动恢复。' : '权限配置已经写入，但连接记录未完成保存。'}</b>请退出客户端检查当前配置，需要恢复时按备份清单手动处理。</p>{Array.isArray(appliedFailure.appliedFiles) && appliedFailure.appliedFiles.map((file: string, index: number) => <p className="mono muted" key={`${file}-${index}`}>{file}</p>)}{typeof appliedFailure.failedFile === 'string' && <p>写入失败路径 <span className="mono muted">{appliedFailure.failedFile}</span></p>}{typeof appliedFailure.backup === 'string' && <p className="mono muted">{appliedFailure.backup}</p>}</div>}</div>}
       {message && <div className="notice" role="status">{message}</div>}
       {preview && <>
         <p>{preview.message}</p>

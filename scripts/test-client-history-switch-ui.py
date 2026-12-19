@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = """() => {
  window.generation=0;
  window.resetFixture=(agentId='chatgpt-desktop')=>{
-   window.generation++;window.calls=[];window.pending=[];window.holdApply=false;window.applyFailure=null;window.previewFailure=null;window.previewWarnings=[];window.reloadFailure=false;window.reloadCount=0;
+   window.generation++;window.calls=[];window.pending=[];window.holdApply=false;window.applyFailure=null;window.restoreFailure=null;window.previewFailure=null;window.previewWarnings=[];window.reloadFailure=false;window.reloadCount=0;
    window.historyPlan={status:'pending',total:12,repairable:8,unchanged:4,blocked:0,preserved:0,skipped:0,skippedReasons:[],filesToBackUp:12,indexDatabasesToBackUp:2,blockedReasons:[],backupRequired:true,requiresClientExit:true,message:'配置保存后尝试处理历史。',warnings:[]};
    window.historyResult={status:'completed',backedUp:12,indexBackedUp:2,preserved:0,skipped:0,skippedReasons:[],repaired:8,unchanged:4,backupId:'fixture-backup',backupPath:'C:/Fixture/history-backup',message:'历史备份和迁移均已完成。'};
    const claude=agentId==='claude-code';const cli=agentId!=='chatgpt-desktop';
@@ -26,6 +26,7 @@ FIXTURE = """() => {
      if(window.holdApply)await new Promise(resolve=>window.pending.push(resolve));
      return window.applyFailure?structuredClone(window.applyFailure):{ok:true,message:'配置已保存，重启客户端后生效',path:'C:/Fixture/.codex/config.toml',...(window.historyResult?{history:structuredClone(window.historyResult)}:{})};
    }
+   if(action==='agent.disconnect')return window.restoreFailure?structuredClone(window.restoreFailure):{ok:true,message:'原配置已恢复'};
    if(action==='agent.lifecycle')return {ok:true,agentId:payload.agentId,kind:'desktop',installed:true,supported:true};
    if(action==='agent.restart')return {ok:true,agentId:payload.agentId,kind:'desktop',operation:'restarted',message:'隔离客户端已重新启动'};
    throw Error('Unexpected isolated RPC '+action);
@@ -187,18 +188,28 @@ window.renderAgents();"""
                 assert count('agent.connect') == 1 and count('agent.restart') == 0
             passed('Deferred or failed history stays separate from successful configuration and cannot turn partial counters into claims of complete backup')
 
-            dialog = open_preview(setup="window.applyFailure={ok:false,configApplied:true,pendingReapply:true,backup:'C:/Fixture/agent-backups/connect-1.json',appliedFiles:['C:/Fixture/.codex/config.toml'],message:'The connection record could not be saved'}")
+            dialog = open_preview(setup="window.applyFailure={ok:false,configApplied:true,partialConfig:false,pendingReapply:true,backup:'C:/Fixture/agent-backups/connect-1.json',appliedFiles:['C:/Fixture/.codex/config.toml'],message:'The connection record could not be saved'}")
             dialog.locator('.foot button').last.click()
             failure_notice = dialog.get_by_role('alert')
             expect(failure_notice).to_be_visible()
-            expect(failure_notice).to_contain_text('\u90e8\u5206\u5199\u5165')
-            expect(failure_notice).to_contain_text('\u6ca1\u6709\u81ea\u52a8\u6062\u590d')
+            expect(failure_notice).to_contain_text('客户端配置已经写入')
+            expect(failure_notice).to_contain_text('不会自动回滚')
             expect(failure_notice).to_contain_text('C:/Fixture/.codex/config.toml')
             failure_notice.locator('.config-preview details').nth(1).locator('summary').click()
             expect(failure_notice).to_contain_text('C:/Fixture/agent-backups/connect-1.json')
             expect(dialog.locator('.connection-success')).to_have_count(0)
             assert count('agent.connect') == 1 and count('agent.disconnect') == 0
-            passed('A partial committed write stays visible without automatic restoration, showing applied files and the original backup location')
+            passed('A completed write stays visible without automatic restoration when saving the connection state fails')
+
+            dialog = open_preview(setup="window.applyFailure={ok:false,configApplied:true,partialConfig:true,backup:'C:/Fixture/agent-backups/partial.json',appliedFiles:['C:/Fixture/.codex/config.toml'],failedFile:'C:/Fixture/.codex/auth.json',message:'A later configuration file could not be written'}")
+            dialog.locator('.foot button').last.click()
+            failure_notice = dialog.get_by_role('alert')
+            expect(failure_notice).to_contain_text('客户端配置可能已部分写入')
+            expect(failure_notice).to_contain_text('C:/Fixture/.codex/config.toml')
+            expect(failure_notice).to_contain_text('C:/Fixture/.codex/auth.json')
+            expect(failure_notice).to_contain_text('C:/Fixture/agent-backups/partial.json')
+            assert count('agent.connect') == 1
+            passed('A multi-file write failure identifies the applied and failed paths while leaving recovery to the user')
 
             dialog = open_preview()
             page.evaluate("window.applyFailure={ok:false,message:'客户端配置写入失败，请检查配置目录权限。'}")
@@ -282,7 +293,20 @@ window.renderAgents();"""
             dialog = open_preview(agent='claude-code')
             expect(dialog.get_by_role('button', name='保存配置', exact=True)).to_be_enabled()
             expect(dialog.locator('details[aria-label="历史会话辅助处理"]')).to_have_count(0)
+            dialog.get_by_role('button', name='取消', exact=True).click()
             passed('Empty history and other clients use the same clear Save Configuration action without Codex history prerequisites')
+
+            page.evaluate("window.state.agents['claude-code']={connected:true,backupPath:'C:/Fixture/agent-backups/connect.json'};window.restoreFailure={ok:false,configApplied:true,partialConfig:true,backup:'C:/Fixture/agent-backups/connect.json',appliedFiles:['C:/Fixture/.claude/settings.json'],failedFile:'C:/Fixture/.claude/.claude.json',message:'原配置已有部分恢复'};window.renderAgents()")
+            page.get_by_role('button', name='恢复', exact=True).click()
+            restore_dialog = page.get_by_role('dialog', name='恢复 Claude Code 的原配置', exact=True)
+            restore_dialog.get_by_role('button', name='恢复原配置', exact=True).click()
+            restore_notice = restore_dialog.get_by_role('alert')
+            expect(restore_notice).to_contain_text('原配置只完成了部分恢复')
+            expect(restore_notice).to_contain_text('C:/Fixture/.claude/settings.json')
+            expect(restore_notice).to_contain_text('C:/Fixture/.claude/.claude.json')
+            expect(restore_notice).to_contain_text('C:/Fixture/agent-backups/connect.json')
+            assert count('agent.disconnect') == 1
+            passed('A partial original-config restore stays visible with applied paths, the failed path and the backup manifest')
 
             assert not errors, errors
             assert not network, network

@@ -18,7 +18,7 @@ import { updateGeminiSettings } from './geminiSettings.js';
 import { claudeDesktopModels, isClaudeDesktopModel } from './claudeDesktopModels.js';
 import { discoverHistoryProviderIds, detachManagedHistoryProviders, withHistoryProviderAliases, clearManagedHistoryTarget } from './historyProviders.js';
 import { isGatewayCatalogPath, readManagedGatewayModelCatalog } from './catalogStorage.js';
-import { applyPlan, restorePlan, backupPlanFiles, checkPlannedConfigSize, jsonObject, plannedJson, snapshotConfigText, patchToml, patchEnv, redactConfig, digest, PartialConfigApplyError, type PlannedFile } from './configFiles.js';
+import { applyPlan, restorePlan, backupPlanFiles, checkPlannedConfigSize, jsonObject, plannedJson, snapshotConfigText, patchToml, patchEnv, redactConfig, digest, PartialConfigApplyError, PartialConfigRestoreError, type PlannedFile } from './configFiles.js';
 
 export interface ConnectContext {
   provider: Provider;
@@ -41,7 +41,7 @@ export interface ConnectContext {
   /** Trusted main-process preview snapshot, never copied from renderer fields. */
   historyProviderIds?: readonly string[];
 }
-export interface ConnectResult { ok: boolean; path?: string; backup?: string; message: string; restartRequired?: boolean; extraFiles?: string[]; canRebaseConfigBackup?: boolean }
+export interface ConnectResult { ok: boolean; path?: string; backup?: string; message: string; restartRequired?: boolean; extraFiles?: string[]; canRebaseConfigBackup?: boolean; configApplied?: boolean; partialConfig?: boolean; pendingReapply?: boolean; appliedFiles?: string[]; failedFile?: string }
 export interface ConnectPreview { ok: boolean; message: string; files: PlannedFile[]; warnings: string[]; requiresRestart: boolean; revision?: string; manual?: { baseUrl: string; apiKey: string; model: string } }
 export interface AgentDetection { installed: boolean; configured: boolean; command?: string; configPath?: string; version?: string; productName?: string; supportsCodexConfig?: boolean; evidence?: string[]; detectionError?: string; detecting?: boolean; desktopDetails?: CodingDesktopDetection }
 export interface AgentAdapter {
@@ -191,7 +191,11 @@ function makeAdapter(spec: AdapterSpec): AgentAdapter {
     disconnect(backup) {
       if (spec.support !== 'automatic') return { ok: false, message: '此客户端没有由云桥写入的配置' };
       try { restorePlan(this.id.startsWith('codex-') || this.id === 'chatgpt-desktop' ? 'codex-cli' : this.id, backup, this.restorePaths?.(backup) ?? this.configPaths()); detectReset(); return { ok: true, message: `已恢复首次接入前的 ${spec.name} 配置，请重新启动客户端。`, restartRequired: true }; }
-      catch (error) { return { ok: false, message: String((error as Error).message) }; }
+      catch (error) {
+        if (error instanceof PartialConfigRestoreError) return { ok: false, configApplied: true, partialConfig: error.partialConfig,
+          backup: error.backup, appliedFiles: error.appliedFiles, failedFile: error.failedFile, message: error.message };
+        return { ok: false, message: String((error as Error).message) };
+      }
     },
   };
   if (spec.support === 'automatic') adapter.matchesConfiguration = ctx => {

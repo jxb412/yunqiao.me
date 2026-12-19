@@ -25,6 +25,7 @@ try {
   await build({ stdin: { contents: [
     "export * from './src/core/actions.ts';", "export * from './src/core/store/index.ts';",
     "export * from './src/core/agents/modelCatalog.ts';", "export * from './src/core/extensions/models.ts';",
+    "export * from './src/core/agents/adapters.ts';",
   ].join('\n'), resolveDir: workspace, loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const api = createRequire(import.meta.url)(bundle);
   function fixture(name, configText = 'model_reasoning_effort = "xhigh"\nmodel_context_window = 123\nmodel_auto_compact_token_limit = 100\n', options = {}) {
@@ -78,13 +79,6 @@ try {
     assert.equal((await f.call('agent.connect', { ...recovery, revision: reviewed.revision })).ok, false);
     assert.equal(f.store.listAgents()['codex-cli'].backupPath, initial.backup);
     write(f.config, edited);
-    const saveStates = f.store.saveAgentsIfUnchanged;
-    f.store.saveAgentsIfUnchanged = () => { throw new Error('fixture-state-failure'); };
-    try {
-      const failed = await f.call('agent.connect', { ...recovery, revision: reviewed.revision });
-      assert.equal(failed.ok, false); assert.equal(f.store.listAgents()['codex-cli'].backupPath, initial.backup);
-      assert.equal(read(f.config), edited);
-    } finally { f.store.saveAgentsIfUnchanged = saveStates; }
     const saved = await f.call('agent.connect', { ...recovery, revision: reviewed.revision });
     assert(saved.ok, saved.message); assert.notEqual(saved.backup, initial.backup);
     assert.equal(read(json(saved.backup).files[0].backup), edited);
@@ -244,17 +238,54 @@ try {
       assert.equal(fs.existsSync(f.catalog) ? read(f.catalog) : null, beforeCatalog);
     }
   });
-  await check('配置写入失败和连接状态保存失败均回滚目录与配置', async () => {
+  await check('配置未写入时清理临时目录，状态保存失败时保留已写配置和目录', async () => {
     for (const kind of ['write', 'state']) {
       const f = fixture('failure-' + kind), originalWrite = fs.writeFileSync;
       write(f.catalog, '{"models":[],"prior":true}\n'); const before = read(f.catalog);
       if (kind === 'state') f.store.saveAgentsIfUnchanged = () => { throw new Error('fixture-state-failure'); };
       else fs.writeFileSync = function(file, ...args) { if (String(file).startsWith(f.config + '.aurora-')) throw Object.assign(new Error('fixture-write-failure'), { code: 'EACCES' }); return originalWrite.call(this, file, ...args); };
       let result; try { result = await f.connect(); } finally { fs.writeFileSync = originalWrite; }
-      assert.equal(result.ok, false); assert.equal(read(f.config), f.configText); assert.equal(read(f.catalog), before);
-      assert(!fs.existsSync(path.join(f.store.dir, 'codex-api-model-catalog-2.json')));
-      assert(!f.store.listAgents()['codex-cli']?.connected); noSecrets(result);
+      assert.equal(result.ok, false); noSecrets(result);
+      if (kind === 'write') {
+        assert.equal(read(f.config), f.configText); assert.equal(read(f.catalog), before);
+        assert(!fs.existsSync(path.join(f.store.dir, 'codex-api-model-catalog-2.json')));
+        assert(!f.store.listAgents()['codex-cli']?.connected);
+      } else {
+        assert.equal(result.configApplied, true); assert.equal(result.pendingReapply, true);
+        const config = parse(read(f.config)); assert.equal(config.model_catalog_json, f.catalog);
+        assert(fs.existsSync(f.catalog)); assert(json(f.catalog).models.length > 0);
+        assert(read(f.catalog) !== before); assert(!f.store.listAgents()['codex-cli']?.connected);
+      }
     }
+  });
+  await check('历史协调中客户端配置未写入时清理目录并允许下一次配置重试', async () => {
+    const f = fixture('history-client-write-failure'), preview = await f.call('agent.preview'); assert(preview.ok, preview.message);
+    const adapter = api.getAdapter('codex-cli'), originalConnect = adapter.connect;
+    adapter.connect = () => ({ ok: false, message: '模拟客户端配置写入前失败' });
+    let result;
+    try { result = await f.call('agent.connect', { revision: preview.revision }); }
+    finally { adapter.connect = originalConnect; }
+    assert.equal(result.ok, false); assert.equal(result.configApplied, false); assert.equal(result.pendingReapply, false);
+    assert.equal(read(f.config), f.configText); assert(!fs.existsSync(f.catalogDefault));
+    assert(!fs.readdirSync(f.store.dir).some(name => /^codex-api-model-catalog(?:-\d+)?\.json$/.test(name)));
+    assert(!f.store.listAgents()['codex-cli']?.connected);
+    const retry = await f.connect(); assert(retry.ok, retry.message); assert.equal(parse(read(f.config)).model_catalog_json, f.catalog);
+  });
+  await check('配置已写入时保留仍被客户端引用的配套模型目录', async () => {
+    const f = fixture('partial-client-config'), preview = await f.call('agent.preview'); assert(preview.ok, preview.message);
+    const adapter = api.getAdapter('codex-cli'), originalConnect = adapter.connect;
+    adapter.connect = function(context) {
+      const applied = originalConnect.call(this, context); assert(applied.ok, applied.message);
+      return { ...applied, ok: false, configApplied: true, partialConfig: true, appliedFiles: [applied.path], failedFile: applied.path,
+        message: '模拟配置部分写入，保留客户端现场。' };
+    };
+    let result;
+    try { result = await f.call('agent.connect', { revision: preview.revision }); }
+    finally { adapter.connect = originalConnect; }
+    assert.equal(result.ok, false); assert.equal(result.configApplied, true); assert.equal(result.partialConfig, true);
+    const config = parse(read(f.config)); assert.equal(config.model_catalog_json, f.catalog);
+    assert(fs.existsSync(f.catalog)); assert(json(f.catalog).models.length > 0);
+    assert(result.message.includes(f.catalog)); assert(!f.store.listAgents()['codex-cli']?.connected); noSecrets(result);
   });
   await check('数据目录经系统别名访问时，失败回滚仍识别规范化模型目录', async () => {
     for (const kind of ['write', 'state']) {
@@ -277,9 +308,14 @@ try {
         result = await api.runAction(deps, 'agent.connect', { ...payload, revision: preview.revision });
       } finally { fs.writeFileSync = originalWrite; }
       assert.equal(result.ok, false); assert.equal(result.recoveryRequired, false);
-      assert.equal(read(f.config), f.configText); assert.equal(read(reserved), original);
-      assert(!fs.existsSync(path.join(physical, 'codex-api-model-catalog-2.json')));
-      assert(!store.listAgents()['codex-cli']?.connected);
+      assert.equal(read(reserved), original); assert(!store.listAgents()['codex-cli']?.connected);
+      const generated = path.join(physical, 'codex-api-model-catalog-2.json');
+      if (kind === 'write') {
+        assert.equal(read(f.config), f.configText); assert(!fs.existsSync(generated));
+      } else {
+        assert.equal(result.configApplied, true); assert.equal(parse(read(f.config)).model_catalog_json, path.join(alias, 'codex-api-model-catalog-2.json'));
+        assert(fs.existsSync(generated)); assert(json(generated).models.length > 0);
+      }
       fs.unlinkSync(alias);
     }
   });

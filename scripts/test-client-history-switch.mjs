@@ -146,7 +146,17 @@ try {
     const f = make({ noHistory: true, running: () => ['private-running-client'] });
     write(path.join(f.home, '.aurora-history-repair', 'repair.lock'), json({ pid: process.pid, nonce: 'unrelated-history-writer', at: new Date().toISOString() }));
     const child = spawnSync(process.execPath, [import.meta.filename, '--crash-worker', bundle, f.root, 'configuration-commit'], { windowsHide: true, timeout: 10000, encoding: 'utf8' }); assert.equal(child.status, 74, child.stderr);
-    assert.equal(read(f.config), afterConfig); const recovered = await api.recoverClientHistorySwitches({ ...f.recovery, configurationOnly: true }); assert(recovered.ok, recovered.message); assert.equal(recovered.recovered, 1); f.original(); assert(!f.events.includes('history-restore')); assert.equal(decode(path.join(f.home, '.aurora-history-repair', 'repair.lock')).nonce, 'unrelated-history-writer');
+    assert.equal(read(f.config), afterConfig); const recovered = await api.recoverClientHistorySwitches({ ...f.recovery, configurationOnly: true }); assert(recovered.ok, recovered.message); assert.equal(recovered.recovered, 1);
+    const recoveredState = { ...afterState, backupPath: 'private-generated-backup' };
+    assert.equal(read(f.catalog), '{"model":"new"}'); assert.deepEqual(decode(f.stateFile), recoveredState);
+    const journalRoot = path.join(f.dataDir, 'client-configuration-switches'), contextDir = path.join(journalRoot, fs.readdirSync(journalRoot)[0]);
+    const journalPath = path.join(contextDir, fs.readdirSync(contextDir).find(name => name.endsWith('.json')));
+    assert.equal(decode(journalPath).status, 'manual-recovery'); assert(!f.events.includes('history-restore')); assert.equal(decode(path.join(f.home, '.aurora-history-repair', 'repair.lock')).nonce, 'unrelated-history-writer');
+    const nextConfig = afterConfig.replace('"new"', '"next"');
+    const next = await api.runClientHistorySwitch({ ...f.options, configurationOnly: true, historyRevision: 'retry-after-crash',
+      snapshot: { files: [{ path: f.config, before: afterConfig, after: nextConfig, existed: true }], stateBefore: recoveredState, stateAfter: recoveredState },
+      revalidate: async () => {}, commit: async () => { write(f.config, nextConfig); return { ok: true }; } });
+    assert.equal(next.ok, true, next.message); assert.equal(read(f.config), nextConfig);
   });
   await check('Configuration-only commit reports the safe reason and the actual recovery outcome', async () => {
     const f = make({ noHistory: true });
@@ -154,18 +164,31 @@ try {
       commit: async () => ({ ok: false, message: '配置在上次接入后有外部修改，请先处理冲突：private-test-path', canRebaseConfigBackup: true }) };
     const result = await api.runClientHistorySwitch(options);
     assert.equal(result.rolledBack, true); assert.equal(result.canRebaseConfigBackup, true);
-    assert.match(result.message, /上次接入后修改了配置/); assert.match(result.message, /已撤回/);
+    assert.match(result.message, /上次接入后修改了配置/); assert.match(result.message, /未自动恢复/);
     assert.doesNotMatch(result.message, /private-test-path|正在恢复|历史/); f.original();
     const broken = await api.runClientHistorySwitch({ ...options, rollbackConfig: async () => ({ ok: false }) });
-    assert.equal(broken.recoveryRequired, true); assert.equal(broken.canRebaseConfigBackup, undefined);
-    assert.match(broken.message, /自动恢复尚未完成/); assert.doesNotMatch(broken.message, /private-test-path|已撤回/);
+    assert.equal(broken.recoveryRequired, false); assert.equal(broken.canRebaseConfigBackup, true);
+    assert.equal(broken.rolledBack, true); assert(!f.events.includes('config-rollback'));
   });
   await check('Unknown adapter errors stay private and never offer a backup reset', async () => {
     const f = make({ noHistory: true });
     const result = await api.runClientHistorySwitch({ ...f.options, configurationOnly: true,
       commit: async () => ({ ok: false, message: 'invalid TOML: fixture-private-token' }) });
     assert.equal(result.canRebaseConfigBackup, undefined); assert.equal(result.rolledBack, true);
-    assert.doesNotMatch(result.message, /fixture-private-token/); assert.match(result.message, /已撤回/);
+    assert.doesNotMatch(result.message, /fixture-private-token/); assert.match(result.message, /未自动恢复/);
+  });
+  await check('Configuration-only partial commit and thrown write retain files and expose recovery paths', async () => {
+    const f = make({ noHistory: true });
+    const partial = await api.runClientHistorySwitch({ ...f.options, configurationOnly: true,
+      snapshot: { ...f.options.snapshot, files: [f.options.snapshot.files[0], { ...f.options.snapshot.files[1], after: '{"model":"new"}' }] },
+      commit: async () => ({ ok: false, configApplied: true, partialConfig: true, backup: 'fixture-backup-manifest', appliedFiles: [f.config], failedFile: f.catalog, message: 'partial write' }) });
+    assert.equal(partial.configApplied, true); assert.equal(partial.partialConfig, true); assert.deepEqual(partial.appliedFiles, [f.config]);
+    assert.equal(partial.failedFile, f.catalog); assert.equal(partial.backup, 'fixture-backup-manifest'); assert.equal(read(f.config), beforeConfig); assert.equal(read(f.catalog), '{"model":"old"}');
+    const g = make({ noHistory: true }), thrown = await api.runClientHistorySwitch({ ...g.options, configurationOnly: true,
+      commit: async () => { write(g.config, afterConfig); const error = new Error('private write detail'); error.backup = 'fixture-thrown-backup'; error.failedFile = g.catalog; throw error; } });
+    assert.equal(thrown.configApplied, true); assert.deepEqual(thrown.appliedFiles, [g.config]); assert.equal(thrown.backup, 'fixture-thrown-backup');
+    assert.equal(thrown.failedFile, g.catalog); assert.equal(read(g.config), afterConfig); assert.equal(read(g.catalog), '{"model":"old"}');
+    assert(!g.events.includes('config-rollback')); clean(thrown);
   });
   await check('Commit failure restores history before config and never exposes secrets from callbacks or snapshots', async () => {
     const f = make({ failCommit: true }), result = await api.runClientHistorySwitch(f.options);

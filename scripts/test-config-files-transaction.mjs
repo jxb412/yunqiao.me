@@ -345,18 +345,20 @@ try {
     assert.equal(read(f.paths[0]), 'second-0'); assert.equal(read(f.paths[1]), f.installed[1]); assertOriginals(f);
     assert.equal(typeof error.backup, 'string'); assert(error.message.includes('不会自动恢复'));
   });
-  check('Restore failure reinstalls all previously restored/deleted files and keeps original backups', () => {
+  check('Restore failure preserves earlier restored files and keeps original backups for manual recovery', () => {
     const f = installedFixture(3, [1]);
     const error = fault(() => api.restorePlan('fixture-client', f.backup, f.paths), (_from, to, rename) => { if (to === f.paths[2]) throw Error(injectedSecret); return rename(); });
-    f.paths.forEach((file, i) => assert.equal(read(file), f.installed[i])); assertOriginals(f, [1]); assert(error.message.includes('已撤回'));
+    assert.equal(read(f.paths[0]), f.original[0]); assert.equal(fs.existsSync(f.paths[1]), false); assert.equal(read(f.paths[2]), f.installed[2]);
+    assert.deepEqual(error.appliedFiles, [f.paths[0], f.paths[1]]); assert.equal(error.failedFile, f.paths[2]); assert.equal(error.backup, f.backup);
+    assert.match(error.message, /不会自动撤回/); assertOriginals(f, [1]);
   });
-  check('Restore rollback preserves an external replacement of an already restored file and reports its path', () => {
+  check('Restore failure preserves an external replacement of an already restored file and reports its path', () => {
     const f = installedFixture();
     const error = fault(() => api.restorePlan('fixture-client', f.backup, f.paths), (_from, to, rename) => {
       if (to === f.paths[1]) throw Error(injectedSecret);
       const result = rename(); if (to === f.paths[0] && read(to) === f.original[0]) write(to, external); return result;
     });
-    assert.equal(read(f.paths[0]), external); assert.equal(read(f.paths[1]), f.installed[1]); assert(error.message.includes(f.paths[0])); assertOriginals(f);
+    assert.equal(read(f.paths[0]), external); assert.equal(read(f.paths[1]), f.installed[1]); assert(error.message.includes(f.paths[0])); assert.deepEqual(error.appliedFiles, [f.paths[0]]); assertOriginals(f);
   });
   check('Restore rechecks the next installed file before replacing it', () => {
     const f = installedFixture(); let secondWrites = 0;
@@ -364,16 +366,15 @@ try {
       if (to === f.paths[1]) secondWrites++;
       const result = rename(); if (to === f.paths[0] && read(to) === f.original[0]) write(f.paths[1], external); return result;
     });
-    assert.equal(secondWrites, 0); assert.equal(read(f.paths[0]), f.installed[0]); assert.equal(read(f.paths[1]), external); assert(error.message.includes('外部修改')); assert(error.message.includes(f.paths[1])); assertOriginals(f);
+    assert.equal(secondWrites, 0); assert.equal(read(f.paths[0]), f.original[0]); assert.equal(read(f.paths[1]), external); assert(error.message.includes('外部修改')); assert(error.message.includes(f.paths[1])); assert.deepEqual(error.appliedFiles, [f.paths[0]]); assertOriginals(f);
   });
-  check('Restore rollback keeps recovering earlier files after one rollback fails', () => {
-    const f = installedFixture(3); let rollingBack = false;
+  check('Restore failure does not reapply current config after earlier files were restored', () => {
+    const f = installedFixture(3);
     const error = fault(() => api.restorePlan('fixture-client', f.backup, f.paths), (_from, to, rename) => {
-      if (to === f.paths[2]) { rollingBack = true; throw Error(injectedSecret); }
-      if (rollingBack && to === f.paths[1]) throw Error(injectedSecret);
+      if (to === f.paths[2]) throw Error(injectedSecret);
       return rename();
     });
-    assert.equal(read(f.paths[0]), f.installed[0]); assert.equal(read(f.paths[1]), f.original[1]); assert.equal(read(f.paths[2]), f.installed[2]); assert(error.message.includes(f.paths[1])); assertOriginals(f);
+    assert.equal(read(f.paths[0]), f.original[0]); assert.equal(read(f.paths[1]), f.original[1]); assert.equal(read(f.paths[2]), f.installed[2]); assert(error.message.includes('不会自动撤回')); assertOriginals(f);
   });
   check('Restore preserves an external file recreated after deleting an originally absent file', () => {
     const f = installedFixture(2, [0]);
@@ -381,7 +382,7 @@ try {
       if (to === f.paths[1]) { write(f.paths[0], external); throw Error(injectedSecret); }
       return rename();
     });
-    assert.equal(read(f.paths[0]), external); assert.equal(read(f.paths[1]), f.installed[1]); assert(error.message.includes(f.paths[0])); assertOriginals(f, [0]);
+    assert.equal(read(f.paths[0]), external); assert.equal(read(f.paths[1]), f.installed[1]); assert(error.message.includes(f.paths[0])); assert.deepEqual(error.appliedFiles, [f.paths[0]]); assertOriginals(f, [0]);
   });
   check('A manifest outside the client backup directory cannot restore arbitrary paths', () => {
     const f = installedFixture(); const externalManifest = path.join(scratch, 'not-a-client-backup.json');
