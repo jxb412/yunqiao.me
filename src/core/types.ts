@@ -13,8 +13,8 @@ export type Block =
   /** Gemini Native attaches a thought signature to a function call. It must be
    * retained when a later Gemini turn is encoded, while other protocols ignore
    * the optional field. */
-  | { type: 'tool_use'; id: string; name: string; input: unknown; thoughtSignature?: string }
-  | { type: 'tool_result'; toolUseId: string; content: Block[]; isError?: boolean }
+  | { type: 'tool_use'; id: string; name: string; input: unknown; thoughtSignature?: string; responsesCustom?: true }
+  | { type: 'tool_result'; toolUseId: string; content: Block[]; isError?: boolean; responsesCustom?: true }
   | { type: 'thinking'; text: string; signature?: string }
   | { type: 'redacted_thinking'; data: string };
 
@@ -32,6 +32,8 @@ export interface ToolDef {
   parameters: Record<string, any>;
   /** The incoming Gemini declaration explicitly selected parametersJsonSchema. */
   geminiJsonSchema?: true;
+  /** OpenAI Responses custom tool format, preserved for same-protocol replay. */
+  responsesCustomFormat?: Record<string, any>;
 }
 
 export type ToolChoice =
@@ -83,7 +85,7 @@ export type StreamEvent =
   | { type: 'start'; id: string; model: string }
   | { type: 'text_delta'; index: number; text: string }
   | { type: 'thinking_delta'; index: number; text: string; signature?: string }
-  | { type: 'tool_start'; index: number; id: string; name: string; thoughtSignature?: string }
+  | { type: 'tool_start'; index: number; id: string; name: string; thoughtSignature?: string; responsesCustom?: true }
   | { type: 'tool_delta'; index: number; json: string }
   | { type: 'block_stop'; index: number }
   | { type: 'stop'; stopReason: StopReason }

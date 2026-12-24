@@ -10,6 +10,7 @@ export default function Usage({ state }: PageProps) {
   const [tab, setTab] = useState<'overview' | 'requests'>('overview');
   const [live, setLive] = useState<any[]>([]);
   const [summaryError, setSummaryError] = useState('');
+  const [recentIncomplete, setRecentIncomplete] = useState(false);
   const [liveError, setLiveError] = useState('');
   const loadSequence = useRef(0);
   const mounted = useRef(false);
@@ -25,7 +26,8 @@ export default function Usage({ state }: PageProps) {
           if (sequence === loadSequence.current) {
             setSummary(result.summary);
             setRecent(result.recent);
-            setSummaryError('');
+            setRecentIncomplete(result.summary.readIncomplete === true);
+            setSummaryError(result.summary.readWarning || '');
           }
         } catch (error: any) {
           if (sequence === loadSequence.current) setSummaryError(`昨日用量读取失败：${error.message || error}`);
@@ -35,8 +37,9 @@ export default function Usage({ state }: PageProps) {
       const [sum, requests] = await Promise.allSettled([call<UsageSummary>('usage.summary', { days: range }), call<UsageRecord[]>('usage.recent')]);
       if (!mounted.current || sequence !== loadSequence.current) return;
       if (sum.status === 'fulfilled') setSummary(sum.value);
-      if (requests.status === 'fulfilled') setRecent(requests.value);
-      setSummaryError([sum.status === 'rejected' ? `用量统计：${sum.reason?.message || '读取失败'}` : '', requests.status === 'rejected' ? `请求日志：${requests.reason?.message || '读取失败'}` : ''].filter(Boolean).join('；'));
+      if (requests.status === 'fulfilled') { setRecent(requests.value); setRecentIncomplete(false); }
+      else setRecentIncomplete(true);
+      setSummaryError([sum.status === 'rejected' ? `用量统计：${sum.reason?.message || '读取失败'}` : sum.value?.readWarning || '', requests.status === 'rejected' ? `请求日志：${requests.reason?.message || '读取失败'}` : ''].filter(Boolean).join('；'));
     })().finally(() => { if (summaryFlight.current === flight) summaryFlight.current = null; });
     summaryFlight.current = flight;
     return flight;
@@ -46,6 +49,7 @@ export default function Usage({ state }: PageProps) {
     mounted.current = true;
     setSummary(null);
     setRecent([]);
+    setRecentIncomplete(false);
     setSummaryError('');
     setLiveError('');
     void load();
@@ -61,6 +65,7 @@ export default function Usage({ state }: PageProps) {
   }, [load, range]);
 
   const maxCost = Math.max(0.01, ...(summary?.byDay ?? []).map((d) => d.cost));
+  const summaryComplete = !!summary && !summary.readIncomplete;
 
   return (
     <>
@@ -90,22 +95,22 @@ export default function Usage({ state }: PageProps) {
       )}
       <div className="grid cols-4" style={{ marginBottom: 14 }}>
         <div className="card">
-          <Stat k="已知价格估算" v={summary ? fmtCost(summary.totals.cost) : '—'} />
+          <Stat k="已知价格估算" v={summaryComplete ? fmtCost(summary.totals.cost) : '—'} />
         </div>
         <div className="card">
-          <Stat k="总 tokens" v={summary ? fmtNum(summary.totals.inputTokens + summary.totals.outputTokens) : '—'} />
+          <Stat k="总 tokens" v={summaryComplete ? fmtNum(summary!.totals.inputTokens + summary!.totals.outputTokens) : '—'} />
         </div>
         <div className="card">
-          <Stat k="调用次数" v={summary?.totals.calls ?? '—'} />
+          <Stat k="调用次数" v={summaryComplete ? summary!.totals.calls : '—'} />
         </div>
         <div className="card">
-          <Stat k="失败请求" v={summary?.totals.errors ?? '—'} />
+          <Stat k="失败请求" v={summaryComplete ? summary!.totals.errors : '—'} />
         </div>
       </div>
 
-      <div className="grid cols-4" style={{ marginBottom: 18 }}><div className="card"><Stat k="输入 Token（含缓存）" v={summary ? fmtNum(summary.totals.inputTokens) : '—'} /></div><div className="card"><Stat k="缓存读取 Token" v={summary?.totals.cacheReports ? fmtNum(summary.totals.cacheRead) : '—'} /></div><div className="card"><Stat k="缓存写入 Token" v={summary?.totals.cacheWriteReports ? fmtNum(summary.totals.cacheWrite) : '—'} /></div><div className="card"><Stat k="缓存命中率" v={summary?.totals.cacheReports ? `${((summary.totals.cacheRate || 0) * 100).toFixed(1)}%` : '—'} /></div></div><p className="hint">命中率 = 缓存读取 ÷ 输入总量，仅统计提供缓存数据的请求。上游未返回的字段显示「—」，生成中的输出估算以完成后的上游数据为准。费用按本地价格估算。</p>
+      <div className="grid cols-4" style={{ marginBottom: 18 }}><div className="card"><Stat k="输入 Token（含缓存）" v={summaryComplete ? fmtNum(summary!.totals.inputTokens) : '—'} /></div><div className="card"><Stat k="缓存读取 Token" v={summaryComplete && summary!.totals.cacheReports ? fmtNum(summary!.totals.cacheRead) : '—'} /></div><div className="card"><Stat k="缓存写入 Token" v={summaryComplete && summary!.totals.cacheWriteReports ? fmtNum(summary!.totals.cacheWrite) : '—'} /></div><div className="card"><Stat k="缓存命中率" v={summaryComplete && summary!.totals.cacheReports ? `${((summary!.totals.cacheRate || 0) * 100).toFixed(1)}%` : '—'} /></div></div><p className="hint">命中率 = 缓存读取 ÷ 输入总量，仅统计提供缓存数据的请求。上游未返回的字段显示「—」，生成中的输出估算以完成后的上游数据为准。费用按本地价格估算。</p>
 
-      {!!summary?.totals.unpricedCalls && <div className="notice">{summary.totals.unpricedCalls} 次请求价格未配置，未计入费用估算。可在模型管理中补充价格。</div>}
+      {summaryComplete && !!summary!.totals.unpricedCalls && <div className="notice">{summary!.totals.unpricedCalls} 次请求价格未配置，未计入费用估算。可在模型管理中补充价格。</div>}
       <div className="seg" style={{ marginBottom: 12 }}>
         <button className={tab === 'overview' ? 'on' : ''} onClick={() => setTab('overview')}>
           概览
@@ -122,21 +127,22 @@ export default function Usage({ state }: PageProps) {
               每日已知价格估算 <span className="sub">{range === 'yesterday' ? '本地日期 · 美元' : '美元'}</span>
             </div>
             <div className="bars">
-              {(summary?.byDay ?? []).map((d) => (
+              {(summaryComplete ? summary!.byDay : []).map((d) => (
                 <div key={d.day} className="bar" style={{ height: `${Math.max(3, (d.cost / maxCost) * 100)}%` }}>
                   <span>
                     {d.day} · {fmtCost(d.cost)} · {d.calls} 次{d.unpricedCalls ? ` · ${d.unpricedCalls} 次未计价` : ''}
                   </span>
                 </div>
               ))}
-              {!summary?.byDay?.length && <div style={{ color: 'var(--muted)', fontSize: 12 }}>暂无数据</div>}
+              {!summaryComplete && <div style={{ color: 'var(--muted)', fontSize: 12 }}>统计不完整，暂不展示汇总图表</div>}
+              {summaryComplete && !summary!.byDay.length && <div style={{ color: 'var(--muted)', fontSize: 12 }}>暂无数据</div>}
             </div>
           </div>
 
           <div className="card">
             <div className="card-title">按供应商</div>
             <div className="list">
-              {(summary?.byProvider ?? []).map((p) => (
+              {(summaryComplete ? summary!.byProvider : []).map((p) => (
                 <div key={p.id} className="list-row">
                   <div className="grow">
                     <div>{p.name ?? p.id}</div>
@@ -145,14 +151,15 @@ export default function Usage({ state }: PageProps) {
                   <span className="mono">{fmtCost(p.cost)}{p.unpricedCalls ? ` · ${p.unpricedCalls} 次未计价` : ''}</span>
                 </div>
               ))}
-              {!summary?.byProvider?.length && <div style={{ color: 'var(--muted)', fontSize: 12 }}>暂无数据</div>}
+              {!summaryComplete && <div style={{ color: 'var(--muted)', fontSize: 12 }}>统计不完整，暂不展示汇总图表</div>}
+              {summaryComplete && !summary!.byProvider.length && <div style={{ color: 'var(--muted)', fontSize: 12 }}>暂无数据</div>}
             </div>
           </div>
 
           <div className="card">
             <div className="card-title">按模型</div>
             <div className="list scroll-y" style={{ maxHeight: 320 }}>
-              {(summary?.byModel ?? []).map((m) => (
+              {(summaryComplete ? summary!.byModel : []).map((m) => (
                 <div key={m.id} className="list-row">
                   <div className="grow mono ellipsis" style={{ fontSize: 11.5 }}>
                     {m.id}
@@ -161,27 +168,29 @@ export default function Usage({ state }: PageProps) {
                   <span className="mono">{fmtCost(m.cost)}{m.unpricedCalls ? ` · ${m.unpricedCalls} 次未计价` : ''}</span>
                 </div>
               ))}
+              {!summaryComplete && <div style={{ color: 'var(--muted)', fontSize: 12 }}>统计不完整，暂不展示汇总图表</div>}
             </div>
           </div>
 
           <div className="card">
             <div className="card-title">按客户端</div>
             <div className="list">
-              {(summary?.byAgent ?? []).map((a) => (
+              {(summaryComplete ? summary!.byAgent : []).map((a) => (
                 <div key={a.id} className="list-row">
                   <div className="grow">{a.id}</div>
                   <span className="chip">{a.calls} 次</span>
                   <span className="mono">{fmtNum(a.tokens)}</span>
                 </div>
               ))}
-              {!summary?.byAgent?.length && <div style={{ color: 'var(--muted)', fontSize: 12 }}>暂无数据</div>}
+              {!summaryComplete && <div style={{ color: 'var(--muted)', fontSize: 12 }}>统计不完整，暂不展示汇总图表</div>}
+              {summaryComplete && !summary!.byAgent.length && <div style={{ color: 'var(--muted)', fontSize: 12 }}>暂无数据</div>}
             </div>
           </div>
         </div>
       ) : (
         <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
           {recent.length === 0 ? (
-            <Empty icon="📊" title={range === 'yesterday' ? '昨天没有请求记录' : '还没有请求'} hint={range === 'yesterday' ? '按运行云桥的电脑的本地日期统计。' : '接入一个客户端，随便发一句话，这里就会出现记录。'} />
+            <Empty icon="📊" title={summary?.readIncomplete || recentIncomplete ? '请求记录读取不完整' : range === 'yesterday' ? '昨天没有请求记录' : '还没有请求'} hint={summary?.readIncomplete || recentIncomplete ? '部分用量日志无法读取，请查看上方提示后重试。' : range === 'yesterday' ? '按运行云桥的电脑的本地日期统计。' : '接入一个客户端，随便发一句话，这里就会出现记录。'} />
           ) : (
             <table className="tbl">
               <thead>

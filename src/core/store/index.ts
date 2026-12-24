@@ -468,16 +468,22 @@ export class AuroraStore {
     new JsonLines(file).append(rec);
   }
 
-  readUsage(days = 14): UsageRecord[] {
+  readUsageWithStatus(days = 14): { records: UsageRecord[]; unreadableFiles: number } {
     days = Math.max(1, Math.min(3650, Math.floor(Number(days) || 14)));
     const today = new Date(Date.now());
     const out: UsageRecord[] = [];
+    let unreadableFiles = 0;
     for (let i = days - 1; i >= 0; i--) {
       const file = path.join(this.usageDir, `${usageDate(today, i)}.jsonl`);
-      if (!fs.existsSync(file)) continue;
-      for (const record of new JsonLines(file).read(0, validUsageRecord)) out.push(record);
+      const result = new JsonLines(file).readWithStatus(0, validUsageRecord);
+      if (result.error) { unreadableFiles++; continue; }
+      out.push(...result.records);
     }
-    return out;
+    return { records: out, unreadableFiles };
+  }
+
+  readUsage(days = 14): UsageRecord[] {
+    return this.readUsageWithStatus(days).records;
   }
 
   readYesterdayUsage(now = new Date()) {
@@ -489,26 +495,35 @@ export class AuroraStore {
     const first = new Date(start - 12 * 3600000);
     first.setUTCHours(0, 0, 0, 0);
     const records: UsageRecord[] = [];
+    let unreadableFiles = 0;
     for (let time = first.getTime(); time < end + 14 * 3600000; time += 86400000) {
       const file = path.join(this.usageDir, new Date(time).toISOString().slice(0, 10) + '.jsonl');
-      if (!fs.existsSync(file)) continue;
-      for (const record of new JsonLines(file).read(0, validUsageRecord)) {
+      const result = new JsonLines(file).readWithStatus(0, validUsageRecord);
+      if (result.error) { unreadableFiles++; continue; }
+      for (const record of result.records) {
         const instant = Date.parse(record.ts);
         if (instant >= start && instant < end) records.push(record);
       }
     }
-    return { day: dayKey(yesterday), records };
+    return { day: dayKey(yesterday), records, unreadableFiles };
   }
 
-  recentRequests(limit = 200): UsageRecord[] {
+  recentRequestsWithStatus(limit = 200): { records: UsageRecord[]; unreadableFiles: number } {
     const maximum = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 200)));
     const today = new Date(Date.now());
     const out: UsageRecord[] = [];
+    let unreadableFiles = 0;
     for (let i = 0; i < 7 && out.length < maximum; i++) {
       const file = path.join(this.usageDir, `${usageDate(today, i)}.jsonl`);
-      if (fs.existsSync(file)) out.push(...new JsonLines(file).read(maximum - out.length, validUsageRecord).reverse());
+      const result = new JsonLines(file).readWithStatus(maximum - out.length, validUsageRecord);
+      if (result.error) { unreadableFiles++; continue; }
+      out.push(...result.records.reverse());
     }
-    return out;
+    return { records: out, unreadableFiles };
+  }
+
+  recentRequests(limit = 200): UsageRecord[] {
+    return this.recentRequestsWithStatus(limit).records;
   }
 
   usageDirPath(): string {

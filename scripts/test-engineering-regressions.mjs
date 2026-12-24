@@ -239,6 +239,45 @@ try {
     assert.deepEqual(store.recentRequests(3).map(item => item.requestId), ['4', '3', '2']);
     assert.equal(store.readUsage(2).length, 6);
   });
+  await check('Unreadable usage files are distinct from missing daily files and never become zero totals', async () => {
+    const store = fresh(), date = dayKey(), file = path.join(store.usageDirPath(), `${date}.jsonl`);
+    fs.writeFileSync(file, '{"fixture":"readable before fault"}\n');
+    const originalReadFile = fs.readFileSync;
+    const originalOpen = fs.openSync;
+    fs.readFileSync = function (target, ...args) {
+      if (path.resolve(String(target)) === path.resolve(file)) {
+        const error = new Error('fixture permission denied'); error.code = 'EACCES'; throw error;
+      }
+      return originalReadFile.call(this, target, ...args);
+    };
+    fs.openSync = function (target, ...args) {
+      if (path.resolve(String(target)) === path.resolve(file)) {
+        const error = new Error('fixture permission denied'); error.code = 'EACCES'; throw error;
+      }
+      return originalOpen.call(this, target, ...args);
+    };
+    try {
+      const missing = new JsonLines(path.join(store.usageDirPath(), '1900-01-01.jsonl')).readWithStatus(0);
+      assert.equal(missing.error, undefined);
+      const result = store.readUsageWithStatus(1);
+      assert.equal(result.unreadableFiles, 1);
+      assert.deepEqual(result.records, []);
+      const recent = store.recentRequestsWithStatus(10);
+      assert.equal(recent.unreadableFiles, 1);
+      assert.deepEqual(recent.records, []);
+      const response = await runAction({ store, dataDir: store.dir }, 'usage.summary', { days: 1 });
+      assert.equal(response.readIncomplete, true);
+      assert.equal(response.totals.calls, 0);
+      assert.equal(typeof response.readWarning, 'string');
+      await assert.rejects(runAction({ store, dataDir: store.dir }, 'usage.recent'), /请求日志无法完整读取/);
+      const current = new Date(), tomorrow = new Date(current.getFullYear(), current.getMonth(), current.getDate() + 1);
+      const yesterday = store.readYesterdayUsage(tomorrow);
+      assert(yesterday.unreadableFiles >= 1);
+      store.readYesterdayUsage = () => yesterday;
+      const yesterdayResponse = await runAction({ store, dataDir: store.dir }, 'usage.yesterday');
+      assert.equal(yesterdayResponse.summary.readIncomplete, true);
+    } finally { fs.readFileSync = originalReadFile; fs.openSync = originalOpen; }
+  });
   await check('A damaged multi-megabyte log line is skipped without hiding valid earlier requests', () => {
     const file = path.join(scratch, 'damaged-tail.jsonl');
     fs.writeFileSync(file, '{"id":1}\n' + 'x'.repeat(3 * 1024 * 1024) + '\n{"id":2}\n');

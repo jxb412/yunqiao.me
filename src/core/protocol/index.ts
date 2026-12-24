@@ -85,6 +85,24 @@ export function buildUpstreamHttp(
 
   let url = base;
   let body: any;
+  // Responses custom tools carry plain text input. Other protocols only have
+  // JSON function arguments, so expose a small object wrapper that preserves
+  // the text without guessing a vendor schema.
+  const customNames = new Set(ir.tools.filter((t) => t.responsesCustomFormat).map((t) => t.name));
+  const hasCustomBlocks = ir.messages.some((m) => m.blocks.some((b) => b.type === 'tool_use' && b.responsesCustom));
+  if (target.format !== 'openai-responses') {
+    const unsupported = ir.tools.find((t) => t.responsesCustomFormat && t.responsesCustomFormat.type !== 'text');
+    if (unsupported) throw new Error(`跨协议暂不支持 custom 工具「${unsupported.name}」的 ${unsupported.responsesCustomFormat?.type ?? '未知'} 格式`);
+  }
+  const encodeIr = target.format === 'openai-responses' || (!customNames.size && !hasCustomBlocks) ? ir : {
+    ...ir,
+    tools: ir.tools.map((t) => t.responsesCustomFormat
+      ? { ...t, responsesCustomFormat: undefined,
+          parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'], additionalProperties: false } }
+      : t),
+    messages: ir.messages.map((m) => ({ ...m, blocks: m.blocks.map((b) =>
+      b.type === 'tool_use' && b.responsesCustom ? { ...b, input: { input: typeof b.input === 'string' ? b.input : String(b.input ?? '') } } : b) })),
+  } as IRRequest;
 
   switch (target.format) {
     case 'anthropic': {
@@ -92,7 +110,7 @@ export function buildUpstreamHttp(
       headers['anthropic-version'] = '2023-06-01';
       if (target.apiKey.trim()) headers['x-api-key'] = target.apiKey;
       if (/^sk-ant-|^sk-/.test(target.apiKey)) headers.authorization = `Bearer ${target.apiKey}`;
-      body = encodeAnthropicRequest(ir, {
+      body = encodeAnthropicRequest(encodeIr, {
         model: target.model,
         maxTokens,
         supportThinking: target.supportsThinking,
@@ -102,7 +120,7 @@ export function buildUpstreamHttp(
     case 'openai-responses': {
       url = hasVersionSuffix(base) ? `${base}/responses` : `${base}/v1/responses`;
       if (target.apiKey.trim()) headers.authorization = `Bearer ${target.apiKey}`;
-      body = encodeResponsesRequest(ir, {
+      body = encodeResponsesRequest(encodeIr, {
         model: target.model,
         maxTokens,
         supportReasoning: target.supportsThinking,
@@ -114,7 +132,7 @@ export function buildUpstreamHttp(
       const prefix = hasVersionSuffix(base) ? base : `${base}/v1beta`;
       url = `${prefix}/models/${encodeURIComponent(target.model)}:${action}`;
       if (target.apiKey.trim()) headers['x-goog-api-key'] = target.apiKey;
-      body = encodeGeminiRequest(ir, { model: target.model, maxTokens, supportsImages: target.supportsImages });
+      body = encodeGeminiRequest(encodeIr, { model: target.model, maxTokens, supportsImages: target.supportsImages });
       break;
     }
     case 'openai-chat':
@@ -123,7 +141,7 @@ export function buildUpstreamHttp(
         ? `${base}/chat/completions`
         : `${base}/v1/chat/completions`;
       if (target.apiKey.trim()) headers.authorization = `Bearer ${target.apiKey}`;
-      body = encodeOpenAIChatRequest(ir, {
+      body = encodeOpenAIChatRequest(encodeIr, {
         model: target.model,
         maxTokens,
         thinkingField: target.thinkingField ?? 'reasoning_effort',
@@ -202,7 +220,7 @@ export interface StreamEncoderPair {
 
 export function createEncoder(
   proto: ProtocolName,
-  ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName },
+  ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName; customToolNames?: string[] },
 ): StreamEncoderPair {
   const contentType = 'text/event-stream; charset=utf-8';
   const wrap = (enc: { push(e: StreamEvent): string; end(): string }): StreamEncoderPair => ({
@@ -225,7 +243,7 @@ export function createEncoder(
 export function buildClientJson(
   proto: ProtocolName,
   res: IRResponse,
-  ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName },
+  ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName; customToolNames?: string[] },
 ): any {
   switch (proto) {
     case 'anthropic':

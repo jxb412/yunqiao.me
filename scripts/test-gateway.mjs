@@ -537,6 +537,53 @@ try {
     check(`${format} retains required tool choice`, () => assert.equal(format === 'gemini' ? request.toolConfig.functionCallingConfig.mode : request.tool_choice, format === 'gemini' ? 'ANY' : 'required'));
   }
 
+  const customInput = { model: 'fixture', input: [
+    { type: 'custom_tool_call', call_id: 'custom-call', name: 'apply_patch', input: '*** Begin Patch\n*** End Patch' },
+    { type: 'custom_tool_call_output', call_id: 'custom-call', output: 'applied' },
+  ], tools: [{ type: 'custom', name: 'apply_patch', description: 'Apply text patch', format: { type: 'text' } }] };
+  const customIr = parseClientRequest('openai-responses', customInput);
+  check('Responses parser retains custom tool definitions and text history', () => {
+    assert.deepEqual(customIr.tools[0].responsesCustomFormat, { type: 'text' });
+    assert.equal(customIr.messages[0].blocks[0].responsesCustom, true);
+    assert.equal(customIr.messages[1].blocks[0].responsesCustom, true);
+  });
+  for (const format of ['openai-chat', 'anthropic', 'gemini']) {
+    const encoded = JSON.parse(buildUpstreamHttp(customIr, { format, baseUrl: 'https://example.com', apiKey: 'mock', model: 'fixture' }, 'openai-responses').body);
+    check(`custom Responses tool maps to a string input function for ${format}`, () => {
+      const declaration = format === 'openai-chat' ? encoded.tools[0].function
+        : format === 'anthropic' ? encoded.tools[0]
+        : encoded.tools[0].functionDeclarations[0];
+      const schema = declaration.parameters ?? declaration.input_schema ?? declaration.parametersJsonSchema;
+      assert.equal(schema.properties.input.type, 'string');
+      const call = format === 'openai-chat' ? encoded.messages[0].tool_calls[0].function.arguments
+        : format === 'anthropic' ? encoded.messages[0].content[0].input
+        : encoded.contents[0].parts[0].functionCall.args;
+      assert.equal(typeof call === 'string' ? JSON.parse(call).input : call.input, '*** Begin Patch\n*** End Patch');
+    });
+  }
+  const customResponse = parseUpstreamJson('openai-chat', { choices: [{ message: {
+    role: 'assistant', tool_calls: [{ id: 'call-returned', type: 'function', function: { name: 'apply_patch', arguments: '{"input":"done"}' } }],
+  }, finish_reason: 'tool_calls' }] });
+  const customJson = buildClientJson('openai-responses', customResponse, {
+    requestId: 'custom-json', model: 'fixture', clientModel: 'fixture', upstreamFormat: 'openai-chat', customToolNames: ['apply_patch'],
+  });
+  check('converted Chat custom function calls return custom_tool_call JSON', () => {
+    assert.equal(customJson.output[0].type, 'custom_tool_call');
+    assert.equal(customJson.output[0].input, 'done');
+  });
+  const customEncoder = createEncoder('openai-responses', {
+    requestId: 'custom-stream', model: 'fixture', clientModel: 'fixture', upstreamFormat: 'openai-chat', customToolNames: ['apply_patch'],
+  });
+  let customSse = customEncoder.push({ type: 'start', id: 'upstream', model: 'fixture' });
+  customSse += customEncoder.push({ type: 'tool_start', index: 0, id: 'call-stream', name: 'apply_patch' });
+  customSse += customEncoder.push({ type: 'tool_delta', index: 0, json: 'stream text' });
+  customSse += customEncoder.end();
+  check('converted Chat custom function calls return custom_tool_call SSE', () => {
+    assert.ok(customSse.includes('response.custom_tool_call_input.delta'));
+    assert.match(customSse, /"type":"custom_tool_call"/);
+    assert.match(customSse, /"input":"stream text"/);
+  });
+
   store.saveSettings({ maskSecrets: false });
   store.saveProvider({ id: provider.id, format: 'openai-responses' });
   const nativeInput = { model: 'test-model', input: 'native request', tools: [{ type: 'custom', name: 'apply_patch', format: { type: 'text' } }], include: ['reasoning.encrypted_content'] };

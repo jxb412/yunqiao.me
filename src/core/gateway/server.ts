@@ -797,11 +797,24 @@ export class GatewayServer {
       }
     }
     const irRes = parseUpstreamJson(cand.provider.format, json);
+    const customToolNames = proto === 'openai-responses' && cand.provider.format !== 'openai-responses'
+      ? ir.tools.filter((tool) => !!tool.responsesCustomFormat).map((tool) => tool.name) : undefined;
+    if (customToolNames?.length) {
+      for (const block of irRes.blocks) {
+        if (block.type !== 'tool_use' || !customToolNames.includes(block.name)) continue;
+        block.responsesCustom = true;
+        if (block.input && typeof block.input === 'object') {
+          const text = (block.input as any).input ?? (block.input as any)._raw;
+          if (typeof text === 'string') block.input = text;
+        }
+      }
+    }
     const out = native ? { ...json, ...(json.model ? { model: ir.model } : {}) } : buildClientJson(proto, irRes, {
       requestId,
       model: cand.model,
       clientModel: ir.model,
       upstreamFormat: cand.provider.format,
+      customToolNames,
     });
     const phaseEnabled = proto === 'openai-responses' && /codex|chatgpt/i.test(agent) && this.deps.store.readExtra<any>('extensions.json', {})?.entries?.['builtin:reasoning-collapse']?.enabled;
     const body = JSON.stringify(masker.unmaskValue(phaseEnabled ? fillResponsePhases(out) : out));
@@ -858,7 +871,9 @@ export class GatewayServer {
     if (!String(headers['content-type'] ?? '').toLowerCase().includes('text/event-stream')) {
       throw new Error('上游没有返回 SSE 流，请检查供应商协议和流式支持');
     }
-    const encoder = createEncoder(proto, { requestId, model: cand.model, clientModel: ir.model, upstreamFormat: cand.provider.format });
+    const customToolNames = proto === 'openai-responses' && cand.provider.format !== 'openai-responses'
+      ? ir.tools.filter((tool) => !!tool.responsesCustomFormat).map((tool) => tool.name) : undefined;
+    const encoder = createEncoder(proto, { requestId, model: cand.model, clientModel: ir.model, upstreamFormat: cand.provider.format, customToolNames });
     const decoder = createDecoder(cand.provider.format);
     const parser = new SseParser();
     const usage: Usage = { inputTokens: 0, outputTokens: 0 };

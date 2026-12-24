@@ -7,6 +7,7 @@ export default function Overview({ state, reload, go }: PageProps) {
   const toast = useToast();
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [recent, setRecent] = useState<UsageRecord[]>([]);
+  const [usageReadError, setUsageReadError] = useState('');
   const changingGateway = useRef(false);
   const [gatewayBusy, setGatewayBusy] = useState(false);
   async function changeGateway(action: 'start' | 'stop' | 'restart') {
@@ -24,15 +25,16 @@ export default function Overview({ state, reload, go }: PageProps) {
 
   useEffect(() => {
     let alive = true;
-    void call<UsageSummary>('usage.summary', { days: 14 }).then(result => { if (alive) setUsage(result); }).catch(() => {});
-    void call<UsageRecord[]>('usage.recent').then(result => { if (alive) setRecent(current => [...new Map([...result, ...current].map(record => [record.requestId, record])).values()].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 12)); }).catch(() => {});
+    void call<UsageSummary>('usage.summary', { days: 14 }).then(result => { if (alive) setUsage(result); }).catch(() => { if (alive) setUsageReadError('用量统计读取失败，请检查数据目录的权限或磁盘状态后重试。'); });
+    void call<UsageRecord[]>('usage.recent').then(result => { if (alive) setRecent(current => [...new Map([...result, ...current].map(record => [record.requestId, record])).values()].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 12)); }).catch(() => { if (alive) setUsageReadError('请求记录读取失败，请检查数据目录的权限或磁盘状态后重试。'); });
     const off = window.aurora?.onUsage((r) => { if (alive) setRecent((s) => [r, ...s.filter(record => record.requestId !== r.requestId)].slice(0, 12)); });
     return () => { alive = false; off?.(); };
   }, []);
 
   const enabled = state.providers.filter((p) => p.enabled);
   const connected = state.agentCatalog.flatMap(agent => state.agents[agent.id]?.connected ? [[agent.id, state.agents[agent.id]] as const] : []);
-  const today = usage?.byDay?.find(d => d.day === new Date().toISOString().slice(0, 10));
+  const usageComplete = !!usage && !usage.readIncomplete;
+  const today = usageComplete ? usage!.byDay.find(d => d.day === new Date().toISOString().slice(0, 10)) : undefined;
 
   return (
     <>
@@ -57,6 +59,8 @@ export default function Overview({ state, reload, go }: PageProps) {
       </div>
 
       {!state.gateway.running && state.gateway.startupError && <div className="notice warning" role="alert">{state.gateway.startupError}</div>}
+      {usage?.readIncomplete && <div className="notice warning" role="alert">{usage.readWarning || '部分用量日志无法读取，当前统计不完整。'} 汇总数据暂不显示。</div>}
+      {usageReadError && <div className="notice warning" role="alert">{usageReadError}</div>}
       <div className="grid cols-4" style={{ marginBottom: 14 }}>
         <div className="card">
           <Stat k="网关状态" v={state.gateway.running ? '运行中' : '已停止'} />
@@ -79,9 +83,9 @@ export default function Overview({ state, reload, go }: PageProps) {
           </div>
         </div>
         <div className="card">
-          <Stat k="今日已知价格估算（UTC）" v={usage ? fmtCost(today?.cost ?? 0) : '—'} />
+          <Stat k="今日已知价格估算（UTC）" v={usageComplete ? fmtCost(today?.cost ?? 0) : '—'} />
           <div style={{ marginTop: 10, fontSize: 11.5, color: 'var(--muted)' }}>
-            今日 {today?.calls ?? 0} 次调用 · {fmtNum(today?.tokens ?? 0)} tokens
+            今日 {usageComplete ? today?.calls ?? 0 : '—'} 次调用 · {usageComplete ? fmtNum(today?.tokens ?? 0) : '—'} tokens
             {!!today?.unpricedCalls && <span> · {today.unpricedCalls} 次未计价</span>}
           </div>
         </div>
@@ -126,7 +130,7 @@ export default function Overview({ state, reload, go }: PageProps) {
             </div>
             {recent.length === 0 ? (
               <div style={{ color: 'var(--muted)', fontSize: 12, padding: '10px 2px' }}>
-                还没有请求。接好客户端后，随便发一句试试。
+                {usage?.readIncomplete ? '请求记录读取不完整，请检查上方提示后重试。' : '还没有请求。接好客户端后，随便发一句试试。'}
               </div>
             ) : (
               <div className="list">
@@ -158,8 +162,8 @@ export default function Overview({ state, reload, go }: PageProps) {
               最近 14 天用量 <span className="sub">已知价格估算（美元）</span>
             </div>
             <div className="bars">
-              {(usage?.byDay ?? []).slice(-14).map((d) => {
-                const max = Math.max(0.01, ...(usage?.byDay ?? []).map((x) => x.cost));
+              {(usageComplete ? usage!.byDay : []).slice(-14).map((d) => {
+                const max = Math.max(0.01, ...(usageComplete ? usage!.byDay : []).map((x) => x.cost));
                 return (
                   <div
                     key={d.day}
@@ -173,14 +177,17 @@ export default function Overview({ state, reload, go }: PageProps) {
                   </div>
                 );
               })}
-              {!usage?.byDay?.length && (
+              {!usageComplete && (
+                <div style={{ color: 'var(--muted)', fontSize: 12 }}>统计不完整，暂不展示汇总图表</div>
+              )}
+              {usageComplete && !usage!.byDay.length && (
                 <div style={{ color: 'var(--muted)', fontSize: 12 }}>暂无数据</div>
               )}
             </div>
             <div className="grid cols-3" style={{ marginTop: 16 }}>
-              <Stat k="总 tokens" v={fmtNum(usage?.totals.inputTokens ?? 0)} />
-              <Stat k="总输出" v={fmtNum(usage?.totals.outputTokens ?? 0)} />
-              <Stat k="缓存命中" v={fmtNum(usage?.totals.cacheRead ?? 0)} />
+              <Stat k="总 tokens" v={usageComplete ? fmtNum(usage!.totals.inputTokens) : '—'} />
+              <Stat k="总输出" v={usageComplete ? fmtNum(usage!.totals.outputTokens) : '—'} />
+              <Stat k="缓存命中" v={usageComplete ? fmtNum(usage!.totals.cacheRead) : '—'} />
             </div>
           </div>
 

@@ -64,7 +64,7 @@ export default function ClientConnectionOverview({ state, go, onConfigure }: Pic
         if (!alive) return;
         if (!Array.isArray(response)) throw new Error();
         setRecords(merge(response, pushed)); setError('');
-      } catch { if (alive) setError('请求记录暂时无法更新，当前显示上次读取的结果。'); }
+      } catch { if (alive) setError('请求记录无法读取，请检查数据目录的权限或磁盘状态后重试。'); }
       finally { pending = false; if (alive) setLoading(false); }
     };
     refreshRef.current = () => { void refresh(); };

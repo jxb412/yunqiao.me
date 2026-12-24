@@ -65,6 +65,15 @@ def test_external_cleanup(browser, bundle):
         expect(page.get_by_text('某某中转站', exact=True)).to_be_visible()
         expect(page.locator('.bars .bar')).to_have_count(1)
 
+    def incomplete():
+        expect(stats.nth(0)).to_have_text('已知价格估算—')
+        expect(stats.nth(1)).to_have_text('总 tokens—')
+        expect(stats.nth(2)).to_have_text('调用次数—')
+        expect(stats.nth(3)).to_have_text('失败请求—')
+        expect(page.get_by_role('alert')).to_contain_text('部分用量日志无法读取')
+        expect(page.get_by_text('统计不完整，暂不展示汇总图表')).to_have_count(4)
+        expect(page.locator('.bars .bar')).to_have_count(0)
+
     def empty():
         expect(stats.nth(0)).to_have_text('已知价格估算$0')
         expect(stats.nth(1)).to_have_text('总 tokens0')
@@ -77,6 +86,17 @@ def test_external_cleanup(browser, bundle):
 
     try:
         populated()
+        page.evaluate("window.sourceSummary.readIncomplete=true;window.sourceSummary.readWarning='部分用量日志无法读取';window.sourceRecent=[]")
+        page.clock.run_for(8000)
+        incomplete()
+        page.get_by_role('button', name='请求日志 (0)', exact=True).click()
+        expect(page.get_by_text('请求记录读取不完整', exact=True)).to_be_visible()
+        page.get_by_role('button', name='概览', exact=True).click()
+        page.evaluate('window.setPopulatedSource()')
+        page.clock.run_for(8000)
+        populated()
+        print('PASS Incomplete source logs display a warning and unknown totals without partial charts or a false empty-log message', flush=True)
+
         page.get_by_role('button', name='请求日志 (72)', exact=True).click()
         expect(page.get_by_text('medium', exact=True)).to_be_visible()
         page.get_by_role('button', name='概览', exact=True).click()

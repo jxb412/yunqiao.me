@@ -921,16 +921,27 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
       await deps.restartGateway?.();
       return deps.gatewayStatus();
 
-    case 'usage.recent':
-      return store.recentRequests(200);
+    case 'usage.recent': {
+      const { records, unreadableFiles } = store.recentRequestsWithStatus(200);
+      if (unreadableFiles) throw new Error('请求日志无法完整读取。请检查数据目录的权限或磁盘状态后重试。');
+      return records;
+    }
     case 'usage.live':
       return activeRequests(store);
-    case 'usage.summary':
-      return summarizeUsage(store.readUsage(payload?.days ?? 14));
+    case 'usage.summary': {
+      const { records, unreadableFiles } = store.readUsageWithStatus(payload?.days ?? 14);
+      const summary = summarizeUsage(records);
+      return unreadableFiles
+        ? { ...summary, readIncomplete: true, unreadableFiles, readWarning: '部分用量日志无法读取，当前统计不完整。请检查数据目录的权限或磁盘状态后重试。' }
+        : summary;
+    }
     case 'usage.yesterday': {
-      const { day, records } = store.readYesterdayUsage();
+      const { day, records, unreadableFiles } = store.readYesterdayUsage();
       return {
-        summary: summarizeUsage(records, day),
+        summary: {
+          ...summarizeUsage(records, day),
+          ...(unreadableFiles ? { readIncomplete: true, unreadableFiles, readWarning: '部分用量日志无法读取，当前统计不完整。请检查数据目录的权限或磁盘状态后重试。' } : {}),
+        },
         recent: records.sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 200),
       };
     }

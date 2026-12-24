@@ -141,8 +141,10 @@ export class JsonLines {
       /* 磁盘满/权限不足时静默，不影响网关主流程 */
     }
   }
-  read(limit = 500, accepts: (record: any) => boolean = () => true): any[] {
+  readWithStatus(limit = 500, accepts: (record: any) => boolean = () => true): { records: any[]; error?: Error } {
     let descriptor: number | undefined;
+    let records: any[] = [];
+    let error: Error | undefined;
     try {
       if (limit > 0) {
         const maximum = Math.max(1, Math.floor(limit));
@@ -150,7 +152,7 @@ export class JsonLines {
         let offset = fs.fstatSync(descriptor).size, carry = Buffer.alloc(0);
         const maxLineBytes = 1024 * 1024;
         let skippingOversizedLine = false;
-        const records: any[] = [];
+        records = [];
         const append = (line: Buffer) => {
           if (!line.length || line.length > maxLineBytes) return;
           try { const parsed = JSON.parse(line.toString('utf8')); if (parsed && accepts(parsed)) records.push(parsed); } catch { /* Ignore incomplete log lines. */ }
@@ -173,23 +175,34 @@ export class JsonLines {
           if (carry.length > maxLineBytes) { carry = Buffer.alloc(0); skippingOversizedLine = true; }
           if (offset === 0 && records.length < maximum && !skippingOversizedLine) append(carry);
         }
-        return records.reverse();
+        records.reverse();
+      } else {
+        const txt = fs.readFileSync(this.file, 'utf8');
+        const lines = txt.split('\n').filter(Boolean);
+        records = lines.map((l) => {
+          try {
+            return JSON.parse(l);
+          } catch {
+            return null;
+          }
+        }).filter(record => record && accepts(record));
       }
-      const txt = fs.readFileSync(this.file, 'utf8');
-      const lines = txt.split('\n').filter(Boolean);
-      const slice = limit > 0 ? lines.slice(-limit) : lines;
-      return slice.map((l) => {
-        try {
-          return JSON.parse(l);
-        } catch {
-          return null;
-        }
-      }).filter(record => record && accepts(record));
-    } catch {
-      return [];
+    } catch (cause) {
+      // A missing daily file is the normal empty state. Any other failure means
+      // the caller must not treat this file as a successfully read empty log.
+      if ((cause as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        error = cause instanceof Error ? cause : new Error(String(cause));
+      }
     } finally {
-      if (descriptor !== undefined) fs.closeSync(descriptor);
+      if (descriptor !== undefined) {
+        try { fs.closeSync(descriptor); }
+        catch (cause) { error ??= cause instanceof Error ? cause : new Error(String(cause)); }
+      }
     }
+    return { records, ...(error ? { error } : {}) };
+  }
+  read(limit = 500, accepts: (record: any) => boolean = () => true): any[] {
+    return this.readWithStatus(limit, accepts).records;
   }
   listFiles(dir: string): string[] {
     try {

@@ -322,6 +322,9 @@ export interface UsageRecord {
 }
 
 export interface UsageSummary {
+  readIncomplete?: boolean;
+  unreadableFiles?: number;
+  readWarning?: string;
   totals: { inputTokens: number; outputTokens: number; cacheRead: number; cacheWrite: number; cacheRate: number; cacheReports: number; cacheWriteReports: number; cost: number; unpricedCalls?: number; calls: number; errors: number };
   byDay: Array<{ day: string; cost: number; unpricedCalls?: number; tokens: number; calls: number }>;
   byProvider: Array<{ id: string; name?: string; cost: number; unpricedCalls?: number; tokens: number; calls: number }>;

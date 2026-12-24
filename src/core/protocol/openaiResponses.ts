@@ -15,6 +15,7 @@ import { mergeUsage, openAIUsage } from './openaiUsage.js';
 export function parseResponsesRequest(body: any): IRRequest {
   const raw = body ?? {};
   const messages: Message[] = [];
+  const customByCallId = new Map<string, boolean>();
   const input = raw.input;
   const pendingAssistant: Block[] = [];
   const flushAssistant = () => {
@@ -41,11 +42,15 @@ export function parseResponsesRequest(body: any): IRRequest {
         continue;
       }
       if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+        const custom = item.type === 'custom_tool_call';
+        const id = item.call_id ?? item.id ?? responsesCallId();
+        customByCallId.set(id, custom);
         pendingAssistant.push({
           type: 'tool_use',
-          id: item.call_id ?? item.id ?? responsesCallId(),
+          id,
           name: item.name ?? 'tool',
-          input: safeParse(item.arguments ?? item.input),
+          input: custom ? item.input ?? '' : safeParse(item.arguments ?? item.input),
+          ...(custom ? { responsesCustom: true as const } : {}),
         });
         continue;
       }
@@ -63,6 +68,9 @@ export function parseResponsesRequest(body: any): IRRequest {
               type: 'tool_result',
               toolUseId: item.call_id ?? item.id ?? '',
               content: [{ type: 'text', text: outputToText(item.output) }],
+              ...(item.type === 'custom_tool_call_output' || customByCallId.get(item.call_id ?? item.id ?? '')
+                ? { responsesCustom: true as const }
+                : {}),
             },
           ],
         });
@@ -73,11 +81,12 @@ export function parseResponsesRequest(body: any): IRRequest {
   flushAssistant();
 
   const tools = (raw.tools ?? [])
-    .filter((t: any) => t.type === 'function' || t.name)
+    .filter((t: any) => t.type === 'function' || t.type === 'custom' || t.name)
     .map((t: any) => ({
       name: t.name ?? t.function?.name,
       description: t.description ?? t.function?.description,
       parameters: t.parameters ?? t.function?.parameters ?? { type: 'object', properties: {} },
+      ...(t.type === 'custom' ? { responsesCustomFormat: t.format ?? { type: 'text' } } : {}),
     }));
 
   let toolChoice: ToolChoice = { type: 'auto' };
@@ -112,6 +121,15 @@ function outputToText(output: any): string {
     return output.map((o: any) => o?.text ?? o?.content ?? JSON.stringify(o)).join('\n');
   if (output == null) return '';
   return JSON.stringify(output);
+}
+
+function customInputText(input: unknown): string {
+  if (typeof input === 'string') return input;
+  if (input && typeof input === 'object') {
+    const value = (input as any).input ?? (input as any)._raw;
+    if (typeof value === 'string') return value;
+  }
+  return input == null ? '' : String(input);
 }
 
 function responsesContentToBlocks(content: any): Block[] {
@@ -160,11 +178,12 @@ export function encodeResponsesRequest(
           });
         else if (b.type === 'tool_use')
           input.push({
-            type: 'function_call',
+            type: b.responsesCustom ? 'custom_tool_call' : 'function_call',
             id: newId('fc_', 24),
             call_id: b.id,
             name: b.name,
-            arguments: JSON.stringify(b.input ?? {}),
+            ...(b.responsesCustom ? { input: customInputText(b.input) }
+              : { arguments: JSON.stringify(b.input ?? {}) }),
           });
         else if (b.type === 'thinking')
           input.push({ type: 'reasoning', summary: [{ type: 'summary_text', text: b.text }] });
@@ -175,7 +194,7 @@ export function encodeResponsesRequest(
     const content: any[] = [];
     for (const b of m.blocks) {
       if (b.type === 'tool_result')
-        toolOutputs.push({ type: 'function_call_output', call_id: b.toolUseId, output: blocksToText(b.content) });
+        toolOutputs.push({ type: b.responsesCustom ? 'custom_tool_call_output' : 'function_call_output', call_id: b.toolUseId, output: blocksToText(b.content) });
       else if (b.type === 'text') content.push({ type: 'input_text', text: b.text });
       else if (b.type === 'image')
         content.push({
@@ -195,13 +214,10 @@ export function encodeResponsesRequest(
   };
   if (ir.system) body.instructions = ir.system;
   if (ir.tools.length)
-    body.tools = ir.tools.map((t) => ({
-      type: 'function',
-      name: t.name,
-      description: t.description ?? '',
-      parameters: t.parameters ?? { type: 'object', properties: {} },
-      strict: false,
-    }));
+    body.tools = ir.tools.map((t) => t.responsesCustomFormat
+      ? { type: 'custom', name: t.name, description: t.description ?? '', format: t.responsesCustomFormat }
+      : { type: 'function', name: t.name, description: t.description ?? '',
+        parameters: t.parameters ?? { type: 'object', properties: {} }, strict: false });
   if (ir.toolChoice.type === 'none') body.tool_choice = 'none';
   else if (ir.toolChoice.type === 'any') body.tool_choice = 'required';
   else if (ir.toolChoice.type === 'tool') body.tool_choice = { type: 'function', name: ir.toolChoice.name };
@@ -226,11 +242,13 @@ export function parseResponsesResponse(json: any): IRResponse {
         .join('');
       if (text) blocks.push({ type: 'text', text });
     } else if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+      const custom = item.type === 'custom_tool_call';
       blocks.push({
         type: 'tool_use',
         id: item.call_id ?? item.id,
         name: item.name,
-        input: safeParse(item.arguments),
+        input: custom ? item.input ?? '' : safeParse(item.arguments),
+        ...(custom ? { responsesCustom: true as const } : {}),
       });
     } else if (item.type === 'reasoning') {
       const text = (item.summary ?? []).map((s: any) => s.text ?? '').join('\n');
@@ -290,7 +308,8 @@ export class ResponsesStreamDecoder {
       if (!item) return out; // Retain early arguments until the call's name and ID arrive.
       tool.index = this.nextIndex++;
       this.hasTools = true;
-      out.push({ type: 'tool_start', index: tool.index, id: item.call_id ?? item.id ?? responsesCallId(), name: item.name ?? 'tool' });
+      out.push({ type: 'tool_start', index: tool.index, id: item.call_id ?? item.id ?? responsesCallId(), name: item.name ?? 'tool',
+        ...(item.type === 'custom_tool_call' ? { responsesCustom: true as const } : {}) });
       fragment = tool.arguments;
     }
     if (fragment) out.push({ type: 'tool_delta', index: tool.index, json: fragment });
@@ -387,7 +406,7 @@ export class ResponsesStreamEncoder {
   private incomplete = false;
   private usage?: Partial<Usage>;
 
-  constructor(private ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName }) {}
+  constructor(private ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName; customToolNames?: string[] }) {}
 
   private ev(obj: any): string {
     this.seq++;
@@ -456,6 +475,7 @@ export class ResponsesStreamEncoder {
         return out;
       }
       case 'tool_start': {
+        const custom = e.responsesCustom || this.ctx.customToolNames?.includes(e.name) === true;
         const item = {
           id: newId('fc_', 24),
           outputIndex: this.nextOutputIndex++,
@@ -463,6 +483,7 @@ export class ResponsesStreamEncoder {
           buf: '',
           callId: e.id,
           name: e.name,
+          custom,
         };
         this.itemByIndex.set(e.index, {
           id: item.id,
@@ -470,17 +491,17 @@ export class ResponsesStreamEncoder {
           kind: 'tool',
           buf: '',
         });
-        this.output.push({ ...item, type: 'function_call' });
+        this.output.push({ ...item, type: custom ? 'custom_tool_call' : 'function_call' });
         return this.ev({
           type: 'response.output_item.added',
           output_index: item.outputIndex,
           item: {
             id: item.id,
-            type: 'function_call',
+            type: custom ? 'custom_tool_call' : 'function_call',
             status: 'in_progress',
             call_id: item.callId,
             name: item.name,
-            arguments: '',
+            ...(custom ? { input: '' } : { arguments: '' }),
           },
         });
       }
@@ -488,8 +509,10 @@ export class ResponsesStreamEncoder {
         const rec = this.itemByIndex.get(e.index);
         if (!rec) return '';
         rec.buf += e.json;
+        const original = this.output[rec.outputIndex];
+        const custom = original.type === 'custom_tool_call';
         return this.ev({
-          type: 'response.function_call_arguments.delta',
+          type: custom ? 'response.custom_tool_call_input.delta' : 'response.function_call_arguments.delta',
           item_id: rec.id,
           output_index: rec.outputIndex,
           delta: e.json,
@@ -543,12 +566,14 @@ export class ResponsesStreamEncoder {
     }
     for (const [, rec] of this.itemByIndex) {
       const original = this.output[rec.outputIndex];
-      const finalItem = { id: rec.id, type: 'function_call', status: 'completed', call_id: original.callId, name: original.name, arguments: rec.buf };
+      const custom = original.type === 'custom_tool_call';
+      const finalItem = { id: rec.id, type: original.type, status: 'completed', call_id: original.callId, name: original.name,
+        ...(custom ? { input: rec.buf } : { arguments: rec.buf }) };
       out += this.ev({
-        type: 'response.function_call_arguments.done',
+        type: custom ? 'response.custom_tool_call_input.done' : 'response.function_call_arguments.done',
         item_id: rec.id,
         output_index: rec.outputIndex,
-        arguments: rec.buf,
+        ...(custom ? { input: rec.buf } : { arguments: rec.buf }),
       });
       out += this.ev({
         type: 'response.output_item.done',
@@ -572,7 +597,7 @@ export class ResponsesStreamEncoder {
 
 export function buildResponsesResponse(
   res: IRResponse,
-  ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName },
+  ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName; customToolNames?: string[] },
 ): any {
   const output: any[] = [];
   for (const b of res.blocks) {
@@ -584,15 +609,18 @@ export function buildResponsesResponse(
         role: 'assistant',
         content: [{ type: 'output_text', text: b.text, annotations: [] }],
       });
-    else if (b.type === 'tool_use')
+    else if (b.type === 'tool_use') {
+      const custom = b.responsesCustom || ctx.customToolNames?.includes(b.name) === true;
       output.push({
         id: newId('fc_', 24),
-        type: 'function_call',
+        type: custom ? 'custom_tool_call' : 'function_call',
         status: 'completed',
         call_id: b.id,
         name: b.name,
-        arguments: JSON.stringify(b.input ?? {}),
+        ...(custom ? { input: customInputText(b.input) }
+          : { arguments: JSON.stringify(b.input ?? {}) }),
       });
+    }
   }
   return {
     id: ctx.requestId,
