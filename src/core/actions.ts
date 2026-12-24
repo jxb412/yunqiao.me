@@ -743,7 +743,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
       if (coexist) catalogPlan = planned(context.modelCatalogPath!, JSON.stringify(coexist.nativeCatalog, null, 2));
       const preview: ReturnType<typeof adapter.preview> & { history?: PreparedClientHistory['history'] } = adapter.preview(context);
       const clientRevision = preview.revision;
-      if (compatibleModelSettings) preview.warnings.push('将保留客户端原生能力，并使用当前所选模型的上下文与 90% 自动压缩设置；配置仍可正常保存。');
+      if (compatibleModelSettings) preview.warnings.push('本次未挂载云桥模型目录，客户端可能无法选择推理强度。配置仍可保存，已设定的模型窗口将按 90% 设置自动压缩阈值。可在 Codex 加载模型列表后完全退出客户端，再重新预览。');
       // 将目录内容和磁盘快照一起绑定到预览，防止目录独立修改后覆盖外部工作。
       if (catalogPlan && clientRevision) preview.revision = digest(JSON.stringify({ clientRevision, catalogRevision: planRevision([catalogPlan]) }));
       let history: PreparedClientHistory | undefined;

@@ -21,7 +21,8 @@ const messageFields = new Set([
   'persistent_instructions', 'tools', 'approvals', 'collaboration_modes', 'auto_review', 'permissions',
   'multi_agent', 'token_budget', 'guardian_v2', 'confirmation_policies',
 ]);
-const efforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+// Keep native picker values separate from the defaults users can write to config.toml.
+const efforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
 const booleanFields = [
   'supports_parallel_tool_calls', 'supports_reasoning_summaries', 'supports_reasoning_summary_parameter',
   'supports_search_tool', 'supports_tool_search', 'supports_image_detail_original', 'include_skills_usage_instructions',

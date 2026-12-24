@@ -151,6 +151,26 @@ try {
       const disconnected = await f.call('agent.disconnect'); assert(disconnected.ok, disconnected.message); assert.equal(read(f.config), f.configText);
     });
   });
+  await check('Astra 的持续推理档位不会使整份目录降级，其他模型仍保留自己的档位', async () => {
+    const f = fixture('persistent-effort');
+    const id = 'gpt-6.3-astra', efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+    const astra = native(id, { default_reasoning_level: 'low', supports_reasoning_effort_updates: true,
+      supported_reasoning_levels: efforts.map(effort => ({ effort, description: effort })) });
+    write(f.cache, JSON.stringify({ models: [astra, native('gpt-5.4')] }));
+    f.store.saveProvider({ id: f.provider.id, models: [{ id }, { id: 'gpt-5.4' }] });
+    const result = await f.connect({ model: id });
+    assert(result.ok, result.message);
+    const config = parse(read(f.config));
+    assert.equal(config.model_catalog_json, f.catalog);
+    assert.equal(config.model_reasoning_effort, 'xhigh');
+    const desktop = api.desktopModelCatalog(f.store);
+    const selected = desktop.modelMetadata[config.model];
+    assert.equal(selected.defaultReasoningEffort, 'low');
+    assert.deepEqual(selected.supportedReasoningEfforts.map(entry => entry.reasoningEffort), efforts);
+    assert.deepEqual(desktop.modelMetadata[`${f.provider.id}/gpt-5.4`].supportedReasoningEfforts.map(entry => entry.reasoningEffort), efforts.slice(0, 4));
+    assert((await f.call('agent.disconnect')).ok);
+    assert.equal(read(f.config), f.configText);
+  });
   await check('网关目录只排除端点明确不支持聊天的候选', () => {
     const f = fixture('endpoint-types');
     const models = [
@@ -173,6 +193,8 @@ try {
     for (const options of [{ noMetadata: true }, { busy: true }]) {
       const f = fixture('fallback-' + Object.keys(options)[0], undefined, options);
       await guardOfficialFiles(async () => {
+        const preview = await f.call('agent.preview');
+        assert(preview.ok && preview.warnings.some(warning => warning.includes('可能无法选择推理强度')));
         const result = await f.connect(); assert(result.ok, result.message);
         const config = parse(read(f.config));
         assert.equal(config.model_catalog_json, undefined); assert(!fs.existsSync(f.catalog));
