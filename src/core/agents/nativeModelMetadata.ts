@@ -21,7 +21,8 @@ const messageFields = new Set([
   'persistent_instructions', 'tools', 'approvals', 'collaboration_modes', 'auto_review', 'permissions',
   'multi_agent', 'token_budget', 'guardian_v2', 'confirmation_policies',
 ]);
-const efforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const commonEfforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const astraEfforts = new Set([...commonEfforts, 'persistent']);
 const booleanFields = [
   'supports_parallel_tool_calls', 'supports_reasoning_summaries', 'supports_reasoning_summary_parameter',
   'supports_search_tool', 'supports_tool_search', 'supports_image_detail_original', 'include_skills_usage_instructions',
@@ -53,8 +54,10 @@ export function nativeModelId(id: string): string {
 export function validatedNativeModel(value: unknown): Record<string, any> | undefined {
   if (!isObject(value)) return undefined;
   try {
-    if (typeof value.slug !== 'string' || !value.slug || value.slug.length > 400 || /[\s\u0000-\u001f]/.test(value.slug)
-      || typeof value.display_name !== 'string' || typeof value.shell_type !== 'string'
+    if (typeof value.slug !== 'string' || !value.slug || value.slug.length > 400 || /[\s\u0000-\u001f]/.test(value.slug)) return undefined;
+    const isAstra = nativeModelId(value.slug) === 'gpt-6.3-astra';
+    const efforts = isAstra ? astraEfforts : commonEfforts;
+    if (typeof value.display_name !== 'string' || typeof value.shell_type !== 'string'
       || !['default', 'local', 'shell_command', 'unified_exec', 'disabled'].includes(value.shell_type)
       || !['list', 'hide'].includes(value.visibility) || typeof value.supported_in_api !== 'boolean'
       || !Number.isSafeInteger(value.priority) || typeof value.support_verbosity !== 'boolean'
@@ -81,7 +84,7 @@ export function validatedNativeModel(value: unknown): Record<string, any> | unde
         if (value.model_messages[name] != null && !isObject(value.model_messages[name])) return undefined;
       }
     }
-    const allowedInputs = nativeModelId(value.slug) === 'gpt-6.3-astra' ? ['text', 'image', 'audio'] : ['text', 'image'];
+    const allowedInputs = isAstra ? ['text', 'image', 'audio'] : ['text', 'image'];
     if (value.input_modalities !== undefined && (!Array.isArray(value.input_modalities)
       || !value.input_modalities.includes('text') || value.input_modalities.some(item => !allowedInputs.includes(item)))) return undefined;
     for (const name of ['context_window', 'max_context_window']) {

@@ -2,25 +2,25 @@
 
 云桥 AI 是独立的桌面工具。请先安装你要使用的 Claude、ChatGPT、Codex 或其他客户端，再用云桥连接自己的模型服务。
 
-本说明更新于 **2026 年 12 月 19 日**，对应 **0.6.33**。Windows 与 macOS 安装包可从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.33)直接下载。
+本说明更新于 **2026 年 12 月 25 日**，对应 **0.6.34**。Windows 与 macOS 安装包可从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.34)直接下载。
 
-[打开 0.6.33 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.33) · [Mac 提示“已损坏”](#macos-first-open) · [Git 源码安装（Windows / macOS）](#install-from-git) · [使用指南](USER-GUIDE.md) · [返回介绍](README.md)
+[打开 0.6.34 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.34) · [Mac 提示“已损坏”](#macos-first-open) · [Git 源码安装（Windows / macOS）](#install-from-git) · [使用指南](USER-GUIDE.md) · [返回介绍](README.md)
 
 ## 获取安装文件
 
-打开 [0.6.33 发布页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.33)，展开 **Assets**，选择与你的系统一致的文件；也可直接点击下表下载。这里提供可使用的安装文件，通常无需登录 GitHub。不要将 GitHub 自动生成的 **Source code** 压缩包当作客户端安装包。
+打开 [0.6.34 发布页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.34)，展开 **Assets**，选择与你的系统一致的文件；也可直接点击下表下载。这里提供可使用的安装文件，通常无需登录 GitHub。不要将 GitHub 自动生成的 **Source code** 压缩包当作客户端安装包。
 
-| 系统与用途 | 0.6.33 安装文件 |
+| 系统与用途 | 0.6.34 安装文件 |
 | --- | --- |
-| Windows x64 安装版 | [YunQiaoAI-0.6.33-win-x64-setup.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.33/YunQiaoAI-0.6.33-win-x64-setup.exe) |
-| Windows x64 免安装版 | [YunQiaoAI-0.6.33-win-x64-portable.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.33/YunQiaoAI-0.6.33-win-x64-portable.exe) |
-| Windows x64 完整解压版 | [YunQiaoAI-0.6.33-win-x64.zip](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.33/YunQiaoAI-0.6.33-win-x64.zip) |
-| macOS Apple M 系列 | [YunQiaoAI-0.6.33-mac-arm64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.33/YunQiaoAI-0.6.33-mac-arm64.dmg) |
-| macOS Intel | [YunQiaoAI-0.6.33-mac-x64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.33/YunQiaoAI-0.6.33-mac-x64.dmg) |
+| Windows x64 安装版 | [YunQiaoAI-0.6.34-win-x64-setup.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.34/YunQiaoAI-0.6.34-win-x64-setup.exe) |
+| Windows x64 免安装版 | [YunQiaoAI-0.6.34-win-x64-portable.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.34/YunQiaoAI-0.6.34-win-x64-portable.exe) |
+| Windows x64 完整解压版 | [YunQiaoAI-0.6.34-win-x64.zip](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.34/YunQiaoAI-0.6.34-win-x64.zip) |
+| macOS Apple M 系列 | [YunQiaoAI-0.6.34-mac-arm64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.34/YunQiaoAI-0.6.34-mac-arm64.dmg) |
+| macOS Intel | [YunQiaoAI-0.6.34-mac-x64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.34/YunQiaoAI-0.6.34-mac-x64.dmg) |
 
-更新内容见 [0.6.33 版本说明](docs/RELEASE-0.6.33.md)。
+更新内容见 [0.6.34 版本说明](docs/RELEASE-0.6.34.md)。
 
-macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.33/YunQiaoAI-0.6.33-mac-arm64.zip) 和 [Intel ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.33/YunQiaoAI-0.6.33-mac-x64.zip)，可完整解压后将 `YunQiaoAI.app` 放入“应用程序”；一般优先使用 DMG。[SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.33/SHA256SUMS.txt) 可用于核对下载文件是否完整。
+macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.34/YunQiaoAI-0.6.34-mac-arm64.zip) 和 [Intel ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.34/YunQiaoAI-0.6.34-mac-x64.zip)，可完整解压后将 `YunQiaoAI.app` 放入“应用程序”；一般优先使用 DMG。[SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.34/SHA256SUMS.txt) 可用于核对下载文件是否完整。
 
 需要体验开发构建时，打开 [GitHub Actions 的 build 页面](https://github.com/jxb412/yunqiao.me/actions/workflows/build.yml)，选择对应平台已成功完成的构建，在 **Artifacts** 中下载；通常需要登录 GitHub，下载后先解压外层压缩包。开发构建可能包含尚未正式发布的改动。
 
@@ -89,7 +89,7 @@ macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/rele
 点 **取消**。当前发布包未使用 Apple Developer ID 发布签名。这条提示也可能由文件损坏引起，请先检查下载的原始文件。
 
 1. 打开 Mac 的“终端”，输入 `/usr/bin/shasum -a 256`，按一次空格。把下载的 **DMG 或 ZIP 文件**拖进终端，再按回车。
-2. 在同一版本的校验清单中找到**完全相同的文件名**，对照行首的 64 位校验值。若不一致，重新从项目发布页下载。若 macOS 明确提示“将损坏你的电脑”或“包含恶意软件”，请停止安装。[本版 SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.33/SHA256SUMS.txt)
+2. 在同一版本的校验清单中找到**完全相同的文件名**，对照行首的 64 位校验值。若不一致，重新从项目发布页下载。若 macOS 明确提示“将损坏你的电脑”或“包含恶意软件”，请停止安装。[本版 SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.34/SHA256SUMS.txt)
 3. 校验一致后，从这份 DMG 或完整解压后的 ZIP 把 `YunQiaoAI.app` 拖入 **应用程序**。使用 DMG 时请先推出安装盘，再从“应用程序”打开云桥。
 4. 若仍显示同一条“已损坏”提示，可在终端运行以下两行。第一行只移除这个应用内的下载隔离标记，第二行启动云桥。
 
@@ -117,7 +117,7 @@ macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/rele
 打开 PowerShell，进入准备存放项目的目录，依次执行：
 
 ```powershell
-git clone --branch v0.6.33 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
+git clone --branch v0.6.34 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
 cd yunqiao.me
 npx.cmd --yes pnpm@9 install --frozen-lockfile --prod=false
 npm.cmd start
@@ -130,7 +130,7 @@ npm.cmd start
 打开“终端”，进入准备存放项目的目录，依次执行：
 
 ```bash
-git clone --branch v0.6.33 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
+git clone --branch v0.6.34 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
 cd yunqiao.me
 npx --yes pnpm@9 install --frozen-lockfile --prod=false
 npm start

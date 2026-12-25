@@ -314,6 +314,36 @@ try {
       assert.equal(read(originalFile), original);
     }
   });
+  await check('刷新原生目录时保留 Astra 新增的 persistent 档位和用户原有模型选择', async () => {
+    const f = fixture('astra-persistent-refresh');
+    const id = 'gpt-6.3-astra';
+    const cached = json(f.cache);
+    const astra = native(`official/${id}`);
+    cached.models.push(astra);
+    write(f.cache, JSON.stringify(cached));
+    f.store.saveProvider({ id: f.provider.id, models: [...f.provider.models, { id, contextWindow: 272000 }] });
+    const connected = await f.connect(); assert(connected.ok, connected.message);
+    const beforeConfig = read(f.config), file = f.catalog;
+    const before = json(file).models;
+    const slug = `${f.provider.id}/${id}`;
+    assert.equal(parse(beforeConfig).model, `${f.provider.id}/gpt-5.4`);
+    assert.equal(parse(beforeConfig).model_reasoning_effort, 'xhigh');
+    assert.deepEqual(before.find(m => m.slug === slug).supported_reasoning_levels, astra.supported_reasoning_levels);
+    astra.supported_reasoning_levels.push({ effort: 'persistent', description: 'Keep working on long-running tasks' });
+    write(f.cache, JSON.stringify(cached));
+    await guardOfficialFiles(() => api.refreshGatewayModelCatalog(f.store));
+    const after = json(file).models;
+    assert.deepEqual(after.map(m => m.slug), before.map(m => m.slug));
+    assert.deepEqual(after.find(m => m.slug === slug).supported_reasoning_levels, astra.supported_reasoning_levels);
+    assert.equal(after.find(m => m.slug === slug).default_reasoning_level, 'medium');
+    assert.deepEqual(after.filter(m => m.slug !== slug), before.filter(m => m.slug !== slug));
+    assert.equal(read(f.config), beforeConfig);
+    assert.equal(f.store.listAgents()['codex-cli'].model, 'gpt-5.4');
+    const refreshed = read(file);
+    api.refreshGatewayModelCatalog(f.store);
+    assert.equal(read(file), refreshed);
+    assert.equal(read(f.config), beforeConfig);
+  });
   await check('刷新反映模型新增删除，且不会覆盖外部目录或直连', async () => {
     const f = fixture('refresh'), result = await f.connect(); assert(result.ok, result.message);
     f.store.saveProvider({ id: f.provider.id, models: [{ id: 'gpt-5.4', contextWindow: 128000 }, { id: 'new-text' }] });

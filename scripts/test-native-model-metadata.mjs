@@ -60,6 +60,46 @@ try {
     assert.equal(api.validatedNativeModel(native('gpt-5.4', { input_modalities: ['text', 'audio'] })), undefined);
     assert.equal(api.validatedNativeModel(native('gpt-6.3-astra', { input_modalities: ['audio'] })), undefined);
   });
+  check('Astra preserves declared persistent effort without granting it to other models', () => {
+    const id = 'gpt-6.3-astra';
+    const levels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'].map(effort => ({
+      effort, description: effort === 'persistent' ? 'Keep working on long-running tasks' : effort,
+    }));
+    for (const slug of [id, `official/${id}`, `openai/${id}`]) {
+      for (const defaultLevel of ['medium', 'persistent']) {
+        const template = native(slug, { supported_reasoning_levels: levels, default_reasoning_level: defaultLevel });
+        const actual = api.validatedNativeModel(template);
+        assert.deepEqual(actual?.supported_reasoning_levels, levels);
+        assert.equal(actual?.default_reasoning_level, defaultLevel);
+        const catalog = api.buildGatewayModelCatalog({ ...provider, models: [{ id }] }, [template]);
+        assert.equal(catalog?.models[0].slug, `${provider.id}/${id}`);
+        assert.deepEqual(catalog.models[0].supported_reasoning_levels, levels);
+        assert.equal(catalog.models[0].default_reasoning_level, defaultLevel);
+      }
+    }
+    for (const slug of ['gpt-5.4', 'gpt-6-astra', 'gpt-6.3-astra-preview', `relay/${id}`]) {
+      assert.equal(api.validatedNativeModel(native(slug, { supported_reasoning_levels: levels })), undefined);
+      assert.equal(api.validatedNativeModel(native(slug, { default_reasoning_level: 'persistent' })), undefined);
+    }
+    assert.equal(api.validatedNativeModel(native(id, { supported_reasoning_levels: [{ effort: 'unknown', description: 'Unknown' }] })), undefined);
+    assert.equal(api.validatedNativeModel(native(id, { supported_reasoning_levels: [{ effort: 'persistent', description: 42 }] })), undefined);
+    const ordinary = native(id);
+    const unchanged = api.buildGatewayModelCatalog({ ...provider, models: [{ id }] }, [ordinary]);
+    assert.deepEqual(unchanged.models[0].supported_reasoning_levels, ordinary.supported_reasoning_levels);
+    assert.equal(unchanged.models[0].default_reasoning_level, 'medium');
+  });
+  check('Astra persistent effort still respects explicit reasoning disablement', () => {
+    const id = 'gpt-6.3-astra';
+    const template = native(id, { default_reasoning_level: 'persistent',
+      supported_reasoning_levels: [{ effort: 'persistent', description: 'Keep working on long-running tasks' }] });
+    for (const override of [{ capabilities: { thinking: false } }, { thinkingField: 'none' }]) {
+      const catalog = api.buildGatewayModelCatalog({ ...provider, models: [{ id, ...override }] }, [template]);
+      assert.deepEqual(catalog?.models[0].supported_reasoning_levels, []);
+      assert.equal(catalog.models[0].default_reasoning_level, null);
+    }
+    assert.equal(template.default_reasoning_level, 'persistent');
+    assert.equal(template.supported_reasoning_levels[0].effort, 'persistent');
+  });
   check('changing vision in the gateway catalog only changes the image modality', () => {
     const id = 'gpt-6.3-astra';
     for (const [declared, vision, expected] of [
