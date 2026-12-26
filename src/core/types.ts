@@ -52,6 +52,9 @@ export interface Usage {
   reasoningTokens?: number;
 }
 
+// Native picker levels can exceed the defaults supported by Codex config.toml.
+export const CODEX_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
+
 /** 统一请求：无论来自哪个客户端协议 */
 export interface IRRequest {
   model: string;
@@ -64,7 +67,7 @@ export interface IRRequest {
   topP?: number;
   stop?: string[];
   stream: boolean;
-  reasoning?: 'off' | 'low' | 'medium' | 'high';
+  reasoning?: 'off' | (typeof CODEX_REASONING_EFFORTS)[number];
   /** 客户端原始 body，插件中间件可以看到 */
   raw?: unknown;
   /** 客户端会话指纹，用于把同一会话钉在同一账号上（缓存命中） */

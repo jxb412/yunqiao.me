@@ -30,7 +30,7 @@ const check = async (name, fn) => { await fn(); passed++; console.log('PASS ' + 
 try {
   const application = path.join(root, 'application'), home = path.join(root, 'clients');
   const bundle = path.join(application, 'api.cjs');
-  await build({ stdin: { contents: "export * from './src/core/readOnlyJobs.ts';export {runAction} from './src/core/actions.ts';export {AuroraStore} from './src/core/store/index.ts';export {desktopInfo} from './src/core/injector.ts';export {detectAllAsync,detectDesktopAsync} from './src/core/agents/detectionAsync.ts';export {configureDesktopPath,detectReset} from './src/core/agents/adapters.ts';", resolveDir: base, loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  await build({ stdin: { contents: "export * from './src/core/readOnlyJobs.ts';export {runAction} from './src/core/actions.ts';export {REMOTE_ACTIONS} from './src/core/gateway/security.ts';export {AuroraStore} from './src/core/store/index.ts';export {desktopInfo} from './src/core/injector.ts';export {detectAllAsync,detectDesktopAsync} from './src/core/agents/detectionAsync.ts';export {configureDesktopPath,detectReset} from './src/core/agents/adapters.ts';", resolveDir: base, loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   for (const [input, output] of [['src/core/readOnlyWorker.ts', 'read-only-worker.cjs'], ['src/core/agents/detectionWorker.ts', 'detection-worker.cjs']]) {
     await build({ entryPoints: [path.join(base, input)], outfile: path.join(application, output), bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   }
@@ -147,6 +147,34 @@ try {
       write(path.join(sessions, 'fresh.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id: 'fresh-fixture' } }));
       assert.equal((await api.scanSessionsAsync()).length, 262);
     } finally { clearInterval(timer); }
+  });
+  await check('Codex usage runs in a desktop-only worker with trusted roots and bounded date ranges', async () => {
+    const tempHome = path.join(root, 'usage-clients'), untrusted = path.join(root, 'untrusted-store');
+    const instance = dir => path.join(dir, 'codex-instances', 'f357e60d-6c9f-43d4-8e15-943699278341', 'codex', 'archived_sessions', 'instance.jsonl');
+    function fixture(id, daysAgo, input) {
+      const date = new Date(); date.setDate(date.getDate() - daysAgo);
+      return [{ type: 'session_meta', payload: { id, cwd: 'PRIVATE_PATH', model: 'fixture' } },
+        { type: 'event_msg', timestamp: date.toISOString(), payload: { type: 'token_count',
+          info: { last_token_usage: { input_tokens: input, output_tokens: 1 } } } }].map(JSON.stringify).join('\n');
+    }
+    write(path.join(tempHome, '.codex', 'sessions', 'main.jsonl'), fixture('private-main', 1, 4));
+    write(instance(store.dir), fixture('private-instance', 8, 8));
+    write(instance(untrusted), fixture('private-injected', 1, 9000));
+    const open = fs.opendirSync;
+    let mainThreadCalls = 0;
+    fs.opendirSync = function (...args) { mainThreadCalls++; return open.apply(this, args); };
+    process.env.AURORA_CLIENT_HOME = tempHome;
+    try {
+      assert.equal(api.REMOTE_ACTIONS.has('usage.codexLocal'), false);
+      const request = days => api.runAction(deps, 'usage.codexLocal', { days, dir: untrusted, storeDir: untrusted });
+      const [short, yesterday, fallback] = await Promise.all([request(7), request('yesterday'), request({ days: 7 })]);
+      assert.equal(short.totals.inputTokens, 4);
+      assert.equal(yesterday.totals.inputTokens, 4);
+      assert.equal(fallback.totals.inputTokens, 12);
+      assert.equal(fallback.readIncomplete, false);
+      assert.doesNotMatch(JSON.stringify(fallback), /private-|PRIVATE_PATH|jsonl|codex-instances/);
+      assert.equal(mainThreadCalls, 0);
+    } finally { fs.opendirSync = open; process.env.AURORA_CLIENT_HOME = home; }
   });
   await check('Worker reads retain the session path boundary and reject an unlisted worker operation', async () => {
     await assert.rejects(api.readSessionAsync(outside), /路径|目录/);

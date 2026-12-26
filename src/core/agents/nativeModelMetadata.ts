@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { codexConfigPath } from '../codex.js';
+import { CODEX_REASONING_EFFORTS } from '../types.js';
 
 const MAX_CACHE_BYTES = 12 * 1024 * 1024;
 const MAX_TEMPLATE_BYTES = 512 * 1024;
@@ -21,8 +22,7 @@ const messageFields = new Set([
   'persistent_instructions', 'tools', 'approvals', 'collaboration_modes', 'auto_review', 'permissions',
   'multi_agent', 'token_budget', 'guardian_v2', 'confirmation_policies',
 ]);
-// Keep native picker values separate from the defaults users can write to config.toml.
-const efforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+const efforts = new Set(CODEX_REASONING_EFFORTS);
 const booleanFields = [
   'supports_parallel_tool_calls', 'supports_reasoning_summaries', 'supports_reasoning_summary_parameter',
   'supports_search_tool', 'supports_tool_search', 'supports_image_detail_original', 'include_skills_usage_instructions',

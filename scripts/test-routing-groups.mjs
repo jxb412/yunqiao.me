@@ -24,6 +24,11 @@ const upstream = http.createServer(async (req, res) => {
   if (behavior.invalidJson) { res.writeHead(200, { 'content-type': 'application/json' }); res.end('invalid JSON fixture'); return; }
   const stream = body.stream || /:streamGenerateContent/.test(req.url), text = '来自 ' + slot + ' 的测试回答';
   if (stream) {
+    if (behavior.brokenTool) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const event = { choices: [{ delta: { tool_calls: [{ index: 0, id: 'tool', type: 'function', function: { name: 'test', arguments: '{"broken":' } }] }, finish_reason: 'tool_calls' }] };
+      res.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`); return;
+    }
     const encoder = api.createEncoder(format, { requestId: 'fixture-request', model, clientModel: model, upstreamFormat: format });
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(encoder.push({ type: 'start', id: 'fixture-request', model }));
@@ -50,7 +55,12 @@ try {
     const store = new api.AuroraStore(path.join(root, 'store-' + ++sequence));
     store.saveSettings({ gatewayToken: 'fixture-gateway-token', maskSecrets: false, logRequests: true, maxRetries: 0, requestTimeoutMs: 5000, firstByteTimeoutMs: 2000 });
     const gateway = active = new api.GatewayServer({ store }); await gateway.start('127.0.0.1', 0);
-    const url = `http://127.0.0.1:${gateway.getStatus().port}`, deps = { store, dataDir: store.dir, platform: process.platform, gatewayStatus: () => gateway.getStatus(), gatewayUrl: () => url };
+    let url = `http://127.0.0.1:${gateway.getStatus().port}`;
+    const deps = { store, dataDir: store.dir, platform: process.platform, gatewayStatus: () => gateway.getStatus(), gatewayUrl: () => url };
+    const restart = async () => {
+      await gateway.stop(); await gateway.start('127.0.0.1', 0);
+      url = `http://127.0.0.1:${gateway.getStatus().port}`;
+    };
     const provider = (slot, options = {}) => {
       behaviors.set(slot, { format: options.format || 'openai-chat', ...options.behavior });
       const saved = store.saveProvider({ name: slot, format: options.format || 'openai-chat', baseUrl: upstreamUrl + '/' + slot + '/v1', enabled: true,
@@ -67,11 +77,13 @@ try {
       const body = protocol === 'openai-responses' ? { model, input: 'hello', stream }
         : protocol === 'gemini' ? { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
         : { model, messages: [{ role: 'user', content: 'hello' }], max_tokens: 32, stream };
-      const response = await fetch(url + endpoint, { method: 'POST', headers: { authorization: 'Bearer fixture-gateway-token', 'content-type': 'application/json', 'x-aurora-agent': 'Codex' }, body: JSON.stringify(body) });
+      if (options.metadata) body.metadata = options.metadata;
+      Object.assign(body, options.body);
+      const response = await fetch(url + endpoint, { method: 'POST', headers: { authorization: 'Bearer fixture-gateway-token', 'content-type': 'application/json', 'x-aurora-agent': 'Codex', ...options.headers }, body: JSON.stringify(body) });
       const text = await response.text(); let json; try { json = JSON.parse(text); } catch {}
       return { status: response.status, text, json, headers: response.headers };
     };
-    try { await fn({ store, gateway, deps, provider, group, request, url }); passed++; console.log('PASS ' + label); }
+    try { await fn({ store, gateway, deps, provider, group, request, url, restart }); passed++; console.log('PASS ' + label); }
     finally { await gateway.stop(); active = undefined; }
   }
   await check('Saved group alias selects its explicit member model and returns a stable JSON model name', async f => {
@@ -92,6 +104,128 @@ try {
     const a = f.provider('a', { keys: 3 }), b = f.provider('b'); await f.group([a, b], { mode: 'rotate' });
     for (let i = 0; i < 6; i++) assert.equal((await f.request()).status, 200);
     assert.deepEqual(records.map(record => record.slot), ['a', 'b', 'a', 'b', 'a', 'b']); assert.equal(new Set(records.filter(record => record.slot === 'a').map(record => record.key)).size, 3);
+  });
+  const session = { headers: { 'session-id': 'private-session-123' } };
+  await check('Native Codex thread headers take precedence over a shared session ID and body metadata', async f => {
+    await f.group([f.provider('a'), f.provider('b')], { mode: 'rotate', sessionAffinity: 'memory' });
+    for (const thread of ['one', 'two', 'two', 'one']) {
+      await f.request(undefined, { protocol: 'openai-responses', metadata: { thread_id: 'shared' },
+        headers: { 'x-codex-thread-id': 'invalid id', 'thread-id': thread, 'session-id': 'shared' } });
+    }
+    assert.deepEqual(records.map(r => r.slot), ['a', 'b', 'b', 'a']);
+  });
+  await check('Gemini rejects malformed tool arguments without logging success or pinning the supplier', async f => {
+    await f.group([f.provider('a', { behavior: { brokenTool: true } }), f.provider('b')], { mode: 'rotate', sessionAffinity: 'memory' });
+    const first = await f.request(undefined, { ...session, protocol: 'gemini', stream: true });
+    assert.match(first.text, /不完整的工具参数/);
+    assert.equal(f.store.recentRequests(1)[0].status, 502);
+    await f.request(undefined, session);
+    assert.deepEqual(records.map(r => r.slot), ['a', 'b']);
+  });
+  for (const [protocol, body, limit] of [
+    ['openai-chat', { max_tokens: 5000 }, b => b.max_tokens],
+    ['openai-responses', {}, b => b.max_output_tokens],
+    ['anthropic', { max_tokens: 5000, thinking: { type: 'enabled', budget_tokens: 4000 } }, b => b.max_tokens],
+    ['gemini', { generationConfig: { temperature: 0.42 } }, b => b.generationConfig.maxOutputTokens],
+  ]) await check('Native ' + protocol + ' applies group output cap without losing opaque request fields', async f => {
+    const a = f.provider('a', { format: protocol });
+    const g = await f.group([a], { maxOutput: 2048 });
+    assert.equal((await f.request(undefined, { protocol, body: { ...body, opaque: 'retained' } })).status, 200);
+    const sent = records.at(-1).body;
+    assert.equal(limit(sent), 2048); assert.equal(sent.opaque, 'retained');
+    if (protocol === 'gemini') assert.equal(sent.generationConfig.temperature, 0.42);
+    if (protocol === 'anthropic') assert.equal(sent.thinking.budget_tokens, 2047);
+    for (const invalid of [0, 1.5, -3, '4096']) assert.throws(() => f.store.saveGroup({ id: g.id, maxOutput: invalid }), /最大输出/);
+    f.store.saveGroup({ id: g.id, maxOutput: null });
+    await f.request(undefined, { protocol, body });
+    assert.equal(limit(records.at(-1).body), limit(body));
+  });
+  await check('Output caps follow each failover candidate and never raise a smaller client limit', async f => {
+    const a = f.provider('a', { models: [{ id: 'model-a', maxOutput: 1100 }], behavior: { status: 503 } });
+    const b = f.provider('b', { format: 'openai-responses' });
+    await f.group([a, b], { maxOutput: 2048 });
+    for (const amount of [8192, 512]) {
+      assert.equal((await f.request(undefined, { body: { max_completion_tokens: amount } })).status, 200);
+      assert.equal(records.at(-2).body.max_completion_tokens, Math.min(1100, amount));
+      assert.equal(records.at(-2).body.max_tokens, undefined);
+      assert.equal(records.at(-1).body.max_output_tokens, Math.min(2048, amount));
+    }
+  });
+  await check('Legacy and anonymous traffic rotates without sticky routing or using account identifiers', async f => {
+    const a = f.provider('a'), b = f.provider('b');
+    const g = await f.group([a, b], { mode: 'rotate' });
+    for (let n = 0; n < 2; n++) await f.request(undefined, session);
+    await assert.rejects(api.runAction(f.deps, 'group.save', { id: g.id, sessionAffinity: 'forever' }), /会话固定方式/);
+    f.store.saveGroup({ id: g.id, sessionAffinity: '30d' });
+    for (let n = 0; n < 2; n++) await f.request(undefined, { headers: { 'session-id': 'invalid id' }, metadata: { user_id: 'same-user' } });
+    assert.deepEqual(records.map(r => r.slot), ['a', 'b', 'a', 'b']);
+    assert(!fs.existsSync(path.join(f.store.dir, 'group-affinity.json')));
+  });
+  await check('Same conversation keeps its member but rotates keys and leaves the next new conversation its turn', async f => {
+    const a = f.provider('a', { keys: 2 }), b = f.provider('b');
+    const g = await f.group([a, b], { mode: 'rotate', sessionAffinity: 'memory' });
+    await f.request(undefined, { ...session, stream: true, protocol: 'openai-responses' });
+    await f.request('group/' + g.id, { headers: { 'thread-id': 'private-session-123' } });
+    await f.request(undefined, { headers: { 'x-session-id': 'other-session' } });
+    await f.request(undefined, { metadata: { thread_id: 'other-session' } });
+    assert.deepEqual(records.map(r => r.slot), ['a', 'a', 'b', 'b']);
+    assert.notEqual(records[0].key, records[1].key);
+    assert(!fs.existsSync(path.join(f.store.dir, 'group-affinity.json')));
+    await f.restart();
+    await f.request(undefined, { headers: { 'x-session-id': 'other-session' } });
+    assert.equal(records.at(-1).slot, 'a');
+  });
+  await check('Successful fallback survives restart, expires after 30 days and stores only hashes and time', async f => {
+    const a = f.provider('a', { behavior: { status: 503 } }), b = f.provider('b');
+    await f.group([a, b], { sessionAffinity: '30d' });
+    assert.equal((await f.request(undefined, session)).status, 200);
+    behaviors.set('a', {}); await f.restart();
+    await f.request(undefined, session);
+    assert.deepEqual(records.map(r => r.slot), ['a', 'b', 'b']);
+    const file = path.join(f.store.dir, 'group-affinity.json'), entries = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(entries.length, 1);
+    assert.deepEqual(Object.keys(entries[0]).sort(), ['at', 'id', 'member']);
+    for (const field of ['id', 'member']) assert.match(entries[0][field], /^[a-f0-9]{64}$/);
+    assert.equal(f.store.recentRequests(1)[0].threadId, undefined);
+    entries[0].at -= 30 * 86400000;
+    fs.writeFileSync(file, JSON.stringify(entries)); await f.restart(); await f.request(undefined, session);
+    assert.equal(records.at(-1).slot, 'a');
+  });
+  await check('Turning affinity off and back on cannot revive earlier selections', async f => {
+    const a = f.provider('a', { behavior: { status: 503 } }), b = f.provider('b');
+    const g = await f.group([a, b], { sessionAffinity: '30d' });
+    await f.request(undefined, session); behaviors.set('a', {});
+    f.store.saveGroup({ id: g.id, sessionAffinity: 'off' });
+    f.store.saveGroup({ id: g.id, sessionAffinity: '30d' });
+    await f.restart(); await f.request(undefined, session);
+    assert.equal(records.at(-1).slot, 'a');
+  });
+  await check('Truncated streams and invalid JSON cannot pin the attempted member', async f => {
+    const a = f.provider('a'), b = f.provider('b');
+    await f.group([a, b], { mode: 'rotate', sessionAffinity: '30d' });
+    behaviors.set('a', { truncated: true }); behaviors.set('b', { invalidJson: true });
+    await f.request(undefined, { ...session, stream: true }); await f.request(undefined, session);
+    assert.deepEqual(records.map(r => r.slot), ['a', 'b']);
+    assert(!fs.existsSync(path.join(f.store.dir, 'group-affinity.json')));
+  });
+  await check('A bound member is filtered again on every turn and replaced on success', async f => {
+    const a = f.provider('a'), b = f.provider('b');
+    const g = await f.group([a, b], { mode: 'weight', sessionAffinity: 'memory' });
+    await f.request(undefined, session);
+    f.store.saveGroup({ id: g.id, members: [{ ...g.members[0], weight: 0 }, g.members[1]] });
+    await f.request(undefined, session);
+    f.store.saveGroup({ id: g.id, members: g.members });
+    await f.request(undefined, session);
+    f.store.saveProvider({ id: b.id, enabled: false }); await f.request(undefined, session);
+    assert.deepEqual(records.map(r => r.slot), ['a', 'b', 'b', 'a']);
+  });
+  await check('Route cache save failure keeps the good response, memory binding and a visible warning', async f => {
+    const a = f.provider('a'), b = f.provider('b');
+    await f.group([a, b], { mode: 'rotate', sessionAffinity: '30d' });
+    fs.mkdirSync(path.join(f.store.dir, 'group-affinity.json'));
+    for (let n = 0; n < 2; n++) assert.equal((await f.request(undefined, session)).status, 200);
+    assert.deepEqual(records.map(r => r.slot), ['a', 'a']);
+    assert.match(f.gateway.getStatus().lastError, /会话固定/);
   });
   await check('Weighted HTTP routing honors the configured ratio independently of key count', async f => {
     const a = f.provider('a', { keys: 3 }), b = f.provider('b');

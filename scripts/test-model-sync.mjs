@@ -211,7 +211,7 @@ try {
     assert(!JSON.stringify(observed.at(-1)).includes('old-')); assert.equal(observed.length, 3);
     passed += 3; console.log('PASS origin isolation for full drafts, partial saves and explicit replacement credentials');
   } finally { destination.closeAllConnections(); await new Promise(resolve => destination.close(resolve)); }
-  async function checkPages(format, pageResponse, verify) {
+  async function checkPages(format, pageResponse, verify, suffix = '') {
     const pages = [];
     const upstream = http.createServer((request, response) => {
       const url = new URL(request.url, 'http://localhost');
@@ -223,7 +223,7 @@ try {
     await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
     try {
       const provider = store.saveProvider({ name: 'paged catalog', format,
-        baseUrl: `http://127.0.0.1:${upstream.address().port}/relay`, models: [{ id: 'kept', inputPrice: 3 }],
+        baseUrl: `http://127.0.0.1:${upstream.address().port}/relay${suffix}`, models: [{ id: 'kept', inputPrice: 3 }],
         apiKeys: [{ id: 'fixture', key: 'paging-fixture', label: '', enabled: true, weight: 1 }] });
       const result = await fetchProviderModels({ store }, { providerId: provider.id });
       verify({ result, pages, saved: store.getProvider(provider.id).models });
@@ -231,6 +231,12 @@ try {
     } finally { upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve)); }
   }
   const token = 'opaque/+&=?%';
+  for (const [suffix, expected] of [['/v1beta/openai/v1/', '/relay/v1beta/models'], ['/v1alpha', '/relay/v1alpha/models']]) {
+    await checkPages('gemini', () => ({ body: { models: [{ name: 'models/fixture' }] } }), ({ result, pages }) => {
+      assert.equal(result.ok, true);
+      assert.deepEqual(pages.map(p => p.path), [expected]);
+    }, suffix);
+  }
   await checkPages('gemini', page => ({ body: page === 1 ? { models: [], nextPageToken: token }
     : { models: [{ name: 'models/gemini-page-two', inputTokenLimit: 48000 }, { name: 'models/kept' }] } }), ({ result, pages, saved }) => {
     assert.equal(result.ok, true); assert.equal(result.added, 1);

@@ -1,4 +1,5 @@
-import type { AuroraStore, ApiKey, Provider, ProviderModel, RouteMode } from '../store/index.js';
+import type { AuroraStore, ApiKey, Provider, ProviderModel, RouteMode, RoutingGroup } from '../store/index.js';
+import { SessionAffinity } from './sessionAffinity.js';
 import { nowIso } from '../util.js';
 import { configuredProviderKeys } from '../providerCredentials.js';
 
@@ -14,6 +15,8 @@ export interface ResolveResult {
   requested: string;
   candidates: Candidate[];
   matchedGroup?: string;
+  maxOutput?: number;
+  rememberMember?: (candidate: Candidate) => void;
   reason: string;
   retries?: number;
 }
@@ -28,7 +31,8 @@ export class Router {
   private volatileCooldowns = new Map<string, { key: string; until: number }>();
   persistenceWarning?: string;
 
-  constructor(private store: AuroraStore) {}
+  readonly affinity: SessionAffinity;
+  constructor(private store: AuroraStore) { this.affinity = new SessionAffinity(store); }
 
   private keysOf(p: Provider): ApiKey[] {
     const now = Date.now();
@@ -85,7 +89,7 @@ export class Router {
       : '历史兼容连接指定的供应商没有可用密钥，或密钥正在冷却' };
   }
 
-  resolveModel(requested: string): ResolveResult {
+  resolveModel(requested: string, session?: string): ResolveResult {
     const providers = this.store.listProviders().filter((p) => p.enabled);
     const groups = this.store.listGroups().filter((g) => g.enabled);
 
@@ -96,11 +100,14 @@ export class Router {
       ? groups.find((g) => g.id === groupKey || g.name === groupKey)
       : groups.find((g) => g.name === requested || g.id === requested);
     if (group) {
-      const candidates = this.expandGroup(group, providers);
+      const affinity = this.affinity.forSession(group, session);
+      const candidates = this.expandGroup(group, providers, affinity?.matches);
       return {
           requested,
           candidates,
+          rememberMember: affinity?.remember,
           matchedGroup: group.name,
+          maxOutput: group.maxOutput ?? undefined,
           reason: `命中分组「${group.name}」（${MODE_LABEL[group.mode]}）`,
           retries: group.retries,
         };
@@ -168,7 +175,7 @@ export class Router {
     };
   }
 
-  private expandGroup(group: { members: any[]; mode: RouteMode; id: string }, providers: Provider[]): Candidate[] {
+  private expandGroup(group: RoutingGroup, providers: Provider[], matches?: (candidate: Candidate) => boolean): Candidate[] {
     const members: Array<{ candidates: Candidate[]; weight: number }> = [];
     for (const member of group.members) {
       // Zero explicitly removes a member from weighted traffic, including failover.
@@ -196,22 +203,25 @@ export class Router {
         return true;
       });
     };
+    // Check affinity only after filtering removed models, disabled keys and zero weights.
+    const bound = matches && members.find(member => matches(member.candidates[0]));
+    const promote = (items: Candidate[]) => unique(bound ? [...bound.candidates, ...items] : items);
     switch (group.mode) {
       case 'weight':
       case 'rotate': {
         const n = this.counters.get(`grp:${group.id}`) ?? 0;
-        this.counters.set(`grp:${group.id}`, n + 1);
+        if (!bound) this.counters.set(`grp:${group.id}`, n + 1);
         // Group weights choose a member; API key count must not increase its traffic share.
         let slot = n % members.reduce((sum, member) => sum + member.weight, 0);
         let off = 0;
         while (off < members.length - 1 && slot >= members[off].weight) slot -= members[off++].weight;
-        return unique([...members.slice(off), ...members.slice(0, off)].flatMap(member => member.candidates));
+        return promote([...members.slice(off), ...members.slice(0, off)].flatMap(member => member.candidates));
       }
       case 'usage':
       case 'pace':
       case 'smart': {
         const now = Date.now();
-        return unique([...base].sort((a, b) => {
+        return promote([...base].sort((a, b) => {
           if (group.mode === 'usage') {
             const difference = (this.usageCounts.get(a.provider.id) ?? 0) - (this.usageCounts.get(b.provider.id) ?? 0);
             if (difference) return difference;
@@ -237,7 +247,7 @@ export class Router {
       }
       case 'order':
       default:
-        return unique(base);
+        return promote(base);
     }
   }
 

@@ -7,8 +7,9 @@
  *  - DeepSeek、兼容供应商和 Copilot 返回的文字摘要字段名不同
  */
 import type { Block, IRRequest, IRResponse, Message, ProtocolName, StreamEvent, ToolChoice, Usage } from '../types.js';
-import { blocksToText, msgId, openaiToolCallId, stableHash, tokenCount } from '../util.js';
-import { mergeUsage, openAIUsage } from './openaiUsage.js';
+import { blocksToText, msgId, openaiToolCallId, stableHash } from '../util.js';
+import { isChatgptTextModel } from '../modelContext.js';
+import { mergeUsage, openAIUsage, OpenAIUsageStream, readOpenAIUsage } from './openaiUsage.js';
 
 /* ============================ 入站解析 ============================ */
 
@@ -159,6 +160,17 @@ export interface ChatEncodeOptions {
   dropImages?: boolean;
 }
 
+/** Only known OpenAI model families reject the legacy Chat limit field. */
+export function normalizeChatCompletionLimit(body: Record<string, any>) {
+  if (!Object.hasOwn(body, 'max_tokens') || typeof body.model !== 'string') return body;
+  const id = body.model.toLowerCase().replace(/^(?:openai|official)\//, '');
+  const modern = /^o[134](?:-[a-z0-9]+)*$/.test(id)
+    || (/^gpt-5(?:\.\d+)?(?:-[a-z0-9]+)*$/.test(id) && isChatgptTextModel(id));
+  if (!modern) return body;
+  const { max_tokens, ...rest } = body;
+  return { ...rest, max_completion_tokens: rest.max_completion_tokens ?? max_tokens };
+}
+
 const OMITTED_IMAGE = '[图片已省略：该供应商不支持图像输入]';
 
 function chatImagePart(image: Extract<Block, { type: 'image' }>) {
@@ -282,10 +294,10 @@ export function encodeOpenAIChatRequest(ir: IRRequest, opt: ChatEncodeOptions): 
     body.stream_options = { include_usage: true };
   }
   if (ir.reasoning && ir.reasoning !== 'off') {
-    if (opt.thinkingField === 'enable_thinking') body.enable_thinking = true;
+    if (opt.thinkingField === 'enable_thinking') body.enable_thinking = ir.reasoning !== 'none';
     else if (opt.thinkingField !== 'none') body.reasoning_effort = ir.reasoning;
   }
-  return body;
+  return normalizeChatCompletionLimit(body);
 }
 
 /* ============================ 响应解码 ============================ */
@@ -309,13 +321,7 @@ export function parseOpenAIChatResponse(json: any): IRResponse {
     model: json?.model ?? '',
     blocks,
     stopReason: mapFinish(choice.finish_reason, blocks),
-    usage: {
-      inputTokens: tokenCount(json?.usage?.prompt_tokens) ?? 0,
-      outputTokens: tokenCount(json?.usage?.completion_tokens) ?? 0,
-      cacheReadTokens: tokenCount(json?.usage?.prompt_tokens_details?.cached_tokens) ?? tokenCount(json?.usage?.prompt_cache_hit_tokens),
-      cacheWriteTokens: tokenCount(json?.usage?.cache_creation_input_tokens),
-      reasoningTokens: tokenCount(json?.usage?.completion_tokens_details?.reasoning_tokens) ?? 0,
-    },
+    usage: readOpenAIUsage(json?.usage, 'openai-chat'),
   };
 }
 
@@ -342,7 +348,7 @@ const TOOL_BASE = 2;
 
 export class OpenAIChatStreamDecoder {
   private toolIndex = new Map<number, number>();
-  private lastUsage?: Partial<Usage>;
+  private usage = new OpenAIUsageStream('openai-chat');
 
   push(_event: string | undefined, data: string): StreamEvent[] {
     if (!data || data === '[DONE]') return [];
@@ -382,26 +388,8 @@ export class OpenAIChatStreamDecoder {
         out.push({ type: 'tool_delta', index: irIdx, json: tc.function.arguments });
     }
 
-    if (j.usage) {
-      const raw = j.usage;
-      const usage = {
-        inputTokens: tokenCount(raw.prompt_tokens),
-        outputTokens: tokenCount(raw.completion_tokens),
-        cacheReadTokens: tokenCount(raw.prompt_tokens_details?.cached_tokens) ?? tokenCount(raw.prompt_cache_hit_tokens),
-        cacheWriteTokens: tokenCount(raw.cache_creation_input_tokens),
-      };
-      const counters = Object.keys(usage) as (keyof typeof usage)[];
-      if (this.lastUsage && !counters.some(key => (usage[key] ?? 0) > 0)) {
-        // An empty trailing snapshot cannot erase a positive count. A newly reported zero is meaningful.
-        for (const key of counters) {
-          if ((this.lastUsage[key] ?? 0) > 0) usage[key] = undefined;
-        }
-      }
-      if (counters.some(key => usage[key] !== undefined)) {
-        this.lastUsage = mergeUsage(this.lastUsage, usage);
-        out.push({ type: 'usage', usage });
-      }
-    }
+    const usage = this.usage.read(j.usage);
+    if (usage) out.push({ type: 'usage', usage });
     if (choice?.finish_reason)
       out.push({
         type: 'stop',

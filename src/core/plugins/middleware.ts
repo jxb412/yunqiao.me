@@ -1,5 +1,5 @@
 import type { AuroraStore, PluginRecord } from '../store/index.js';
-import type { IRRequest } from '../types.js';
+import { CODEX_REASONING_EFFORTS, type IRRequest } from '../types.js';
 import { Script, createContext } from 'node:vm';
 import { createHash } from 'node:crypto';
 import { promiseHooks } from 'node:v8';
@@ -176,7 +176,7 @@ function validRequest(value: any): value is IRRequest {
     && (value.temperature === undefined || typeof value.temperature === 'number' && Number.isFinite(value.temperature) && value.temperature >= 0 && value.temperature <= 2)
     && (value.topP === undefined || typeof value.topP === 'number' && Number.isFinite(value.topP) && value.topP >= 0 && value.topP <= 1)
     && (value.stop === undefined || Array.isArray(value.stop) && value.stop.every((stop: any) => typeof stop === 'string'))
-    && (value.reasoning === undefined || ['off', 'low', 'medium', 'high'].includes(value.reasoning))
+    && (value.reasoning === undefined || value.reasoning === 'off' || CODEX_REASONING_EFFORTS.includes(value.reasoning))
     && (value.sessionKey === undefined || typeof value.sessionKey === 'string');
 }
 

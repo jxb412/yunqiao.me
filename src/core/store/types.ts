@@ -79,6 +79,10 @@ export interface RoutingGroup {
   id: string;
   name: string;
   mode: RouteMode;
+  sessionAffinity?: 'off' | 'memory' | '30d';
+  maxOutput?: number | null;
+  /** Store-owned generation prevents reusing previous bindings after turning affinity off. */
+  affinityGeneration?: string;
   members: RouteMember[];
   enabled: boolean;
   /** 组内失败重试次数 */
@@ -156,6 +160,8 @@ export interface UsageRecord {
   status: number;
   inputTokens: number;
   outputTokens: number;
+  /** Included in outputTokens when the upstream reports the breakdown. */
+  reasoningTokens?: number;
   cacheRead: number;
   cacheWrite: number;
   cost: number;

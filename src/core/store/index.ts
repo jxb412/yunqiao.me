@@ -57,6 +57,8 @@ function validateProvider(provider: Provider): Provider {
 }
 
 function validateGroup(group: RoutingGroup, providers: Provider[]): RoutingGroup {
+  if (group?.sessionAffinity !== undefined && !['off', 'memory', '30d'].includes(group.sessionAffinity)) throw new Error('会话固定方式无效');
+  if (group?.maxOutput != null && (!Number.isSafeInteger(group.maxOutput) || group.maxOutput <= 0)) throw new Error('分组最大输出须为正整数，留空表示不限制');
   if (!group || typeof group.name !== 'string' || !group.name.trim() || !['order', 'rotate', 'weight', 'usage', 'pace', 'smart'].includes(group.mode)
       || typeof group.enabled !== 'boolean' || !Number.isInteger(group.retries) || group.retries < 0 || group.retries > 10 || !Array.isArray(group.members)) throw new Error('分组名称、路由策略或重试次数无效（重试为 0–10 次）');
   if (group.name.trim().length > 80 || /[\\/?#\u0000-\u001f\u007f]/.test(group.name)) throw new Error('分组名称最多 80 字，不能包含斜线、问号、井号或控制字符');
@@ -298,7 +300,11 @@ export class AuroraStore {
     if (input.id) {
       const idx = list.findIndex((g) => g.id === input.id);
       if (idx >= 0) {
-        list[idx] = validateGroup({ ...list[idx], ...input } as RoutingGroup, this.listProviders());
+        const previous = list[idx];
+        const next = validateGroup({ ...previous, ...input } as RoutingGroup, this.listProviders());
+        next.affinityGeneration = next.sessionAffinity === previous.sessionAffinity ? previous.affinityGeneration
+          : next.sessionAffinity && next.sessionAffinity !== 'off' ? newId('aff_', 12) : undefined;
+        list[idx] = next;
         uniqueGroupNames(list);
         this.groups.write([...list]);
         return list[idx];
@@ -309,6 +315,9 @@ export class AuroraStore {
       id: newId('grp_', 8),
       name: input.name ?? '新分组',
       mode: input.mode ?? 'order',
+      sessionAffinity: input.sessionAffinity,
+      maxOutput: input.maxOutput,
+      affinityGeneration: input.sessionAffinity && input.sessionAffinity !== 'off' ? newId('aff_', 12) : undefined,
       members: input.members ?? [],
       enabled: input.enabled ?? true,
       retries: input.retries ?? 2,

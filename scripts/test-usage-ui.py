@@ -42,7 +42,8 @@ def test_external_cleanup(browser, bundle):
       window.populatedRecent=Array.from({length:72},(_,i)=>({ts,requestId:'isolated-'+i,
         status:200,agent:'isolated-client',providerId:'isolated-provider',providerName:'某某中转站',
         model:'Kimi',requestModel:'Kimi',inputTokens:100,outputTokens:20,cacheRead:0,cacheWrite:0,
-        latencyMs:10,cost:0.01,costKnown:true,attempts:1,reasoningEffort:i===0?'medium':undefined}));
+        latencyMs:10,cost:0.01,costKnown:true,attempts:1,reasoningEffort:i===0?'medium':undefined,
+        reasoningTokens:i===0?8:i===1?0:undefined}));
       window.sourceSummary=structuredClone(window.populatedSummary);
       window.sourceRecent=structuredClone(window.populatedRecent);
       window.setPopulatedSource=()=>{window.sourceSummary=structuredClone(window.populatedSummary);window.sourceRecent=structuredClone(window.populatedRecent);};
@@ -99,6 +100,10 @@ def test_external_cleanup(browser, bundle):
 
         page.get_by_role('button', name='请求日志 (72)', exact=True).click()
         expect(page.get_by_text('medium', exact=True)).to_be_visible()
+        expect(page.get_by_text('含推理 8', exact=True)).to_be_visible()
+        expect(page.get_by_text('含推理 0', exact=True)).to_be_visible()
+        expect(page.locator('td .hint').filter(has_text='含推理')).to_have_count(2)
+        print('PASS Gateway rows keep reasoning detail within output and distinguish zero from unavailable', flush=True)
         page.get_by_role('button', name='概览', exact=True).click()
         baseline = page.evaluate('({...window.calls})')
         page.evaluate('window.setEmptySource()')
@@ -136,9 +141,86 @@ def test_external_cleanup(browser, bundle):
         empty()
         expect(page.get_by_role('alert')).to_have_count(0)
         print('PASS Failed reads preserve the last valid billing state with visible errors; the next successful poll clears stale data', flush=True)
+        test_local_usage(page)
         assert errors == [], errors
     finally:
         page.close()
+
+
+def test_local_usage(page):
+    """Use deferred replies so an old date range can finish after the active range."""
+    page.evaluate("""() => {
+      const invoke=window.aurora.invoke;
+      window.localRequests=[];
+      window.aurora.invoke=(action,payload)=>action==='usage.codexLocal'
+        ? new Promise((resolve,reject)=>window.localRequests.push({payload,resolve,reject}))
+        : invoke(action,payload);
+      const main={calls:1,inputTokens:100,outputTokens:20,cacheRead:0,cacheReports:1,reasoningTokens:8,reasoningReports:1};
+      const sub={calls:1,inputTokens:50,outputTokens:5,cacheRead:0,cacheReports:0,reasoningTokens:0,reasoningReports:0};
+      const totals={...main,calls:2,inputTokens:150,outputTokens:25};
+      window.localData={totals,byRole:[{...main,role:'main'},{...sub,role:'subagent'}],
+        byModel:[{...totals,model:'local-test'}],byDay:[{...totals,day:'2026-12-25'}],
+        readIncomplete:false,scannedFiles:3};
+      window.localEmpty={totals:{calls:0},byRole:[],byModel:[],byDay:[],readIncomplete:false,scannedFiles:0};
+    }""")
+    button = lambda name: page.get_by_role('button', name=name, exact=True)
+    row = lambda label: page.get_by_role('row').filter(has=page.get_by_role('cell', name=label, exact=True)).locator('td')
+    button('本机 Codex').click()
+    expect(button('扫描中…')).to_be_disabled()
+    expect(page.get_by_text('已知价格估算', exact=True)).to_have_count(0)
+    button('7 天').click()
+    page.wait_for_function('window.localRequests.length===2')
+    page.evaluate('window.localRequests[1].resolve(window.localData)')
+    expect(page.locator('.stat')).to_have_text(['总 Token175', '输入（含缓存）150', '输出（含推理）25', '计量记录2'])
+    page.evaluate('window.localRequests[0].resolve(window.localEmpty)')
+    page.clock.run_for(100)
+    expect(row('主会话')).to_have_text(['主会话', '1', '100', '0', '20', '8', '120'])
+    expect(row('子代理')).to_have_text(['子代理', '1', '50', '—', '5', '—', '55'])
+    for label in ['local-test', '2026-12-25']:
+        expect(row(label)).to_have_text([label, '2', '150', '0（部分）', '25', '8（部分）', '175'])
+    expect(page.get_by_text('请勿相加', exact=False)).to_be_visible()
+    print('PASS Local date, model and role breakdowns use measured input and output, including partial and missing counters', flush=True)
+
+    before = page.evaluate('({...window.calls})')
+    page.clock.run_for(24000)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    page.clock.run_for(100)
+    assert page.evaluate('({...window.calls})') == before
+    assert page.evaluate('window.localRequests.map(r=>r.payload)') == [{'days': 14}, {'days': 7}]
+    print('PASS Local view pauses gateway polling, ignores late date replies and never rescans on timers or visibility events', flush=True)
+
+    button('30 天').click()
+    expect(button('扫描中…')).to_be_disabled()
+    page.evaluate("window.localRequests[2].resolve({...window.localData,readIncomplete:true,readWarning:'扫描上限'})")
+    expect(page.get_by_role('alert')).to_contain_text('扫描上限')
+    expect(row('local-test').last).to_have_text('175')
+    button('刷新').click()
+    expect(button('扫描中…')).to_be_disabled()
+    page.evaluate("window.localRequests[3].reject(new Error('PRIVATE_PATH'))")
+    expect(page.get_by_text('下方保留上次结果', exact=False)).to_be_visible()
+    expect(page.get_by_text('PRIVATE_PATH', exact=False)).to_have_count(0)
+    expect(row('local-test').last).to_have_text('175')
+    button('昨天').click()
+    expect(button('扫描中…')).to_be_disabled()
+    page.evaluate("window.localRequests[4].resolve({...window.localEmpty,readIncomplete:true,readWarning:'读取受限'})")
+    expect(page.get_by_role('alert')).to_contain_text('读取受限')
+    expect(page.get_by_text('没有本机 Codex 计量记录', exact=False)).to_have_count(0)
+    expect(page.locator('table')).to_have_count(0)
+    button('刷新').click()
+    expect(button('扫描中…')).to_be_disabled()
+    page.evaluate('window.localRequests[5].resolve(window.localEmpty)')
+    expect(page.get_by_text('没有本机 Codex 计量记录', exact=False)).to_be_visible()
+    expect(page.get_by_role('alert')).to_have_count(0)
+    assert page.evaluate('window.localRequests.map(r=>r.payload.days)') == [14, 7, 30, 30, 'yesterday', 'yesterday']
+    button('7 天').click()
+    expect(button('扫描中…')).to_be_disabled()
+    button('网关请求').click()
+    page.evaluate('window.localRequests[6].resolve(window.localData)')
+    expect(page.get_by_text('已知价格估算', exact=True)).to_be_visible()
+    expect(page.get_by_text('local-test', exact=True)).to_have_count(0)
+    page.clock.run_for(8000)
+    assert page.evaluate('window.calls.summary') >= before['summary'] + 2
+    print('PASS Manual refresh preserves prior local results on failure, partial scans never appear empty and gateway polling resumes', flush=True)
 
 
 def main():
@@ -229,7 +311,7 @@ window.usageRoot.render(<Usage state={{}}/>);"""
             page.close()
             test_external_cleanup(browser, bundle)
             browser.close()
-            print('9 usage-page browser checks passed.', flush=True)
+            print('14 usage-page browser checks passed.', flush=True)
 
 
 if __name__ == '__main__':

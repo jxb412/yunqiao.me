@@ -32,6 +32,7 @@ export default function Groups({ state, reload }: PageProps) {
     if (!name || name.length > 80 || /[\\/?#\u0000-\u001f\u007f]/.test(name)) throw new Error('请填写有效分组名：最多 80 字，不能包含斜线、问号或井号。');
     if (state.groups.some(group => group.id !== g.id && group.name.toLowerCase() === name.toLowerCase())) throw new Error('分组名称已存在，请使用不同名称。');
     if (!Number.isInteger(g.retries) || g.retries! < 0 || g.retries! > 10) throw new Error('失败重试次数须为 0–10 的整数。');
+    if (g.maxOutput != null && (!Number.isSafeInteger(g.maxOutput) || g.maxOutput <= 0)) throw new Error('分组最大输出须为正整数，留空表示不限制。');
     if (g.members?.some(member => !Number.isInteger(member.weight) || member.weight < 0 || member.weight > 1000)) throw new Error('成员权重须为 0–1000 的整数。');
     const saved = await call('group.save', { ...g, name });
     if (saved?.ok === false) throw new Error(saved.message || '分组保存失败');
@@ -101,6 +102,8 @@ export default function Groups({ state, reload }: PageProps) {
                 </span>
               </div>
               <p className="hint">{MODE_HINT[g.mode]} 最多额外尝试 {g.retries} 次。</p>
+              {g.sessionAffinity && g.sessionAffinity !== 'off' && <p className="hint">会话固定 · {g.sessionAffinity === '30d' ? '保留 30 天' : '仅本次运行'}</p>}
+              {g.maxOutput != null && <p className="hint">最大输出 · {g.maxOutput} Token</p>}
               <div className="list">
                 {g.members.map((m, i) => {
                   const p = state.providers.find((x) => x.id === m.providerId);
@@ -195,6 +198,18 @@ export default function Groups({ state, reload }: PageProps) {
             <input className="input" aria-label="失败重试次数" type="number" min={0} max={10} step={1} value={editing.retries ?? 2} onChange={event => setEditing({ ...editing, retries: Number(event.target.value) })} />
           </Field>
 
+          <Field label="分组最大输出（可选）" hint="每次请求按客户端、模型和分组中较低的上限发送。过小可能截断回复或影响推理。">
+            <input className="input" aria-label="分组最大输出" type="number" min={1} step={1} placeholder="留空不设分组上限"
+              value={editing.maxOutput ?? ''} onChange={event => setEditing({ ...editing, maxOutput: event.target.value === '' ? null : Number(event.target.value) })} />
+          </Field>
+          <Field label="会话固定" hint="收到会话 ID 后，优先沿用上次成功的供应商和模型。不可用时按分组策略切换，密钥继续轮换。长期固定从最近成功时算起。">
+            <select className="select" aria-label="会话固定" value={editing.sessionAffinity ?? 'off'}
+              onChange={event => setEditing({ ...editing, sessionAffinity: event.target.value as RoutingGroup['sessionAffinity'] })}>
+              <option value="off">关闭</option>
+              <option value="memory">仅本次运行</option>
+              <option value="30d">长期固定（保留 30 天）</option>
+            </select>
+          </Field>
           <Field label="成员顺序" hint={editing.mode === 'weight' ? '权重为 0–1000 的整数；0 表示不参与本策略。' : '可用上下箭头调整顺序；只有按权重策略使用成员权重。'}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {(editing.members ?? []).map((m, i) => (

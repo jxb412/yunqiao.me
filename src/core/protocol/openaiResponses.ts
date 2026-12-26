@@ -7,8 +7,9 @@
  *  - function_call_output 必须用 call_id 关联，不能用 item id
  */
 import type { Block, IRRequest, IRResponse, Message, ProtocolName, StreamEvent, ToolChoice, Usage } from '../types.js';
-import { blocksToText, msgId, responsesCallId, stableHash, newId, tokenCount } from '../util.js';
-import { mergeUsage, openAIUsage } from './openaiUsage.js';
+import { CODEX_REASONING_EFFORTS } from '../types.js';
+import { blocksToText, msgId, responsesCallId, stableHash, newId } from '../util.js';
+import { mergeUsage, openAIUsage, OpenAIUsageStream, readOpenAIUsage } from './openaiUsage.js';
 
 /* ============================ 入站解析 ============================ */
 
@@ -17,6 +18,7 @@ export function parseResponsesRequest(body: any): IRRequest {
   const messages: Message[] = [];
   const customByCallId = new Map<string, boolean>();
   const input = raw.input;
+  let reasoning = raw.reasoning?.effort ?? undefined;
   const pendingAssistant: Block[] = [];
   const flushAssistant = () => {
     if (pendingAssistant.length) {
@@ -29,6 +31,15 @@ export function parseResponsesRequest(body: any): IRRequest {
   } else if (Array.isArray(input)) {
     for (const item of input) {
       if (!item) continue;
+      // Codex keeps the initial effort at the top level and appends changes in order.
+      if (item.type === 'configuration_update') {
+        const effort = item.reasoning?.effort;
+        if (typeof effort === 'string') {
+          const level = effort.trim().toLowerCase();
+          reasoning = CODEX_REASONING_EFFORTS.find(value => value === level) ?? reasoning;
+        }
+        continue;
+      }
       if (item.type === 'message' || item.role) {
         const role = item.role === 'assistant' ? 'assistant' : 'user';
         const blocks = responsesContentToBlocks(item.content);
@@ -104,7 +115,7 @@ export function parseResponsesRequest(body: any): IRRequest {
     temperature: raw.temperature,
     topP: raw.top_p,
     stream: !!raw.stream,
-    reasoning: raw.reasoning?.effort ?? undefined,
+    reasoning,
     raw,
     sessionKey: raw.prompt_cache_key ?? hashFirst(messages),
   };
@@ -121,6 +132,13 @@ function outputToText(output: any): string {
     return output.map((o: any) => o?.text ?? o?.content ?? JSON.stringify(o)).join('\n');
   if (output == null) return '';
   return JSON.stringify(output);
+}
+
+const INVALID_CUSTOM_INPUT = '上游返回的自定义工具参数缺少完整的 input 字符串';
+
+function wrappedCustomInput(input: unknown): string | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || !('input' in input)) return undefined;
+  return typeof input.input === 'string' ? input.input : undefined;
 }
 
 function customInputText(input: unknown): string {
@@ -220,7 +238,11 @@ export function encodeResponsesRequest(
         parameters: t.parameters ?? { type: 'object', properties: {} }, strict: false });
   if (ir.toolChoice.type === 'none') body.tool_choice = 'none';
   else if (ir.toolChoice.type === 'any') body.tool_choice = 'required';
-  else if (ir.toolChoice.type === 'tool') body.tool_choice = { type: 'function', name: ir.toolChoice.name };
+  else if (ir.toolChoice.type === 'tool') {
+    const { name } = ir.toolChoice;
+    const custom = ir.tools.some(tool => tool.name === name && tool.responsesCustomFormat);
+    body.tool_choice = { type: custom ? 'custom' : 'function', name };
+  }
   if (typeof ir.temperature === 'number') body.temperature = ir.temperature;
   if (typeof ir.topP === 'number') body.top_p = ir.topP;
   const max = opt.maxTokens ?? ir.maxTokens;
@@ -255,7 +277,6 @@ export function parseResponsesResponse(json: any): IRResponse {
       if (text) blocks.push({ type: 'thinking', text });
     }
   }
-  const u = json?.usage ?? {};
   let stopReason: IRResponse['stopReason'] = blocks.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn';
   if (json?.status === 'incomplete' && json.incomplete_details?.reason === 'max_output_tokens') stopReason = 'max_tokens';
   return {
@@ -263,24 +284,65 @@ export function parseResponsesResponse(json: any): IRResponse {
     model: json?.model ?? '',
     blocks,
     stopReason,
-    usage: {
-      inputTokens: tokenCount(u.input_tokens) ?? 0,
-      outputTokens: tokenCount(u.output_tokens) ?? 0,
-      cacheReadTokens: tokenCount(u.input_tokens_details?.cached_tokens),
-      cacheWriteTokens: tokenCount(u.cache_creation_input_tokens),
-      reasoningTokens: tokenCount(u.output_tokens_details?.reasoning_tokens) ?? 0,
-    },
+    usage: readOpenAIUsage(json?.usage, 'openai-responses'),
   };
 }
 
 /* ============================ 流式解码 ============================ */
 
+type TextParts = Map<number, { index: number; sent: string }>;
+
 export class ResponsesStreamDecoder {
   private started = false;
+  private usage = new OpenAIUsageStream('openai-responses');
   private tools = new Map<string | number, { index?: number; arguments: string }>();
   private nextIndex = 0;
-  private textIndex: number | null = null;
+  private textItems = new Map<string | number, TextParts>();
+  private anonymousText?: TextParts;
   private hasTools = false;
+
+  private textParts(event: any): TextParts {
+    // A delta may name only item_id while a later snapshot only has its output position.
+    const id = event.item?.id ?? event.item_id;
+    const position = event.output_index;
+    const hasId = typeof id === 'string' && !!id;
+    const hasPosition = Number.isInteger(position) && position >= 0;
+    // Some relays strip both addresses from deltas. Only a single known message is unambiguous.
+    if (!hasId && !hasPosition) {
+      const [first, second] = new Set(this.textItems.values());
+      if (first && !second) return first;
+      return this.anonymousText ??= new Map();
+    }
+    const parts = (hasId ? this.textItems.get(id) : undefined) ?? (hasPosition ? this.textItems.get(position) : undefined)
+      ?? (this.textItems.size ? undefined : this.anonymousText) ?? new Map();
+    this.anonymousText = undefined;
+    if (hasId) this.textItems.set(id, parts);
+    if (hasPosition) this.textItems.set(position, parts);
+    return parts;
+  }
+
+  private readText(parts: TextParts, index: number, value: unknown, delta = false): StreamEvent[] {
+    if (typeof value !== 'string' || !value) return [];
+    const part = parts.get(index) ?? { index: this.nextIndex++, sent: '' };
+    // Once streamed, text cannot be replaced. Only append an exact continuation of this part.
+    if (!delta && !value.startsWith(part.sent)) return [];
+    const text = delta ? value : value.slice(part.sent.length);
+    if (!text) return [];
+    part.sent += text;
+    parts.set(index, part);
+    return [{ type: 'text_delta', index: part.index, text }];
+  }
+
+  private readMessage(event: any): StreamEvent[] {
+    const parts = this.textParts(event);
+    const out: StreamEvent[] = [];
+    if (event.type !== 'response.output_item.added' && Array.isArray(event.item.content)) {
+      for (const [index, part] of event.item.content.entries()) {
+        if (part?.type === 'output_text') out.push(...this.readText(parts, index, part.text));
+      }
+    }
+    return out;
+  }
 
   private readToolEvent(event: any): StreamEvent[] {
     const item = event.item;
@@ -329,16 +391,17 @@ export class ResponsesStreamDecoder {
     if (!this.started && (t === 'response.created' || t === 'response.in_progress')) {
       this.started = true;
       out.push({ type: 'start', id: j.response?.id ?? msgId(), model: j.response?.model ?? '' });
-      return out;
     }
+    const usage = this.usage.read(j.response?.usage ?? j.usage);
+    if (usage) out.push({ type: 'usage', usage });
     switch (t) {
       case 'response.output_item.added':
       case 'response.output_item.done': {
         const item = j.item ?? {};
         if (item.type === 'function_call' || item.type === 'custom_tool_call') {
           out.push(...this.readToolEvent(j));
-        } else if (t === 'response.output_item.added' && item.type === 'message') {
-          this.textIndex = this.textIndex ?? this.nextIndex++;
+        } else if (item.type === 'message') {
+          out.push(...this.readMessage(j));
         }
         break;
       }
@@ -349,9 +412,17 @@ export class ResponsesStreamDecoder {
         out.push(...this.readToolEvent(j));
         break;
       }
-      case 'response.output_text.delta': {
-        const idx = this.textIndex ?? (this.textIndex = this.nextIndex++);
-        out.push({ type: 'text_delta', index: idx, text: j.delta ?? '' });
+      case 'response.output_text.delta':
+      case 'response.output_text.done': {
+        const delta = t === 'response.output_text.delta';
+        out.push(...this.readText(this.textParts(j), j.content_index ?? 0, delta ? j.delta : j.text, delta));
+        break;
+      }
+      case 'response.content_part.added':
+      case 'response.content_part.done': {
+        if (j.part?.type !== 'output_text') break;
+        const parts = this.textParts(j);
+        if (t === 'response.content_part.done') out.push(...this.readText(parts, j.content_index ?? 0, j.part.text));
         break;
       }
       case 'response.reasoning_summary_text.delta':
@@ -360,33 +431,25 @@ export class ResponsesStreamDecoder {
         out.push({ type: 'thinking_delta', index: idx, text: j.delta ?? '' });
         break;
       }
-      case 'response.completed': {
+      case 'response.completed':
+      case 'response.incomplete': {
         const r = j.response ?? {};
         if (Array.isArray(r.output)) {
           for (const [index, item] of r.output.entries()) {
-            if (item?.type === 'function_call' || item?.type === 'custom_tool_call')
+            if (item?.type === 'message') out.push(...this.readMessage({ type: t, output_index: index, item }));
+            else if (t === 'response.completed' && item?.status !== 'incomplete' && (item?.type === 'function_call' || item?.type === 'custom_tool_call'))
               out.push(...this.readToolEvent({ type: t, output_index: index, item }));
           }
         }
-        out.push({ type: 'stop', stopReason: this.hasTools ? 'tool_use' : 'end_turn' });
+        out.push({ type: 'stop', stopReason: t === 'response.incomplete' ? 'max_tokens' : this.hasTools ? 'tool_use' : 'end_turn' });
         break;
       }
-      case 'response.incomplete':
-        out.push({ type: 'stop', stopReason: 'max_tokens' });
-        break;
       case 'response.failed':
       case 'error':
         out.push({ type: 'error', message: j.response?.error?.message ?? j.message ?? 'upstream failed' });
         break;
       default:
         break;
-    }
-    if (j.response?.usage && (t === 'response.completed' || t === 'response.incomplete' || t === 'response.failed')) {
-      const usage = j.response.usage;
-      out.unshift({ type: 'usage', usage: {
-        inputTokens: tokenCount(usage.input_tokens), outputTokens: tokenCount(usage.output_tokens),
-        cacheReadTokens: tokenCount(usage.input_tokens_details?.cached_tokens), cacheWriteTokens: tokenCount(usage.cache_creation_input_tokens),
-      } });
     }
     return out;
   }
@@ -395,10 +458,11 @@ export class ResponsesStreamDecoder {
 /* ============================ 流式编码（写给 Codex） ============================ */
 
 export class ResponsesStreamEncoder {
+  error?: string;
   private seq = 0;
   private createdAt = Math.floor(Date.now() / 1000);
   private output: any[] = [];
-  private itemByIndex = new Map<number, { id: string; outputIndex: number; kind: 'text' | 'tool'; buf: string }>();
+  private itemByIndex = new Map<number, { id: string; outputIndex: number; wrapped: boolean; buf: string }>();
   private nextOutputIndex = 0;
   private textItem: { id: string; outputIndex: number; buf: string } | null = null;
   private completed = false;
@@ -476,39 +540,27 @@ export class ResponsesStreamEncoder {
       }
       case 'tool_start': {
         const custom = e.responsesCustom || this.ctx.customToolNames?.includes(e.name) === true;
+        const wrapped = custom && !e.responsesCustom && this.ctx.upstreamFormat !== 'openai-responses';
+        const outputIndex = this.nextOutputIndex++;
         const item = {
           id: newId('fc_', 24),
-          outputIndex: this.nextOutputIndex++,
-          kind: 'tool' as const,
-          buf: '',
-          callId: e.id,
+          type: custom ? 'custom_tool_call' : 'function_call',
+          status: 'in_progress',
+          call_id: e.id,
           name: e.name,
-          custom,
+          ...(custom ? { input: '' } : { arguments: '' }),
         };
-        this.itemByIndex.set(e.index, {
-          id: item.id,
-          outputIndex: item.outputIndex,
-          kind: 'tool',
-          buf: '',
-        });
-        this.output.push({ ...item, type: custom ? 'custom_tool_call' : 'function_call' });
-        return this.ev({
-          type: 'response.output_item.added',
-          output_index: item.outputIndex,
-          item: {
-            id: item.id,
-            type: custom ? 'custom_tool_call' : 'function_call',
-            status: 'in_progress',
-            call_id: item.callId,
-            name: item.name,
-            ...(custom ? { input: '' } : { arguments: '' }),
-          },
-        });
+        this.itemByIndex.set(e.index, { id: item.id, outputIndex, wrapped, buf: '' });
+        this.output.push(item);
+        return this.ev({ type: 'response.output_item.added', output_index: outputIndex, item });
       }
       case 'tool_delta': {
         const rec = this.itemByIndex.get(e.index);
         if (!rec) return '';
         rec.buf += e.json;
+        // Only converted custom calls use a JSON wrapper. Wait for the complete
+        // object so escaped text and UTF-16 pairs can straddle arbitrary chunks.
+        if (rec.wrapped) return '';
         const original = this.output[rec.outputIndex];
         const custom = original.type === 'custom_tool_call';
         return this.ev({
@@ -538,6 +590,18 @@ export class ResponsesStreamEncoder {
   end(): string {
     if (this.completed) return '';
     this.completed = true;
+    // Validate every wrapper before completing any tool in a parallel group.
+    for (const rec of this.itemByIndex.values()) {
+      if (!rec.wrapped) continue;
+      let input: string | undefined;
+      try { input = wrappedCustomInput(JSON.parse(rec.buf)); } catch { /* Do not echo private tool arguments. */ }
+      if (input === undefined) {
+        this.error = INVALID_CUSTOM_INPUT;
+        return this.ev({ type: 'response.failed', response: { ...this.responseObject('failed'), output: [],
+          error: { code: 'invalid_tool_arguments', message: this.error } } });
+      }
+      rec.buf = input;
+    }
     let out = '';
     if (this.textItem) {
       const finalItem = {
@@ -567,7 +631,10 @@ export class ResponsesStreamEncoder {
     for (const [, rec] of this.itemByIndex) {
       const original = this.output[rec.outputIndex];
       const custom = original.type === 'custom_tool_call';
-      const finalItem = { id: rec.id, type: original.type, status: 'completed', call_id: original.callId, name: original.name,
+      if (rec.wrapped && rec.buf) {
+        out += this.ev({ type: 'response.custom_tool_call_input.delta', item_id: rec.id, output_index: rec.outputIndex, delta: rec.buf });
+      }
+      const finalItem = { ...original, status: 'completed',
         ...(custom ? { input: rec.buf } : { arguments: rec.buf }) };
       out += this.ev({
         type: custom ? 'response.custom_tool_call_input.done' : 'response.function_call_arguments.done',
@@ -611,13 +678,16 @@ export function buildResponsesResponse(
       });
     else if (b.type === 'tool_use') {
       const custom = b.responsesCustom || ctx.customToolNames?.includes(b.name) === true;
+      const wrapped = custom && !b.responsesCustom && ctx.upstreamFormat !== 'openai-responses';
+      const input = wrapped ? wrappedCustomInput(b.input) : undefined;
+      if (wrapped && input === undefined) throw new Error(INVALID_CUSTOM_INPUT);
       output.push({
         id: newId('fc_', 24),
         type: custom ? 'custom_tool_call' : 'function_call',
         status: 'completed',
         call_id: b.id,
         name: b.name,
-        ...(custom ? { input: customInputText(b.input) }
+        ...(custom ? { input: input ?? customInputText(b.input) }
           : { arguments: JSON.stringify(b.input ?? {}) }),
       });
     }

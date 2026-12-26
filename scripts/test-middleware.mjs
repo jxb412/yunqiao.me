@@ -71,6 +71,13 @@ try {
       assert.deepEqual(result.ir, request()); assert(result.notes[0].includes('执行失败'), result.notes[0]);
     }
   });
+  check('native Codex effort levels survive an unrelated middleware edit', () => {
+    for (const reasoning of ['none', 'minimal', 'xhigh', 'max', 'ultra', 'persistent']) {
+      const result = run([custom('function onRequest(ir){ir.system="edited";return ir;}')], { ...request(), reasoning });
+      assert.equal(result.ir.system, 'edited');
+      assert.equal(result.ir.reasoning, reasoning);
+    }
+  });
   check('invalid optional protocol parameters cannot be marked successful or sent upstream', () => {
     for (const change of ['ir.maxTokens=-1', 'ir.maxTokens=1.5', 'ir.stop="invalid"', 'ir.stop=[3]', 'ir.reasoning={}', 'ir.temperature=9', 'ir.topP=-1', 'ir.sessionKey=[]']) {
       const result = run([custom(`function onRequest(ir){${change};return ir;}`)]);

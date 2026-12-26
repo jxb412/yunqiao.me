@@ -83,8 +83,8 @@ function budgetToLevel(budget?: number): 'low' | 'medium' | 'high' {
   return 'high';
 }
 
-function levelToBudget(level: 'off' | 'low' | 'medium' | 'high'): number {
-  return level === 'low' ? 2048 : level === 'medium' ? 8192 : 16384;
+function levelToBudget(level: NonNullable<IRRequest['reasoning']>): number {
+  return level === 'minimal' ? 1024 : level === 'low' ? 2048 : level === 'medium' ? 8192 : 16384;
 }
 
 function hashConversationStart(messages: any[]): string {
@@ -214,8 +214,10 @@ export function encodeAnthropicRequest(ir: IRRequest, opt: EncodeTargetOptions):
   if (typeof ir.topP === 'number') body.top_p = ir.topP;
   if (ir.stop?.length) body.stop_sequences = ir.stop;
   if (ir.stream) body.stream = true;
-  if (ir.reasoning && ir.reasoning !== 'off' && opt.supportThinking !== false) {
-    body.thinking = { type: 'enabled', budget_tokens: levelToBudget(ir.reasoning) };
+  if (ir.reasoning && ir.reasoning !== 'off' && ir.reasoning !== 'none' && opt.supportThinking !== false) {
+    // Anthropic requires at least 1024 thinking tokens and room for the answer.
+    const budget = Math.min(levelToBudget(ir.reasoning), body.max_tokens - 1);
+    if (budget >= 1024) body.thinking = { type: 'enabled', budget_tokens: budget };
   }
   return body;
 }

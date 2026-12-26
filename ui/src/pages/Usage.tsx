@@ -2,11 +2,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { PageProps } from '../App';
 import { Btn, Empty, Ico, Stat } from '../components/ui';
 import { UsageRecord, UsageSummary, call, fmtCost, fmtNum, fmtTime } from '../lib/api';
+import { CodexLocalUsagePanel } from './CodexLocalUsagePanel';
 
 export default function Usage({ state }: PageProps) {
   const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [recent, setRecent] = useState<UsageRecord[]>([]);
-  const [range, setRange] = useState<number | 'yesterday'>(14);
+  const [range, setRange] = useState<7 | 14 | 30 | 'yesterday'>(14);
+  const [local, setLocal] = useState(false);
   const [tab, setTab] = useState<'overview' | 'requests'>('overview');
   const [live, setLive] = useState<any[]>([]);
   const [summaryError, setSummaryError] = useState('');
@@ -46,7 +48,9 @@ export default function Usage({ state }: PageProps) {
   }, [range]);
 
   useEffect(() => {
+    if (local) return;
     mounted.current = true;
+    setLive([]);
     setSummary(null);
     setRecent([]);
     setRecentIncomplete(false);
@@ -62,7 +66,7 @@ export default function Usage({ state }: PageProps) {
     const off = window.aurora?.onUsage(() => { if (!document.hidden) void load(); });
     document.addEventListener('visibilitychange', refreshVisible);
     return () => { alive = false; mounted.current = false; loadSequence.current++; summaryFlight.current = null; off?.(); clearInterval(liveTimer); clearInterval(summaryTimer); document.removeEventListener('visibilitychange', refreshVisible); };
-  }, [load, range]);
+  }, [load, range, local]);
 
   const maxCost = Math.max(0.01, ...(summary?.byDay ?? []).map((d) => d.cost));
   const summaryComplete = !!summary && !summary.readIncomplete;
@@ -72,7 +76,7 @@ export default function Usage({ state }: PageProps) {
       <div className="page-head">
         <div>
           <h1>用量统计</h1>
-          <p>实时查看经过网关的请求、缓存与用量。桌面客户端内可开启「用量状态栏」查看原生会话数据。</p>
+          <p>{local ? '按本机日期汇总 Codex 和多开实例的会话用量，包含直连请求。' : '实时查看经过网关的请求、缓存与用量。桌面客户端内可开启「用量状态栏」查看原生会话数据。'}</p>
         </div>
         <div className="actions">
           <div className="seg">
@@ -82,12 +86,17 @@ export default function Usage({ state }: PageProps) {
               </button>
             ))}
           </div>
-          <Btn onClick={load}>
+          {!local && <Btn onClick={load}>
             <Ico name="refresh" size={13} /> 刷新
-          </Btn>
+          </Btn>}
         </div>
       </div>
 
+      {window.aurora && <div className="seg" style={{ marginBottom: 14 }} role="group" aria-label="统计来源">
+        <button className={!local ? 'on' : ''} aria-pressed={!local} onClick={() => setLocal(false)}>网关请求</button>
+        <button className={local ? 'on' : ''} aria-pressed={local} onClick={() => setLocal(true)}>本机 Codex</button>
+      </div>}
+      {local ? <CodexLocalUsagePanel key={range} days={range} /> : <>
       {(summaryError || liveError) && <div className="notice warning" role="alert">{[summaryError, liveError].filter(Boolean).join('；')}</div>}
       {range !== 'yesterday' && (
       <div className="card" style={{ marginBottom: 16 }}><div className="card-title"><span className={`dot ${live.length ? 'on' : 'off'}`} />实时请求<span className="sub">每 1.5 秒更新 · {live.length} 个进行中</span></div>{!live.length ? <p className="hint">等待下一次对话。请求完成后会自动计入统计和日志。</p> : <div className="list">{live.map(r => <div className="list-row" key={r.id}><div className="grow"><b>{r.model}</b><p className="hint">{r.agent} · {r.providerName || '等待路由'} · {r.phase === 'streaming' ? '生成中' : r.phase === 'retrying' ? '正在重试' : '连接中'} · {Math.max(0, Math.round((Date.now() - r.startedAtMs) / 1000))} 秒{r.threadId ? ` · 会话 ${r.threadId.slice(0, 12)}` : ''}</p></div><div className="tag-list"><span className="chip">输入 {r.inputTokens == null ? '待返回' : fmtNum(r.inputTokens)}</span><span className="chip">输出 {r.outputTokens == null ? r.estimatedOutputTokens == null ? '待返回' : `约 ${fmtNum(r.estimatedOutputTokens)}` : fmtNum(r.outputTokens)}</span><span className="chip">缓存读 {r.cacheRead == null ? '未提供' : fmtNum(r.cacheRead)}</span><span className="chip">缓存写 {r.cacheWrite == null ? '未提供' : fmtNum(r.cacheWrite)}</span></div></div>)}</div>}</div>
@@ -188,7 +197,7 @@ export default function Usage({ state }: PageProps) {
           </div>
         </div>
       ) : (
-        <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
+        <div className="card" style={{ padding: 0, overflowX: 'auto' }}>
           {recent.length === 0 ? (
             <Empty icon="📊" title={summary?.readIncomplete || recentIncomplete ? '请求记录读取不完整' : range === 'yesterday' ? '昨天没有请求记录' : '还没有请求'} hint={summary?.readIncomplete || recentIncomplete ? '部分用量日志无法读取，请查看上方提示后重试。' : range === 'yesterday' ? '按运行云桥的电脑的本地日期统计。' : '接入一个客户端，随便发一句话，这里就会出现记录。'} />
           ) : (
@@ -209,7 +218,7 @@ export default function Usage({ state }: PageProps) {
                 </tr>
               </thead>
               <tbody>
-                {recent.slice(0, 120).map((r, i) => (
+                {recent.slice(0, 200).map((r, i) => (
                   <tr key={r.requestId + i}>
                     <td className="mono" style={{ fontSize: 10.5 }}>{fmtTime(r.ts)}</td>
                     <td>
@@ -230,7 +239,7 @@ export default function Usage({ state }: PageProps) {
                     <td className="mono">{r.reasoningEffort || '—'}</td>
                     <td className="ellipsis">{r.providerName}</td>
                     <td className="mono">{fmtNum(r.inputTokens)}</td>
-                    <td className="mono">{fmtNum(r.outputTokens)}</td>
+                    <td className="mono">{fmtNum(r.outputTokens)}{r.reasoningTokens != null && <div className="hint" style={{ whiteSpace: 'nowrap' }}>含推理 {fmtNum(r.reasoningTokens)}</div>}</td>
                     <td className="mono">{r.cacheReadKnown || r.cacheRead > 0 ? fmtNum(r.cacheRead) : '—'} / {r.cacheWriteKnown || r.cacheWrite > 0 ? fmtNum(r.cacheWrite) : '—'}</td>
                     <td>{(r.cacheReadKnown || r.cacheRead > 0) && r.inputTokens > 0 ? `${Math.min(100, r.cacheRead / r.inputTokens * 100).toFixed(1)}%` : '—'}{r.estimated && <small> 估算</small>}</td>
                     <td className="mono">{r.latencyMs}ms</td>
@@ -242,6 +251,7 @@ export default function Usage({ state }: PageProps) {
           )}
         </div>
       )}
+      </>}
     </>
   );
 }

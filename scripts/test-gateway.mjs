@@ -76,6 +76,21 @@ const upstream = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: { message: 'Rejected mock-bad-key' } }));
     return;
   }
+  if (body.model === 'custom-wrapper-valid' || body.model === 'custom-wrapper-invalid') {
+    const args = body.model === 'custom-wrapper-valid' ? JSON.stringify({ input: 'patch\n"原文"' }) : '{"input":"private-fragment';
+    const tool = { id: 'call-chat', type: 'function', function: { name: 'apply_patch', arguments: args } };
+    if (body.stream) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const send = (call, finish_reason) => res.write('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [call] }, finish_reason }] }) + '\n\n');
+      send({ ...tool, index: 0, function: { ...tool.function, arguments: args.slice(0, 5) } }, null);
+      send({ index: 0, function: { arguments: args.slice(5) } }, 'tool_calls');
+      res.end('data: [DONE]\n\n');
+    } else {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', tool_calls: [tool] }, finish_reason: 'tool_calls' }] }));
+    }
+    return;
+  }
   if (body.model === 'tool-history') {
     const callIndex = body.messages.findIndex(message => message.tool_calls);
     const calls = body.messages[callIndex]?.tool_calls || [];
@@ -264,6 +279,58 @@ try {
   check('explicit disabled provider does not fall back', () => assert.equal(router.resolveModel(`${provider.id}/test-model`).candidates.length, 0));
   store.saveProvider({ id: provider.id, enabled: true });
   check('unknown model is not sent to unrelated configured providers', () => assert.equal(router.resolveModel('unknown-model').candidates.length, 0));
+
+  {
+    const future = new Date(Date.now() + 180_000).toUTCString();
+    const limits = new Map([
+      ['seconds', ['75', '75']], ['zero', ['0', '0']], ['date', [future, future]],
+      ['missing', [undefined, '30']], ['negative', ['-1', '30']], ['fraction', ['1.5', '30']],
+      ['expired', ['Sun, 06 Nov 1994 08:49:37 GMT', '30']], ['invalid', ['not-a-date', '30']],
+      ['oversized', ['999999999999999999999', '3600']], ['distant', [new Date(Date.now() + 86_400_000).toUTCString(), '3600']],
+    ]);
+    const limited = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { model } = JSON.parse(Buffer.concat(chunks));
+      if (req.headers.authorization === 'Bearer backup') {
+        if (model === 'failover') return res.end(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }));
+        res.writeHead(model === 'second-limit' ? 429 : 503, { 'retry-after': '17' });
+      } else {
+        const hint = limits.has(model) ? limits.get(model)[0] : '75';
+        res.writeHead(429, hint === undefined ? {} : { 'retry-after': hint });
+      }
+      res.end(JSON.stringify({ error: { message: 'fixture limit' } }));
+    });
+    await new Promise(resolve => limited.listen(0, '127.0.0.1', resolve));
+    try {
+      for (const model of [...limits.keys(), 'failover', 'second-limit', 'second-error']) {
+        const keys = limits.has(model) ? ['first'] : ['first', 'backup'];
+        const fixture = store.saveProvider({ name: 'limit-' + model, format: 'openai-chat', enabled: true,
+          baseUrl: 'http://127.0.0.1:' + limited.address().port + '/v1', models: [{ id: model }],
+          apiKeys: keys.map(id => ({ id, key: id, enabled: true, weight: 1 })) });
+        const requested = fixture.id + '/' + model;
+        const start = Date.now();
+        const reply = await post('/v1/chat/completions', chat(requested));
+        await reply.text();
+        const end = Date.now();
+        const expected = limits.get(model)?.[1] ?? '75';
+        const status = model === 'failover' ? 200 : model === 'second-error' ? 503 : 429;
+        check('Retry-After and persisted per-key cooldown: ' + model, () => {
+          assert.equal(reply.status, status);
+          assert.equal(reply.headers.get('retry-after'), status !== 429 ? null : model === 'second-limit' ? '17' : expected);
+          const until = Date.parse(store.getProvider(fixture.id).apiKeys[0].cooldownUntil);
+          if (model === 'date') assert.ok(Math.abs(until - Date.parse(future)) <= end - start);
+          else assert.ok(until >= start + Number(expected) * 1000 && until <= end + Number(expected) * 1000);
+          const available = gateway.router.resolveModel(requested).candidates.map(c => c.key.id);
+          assert.deepEqual(available, model === 'zero' ? ['first'] : model === 'failover' || model === 'second-error' ? ['backup'] : []);
+        });
+        store.deleteProvider(fixture.id);
+      }
+    } finally {
+      limited.closeAllConnections();
+      await new Promise(resolve => limited.close(resolve));
+    }
+  }
 
   const colonModel = 'org/model:1';
   const colonProvider = store.saveProvider({ name: 'Gemini colon route', enabled: true, format: 'openai-chat', baseUrl: upstreamUrl + '/v1',
@@ -491,6 +558,57 @@ try {
     }
     assert.equal(choices.at(-1).finish_reason, 'tool_calls');
   });
+  check('Responses final-only messages reach Chat in order around tools, without reasoning or refusal text', () => {
+    const decoder = createDecoder('openai-responses');
+    const encoder = createEncoder('openai-chat', { requestId: 'final-text', model: 'model', clientModel: 'model', upstreamFormat: 'openai-responses' });
+    const output = [
+      { type: 'reasoning', summary: [{ type: 'summary_text', text: 'hidden' }] },
+      { type: 'message', id: 'first', content: [{ type: 'output_text', text: '先查' }, { type: 'refusal', text: 'hidden' }] },
+      { type: 'function_call', id: 'item', call_id: 'lookup1', name: 'lookup', arguments: '{}' },
+      { type: 'function_call', status: 'incomplete', call_id: 'broken', name: 'lookup', arguments: '{' },
+      { type: 'message', id: 'second', content: [{ type: 'output_text', text: '再答' }, { type: 'output_text', text: '。' }] },
+    ];
+    const events = decoder.decode({ data: JSON.stringify({ type: 'response.completed', response: { output } }) });
+    assert.deepEqual(events.map(e => e.type), ['text_delta', 'tool_start', 'tool_delta', 'text_delta', 'text_delta', 'stop']);
+    const wire = events.map(e => encoder.push(e)).join('') + encoder.end();
+    const choices = eventsFrom(wire.replace('data: [DONE]', '')).flatMap(chunk => chunk.choices);
+    assert.equal(choices.map(c => c.delta.content).join(''), '先查再答。');
+    assert.equal(choices.at(-1).finish_reason, 'tool_calls');
+  });
+  check('Responses reconciles text snapshots per message and content index, with live deltas forwarded immediately', () => {
+    const decoder = createDecoder('openai-responses');
+    const send = event => decoder.decode({ data: JSON.stringify(event) });
+    const part = text => ({ type: 'output_text', text });
+    const item = (id, ...texts) => ({ type: 'message', id, content: texts.map(part) });
+    send({ type: 'response.output_item.added', output_index: 0, item: item('one') });
+    const live = send({ type: 'response.output_text.delta', item_id: 'one', content_index: 0, delta: '前' });
+    assert.equal(live[0].text, '前');
+    const updates = [
+      ...send({ type: 'response.output_text.done', output_index: 0, content_index: 0, text: '前半' }),
+      ...send({ type: 'response.content_part.done', item_id: 'one', content_index: 0, part: part('前半段') }),
+      ...send({ type: 'response.output_item.done', output_index: 0, item: item('one', '前半段', '前') }),
+      ...send({ type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: '前' }),
+      ...send({ type: 'response.completed', response: { output: [item('one', '前半段', '前后'), item('two', '前文')] } }),
+    ];
+    const text = updates.filter(e => e.type === 'text_delta');
+    assert.deepEqual(text.map(e => e.text), ['半', '段', '前', '前', '后', '文']);
+    const [first, second, third] = [live[0].index, text[2].index, text[3].index];
+    assert.equal(new Set([first, second, third]).size, 3);
+    assert.deepEqual(text.map(e => e.index), [first, first, second, third, second, third]);
+    assert.equal(updates.at(-1).stopReason, 'end_turn');
+  });
+  check('Responses incomplete recovers partial text without replaying changed snapshots or executing truncated calls', () => {
+    const decoder = createDecoder('openai-responses');
+    decoder.decode({ data: JSON.stringify({ type: 'response.output_text.delta', delta: 'live' }) });
+    const events = decoder.decode({ data: JSON.stringify({ type: 'response.incomplete', response: { output: [
+      { type: 'reasoning', summary: [] },
+      { type: 'message', content: [{ type: 'output_text', text: 'changed' }, { type: 'output_text', text: ' tail' }] },
+      { type: 'function_call', call_id: 'partial', name: 'lookup', arguments: '{' },
+    ] } }) });
+    assert.deepEqual(events.map(e => e.type), ['text_delta', 'stop']);
+    assert.equal(events[0].text, ' tail');
+    assert.equal(events[1].stopReason, 'max_tokens');
+  });
   const responsesEncoder = createEncoder('openai-responses', { requestId: 'resp-test', model: 'model', clientModel: 'model' });
   let responseEvents = responsesEncoder.push({ type: 'start', id: 'upstream', model: 'model' });
   responseEvents += responsesEncoder.push({ type: 'start', id: 'duplicate', model: 'model' });
@@ -537,6 +655,109 @@ try {
     check(`${format} retains required tool choice`, () => assert.equal(format === 'gemini' ? request.toolConfig.functionCallingConfig.mode : request.tool_choice, format === 'gemini' ? 'ANY' : 'required'));
   }
 
+  check('Gemini Native uses the AI Studio API version and keeps relay prefixes without rewriting Chat URLs', () => {
+    const url = (baseUrl, format, stream = false) => buildUpstreamHttp({ ...requiredTool, stream },
+      { format, baseUrl, apiKey: '', model: 'test' }, 'openai-chat').url;
+    for (const origin of ['https://generativelanguage.googleapis.com', 'https://proxy.example/google']) {
+      const base = origin + '/v1beta/openai/v1/';
+      assert.equal(url(base, 'gemini'), origin + '/v1beta/models/test:generateContent');
+      assert.equal(url(base, 'gemini', true), origin + '/v1beta/models/test:streamGenerateContent?alt=sse');
+      assert.equal(url(origin + '/v1beta/openai', 'gemini'), origin + '/v1beta/models/test:generateContent');
+      assert.equal(url(base, 'openai-chat'), origin + '/v1beta/openai/v1/chat/completions');
+      assert.equal(url(base, 'openai-responses'), origin + '/v1beta/openai/v1/responses');
+    }
+    assert.equal(url(upstreamUrl + '/openai/v1', 'gemini'), upstreamUrl + '/openai/v1/models/test:generateContent');
+    assert.equal(url('http://v1beta/openai/v1', 'gemini'), 'http://v1beta/openai/v1/models/test:generateContent');
+  });
+
+  {
+    const update = effort => ({ type: 'configuration_update', reasoning: { effort } });
+    const message = { role: 'user', content: 'hello' };
+    const fixture = { model: 'test-model', reasoning: { effort: 'medium', summary: 'auto' }, input: [update('high'), message] };
+    const parse = input => parseClientRequest('openai-responses', { ...fixture, input });
+    check('Codex takes the latest valid session effort, ignoring unrelated items and malformed changes', () => {
+      for (const [input, expected] of [
+        ['hello', 'medium'], [[message], 'medium'], [[update('high'), update('medium')], 'medium'],
+        [[update('high'), update(' LOW '), update(''), update('  '), update(7), update('invalid'), null], 'low'],
+        [[{ ...message, reasoning: { effort: 'high' } }], 'medium'],
+      ]) assert.equal(parse(input).reasoning, expected);
+      for (const effort of ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']) {
+        const ir = parseClientRequest('openai-responses', { input: [update(effort), message] });
+        assert.equal(ir.reasoning, effort);
+        assert.equal(ir.messages.length, 1);
+        const encoded = buildUpstreamHttp(ir, { format: 'openai-chat', baseUrl: upstreamUrl, apiKey: '', model: 'test' }, 'openai-responses');
+        assert.equal(JSON.parse(encoded.body).reasoning_effort, effort);
+      }
+    });
+    check('Codex disabling reasoning cannot enable thinking on a converted request', () => {
+      const encoded = (effort, format, maxTokens = 32768) => JSON.parse(buildUpstreamHttp(parse([update(effort), message]),
+        { format, baseUrl: upstreamUrl, apiKey: '', model: 'test', maxTokens, thinkingField: 'enable_thinking' }, 'openai-responses').body);
+      assert.equal(encoded('none', 'openai-chat').enable_thinking, false);
+      assert.equal(encoded('high', 'openai-chat').enable_thinking, true);
+      assert.equal(encoded('none', 'anthropic').thinking, undefined);
+      assert.equal(encoded('minimal', 'anthropic').thinking.budget_tokens, 1024);
+      assert.equal(encoded('high', 'anthropic').thinking.budget_tokens, 16384);
+      assert.equal(encoded('high', 'anthropic', 1024).thinking, undefined);
+      assert(encoded('high', 'anthropic', 8192).thinking.budget_tokens < 8192);
+      assert.equal(encoded('high', 'openai-responses').reasoning.effort, 'high');
+    });
+    for (const native of [false, true]) {
+      if (native) {
+        store.saveSettings({ maskSecrets: false });
+        store.saveProvider({ id: provider.id, format: 'openai-responses' });
+      }
+      const sent = await post('/v1/responses', fixture);
+      await sent.json();
+      check(`Codex records updated effort for ${native ? 'unaltered native Responses' : 'converted Chat'} requests`, () => {
+        assert.equal(sent.status, 200);
+        if (native) assert.deepEqual(requests.at(-1).body, fixture);
+        else assert.equal(requests.at(-1).body.reasoning_effort, 'high');
+        assert.equal(store.readUsage().at(-1).reasoningEffort, 'high');
+      });
+    }
+    store.saveProvider({ id: provider.id, format: 'openai-chat' });
+    store.saveSettings({ maskSecrets: true });
+  }
+
+  check('Chat completion limits use the selected upstream model and leave lookalike names alone', () => {
+    const ir = parseClientRequest('openai-responses', { model: 'alias', input: 'test', max_output_tokens: 220 });
+    const encode = model => JSON.parse(buildUpstreamHttp(ir, {
+      format: 'openai-chat', baseUrl: upstreamUrl, apiKey: '', model, maxTokens: 170,
+    }, 'openai-responses').body);
+    for (const name of ['gpt-5', 'gpt-5.4', 'gpt-5-mini', 'openai/gpt-5.4-mini', 'gpt-5-2025-08-07', 'o1', 'o1-preview', 'o3-mini', 'o4-mini']) {
+      const sent = encode(name);
+      assert.equal(sent.max_completion_tokens, 170, name);
+      assert(!Object.hasOwn(sent, 'max_tokens'), name);
+    }
+    for (const name of ['gpt-4o', 'gpt-50', 'gpt-5image', 'gpt-5-image', 'other/gpt-5', 'o10', 'o3rd', 'relay-o4', 'deepseek-chat']) {
+      const sent = encode(name);
+      assert.equal(sent.max_tokens, 170, name);
+      assert(!Object.hasOwn(sent, 'max_completion_tokens'), name);
+    }
+  });
+  {
+    const limitProvider = store.saveProvider({ name: 'Chat output limits', format: 'openai-chat', baseUrl: upstreamUrl,
+      apiKeys: [{ id: 'test', key: 'test-only-key', enabled: true, weight: 1 }],
+      models: [{ id: 'gpt-5.4' }, { id: 'o3-mini' }, { id: 'other/gpt-5' }] });
+    for (const masked of [false, true]) {
+      store.saveSettings({ maskSecrets: masked });
+      for (const model of ['gpt-5.4', 'o3-mini', 'other/gpt-5']) {
+        const request = { ...chat(limitProvider.id + '/' + model), max_tokens: 180,
+          ...(model === 'o3-mini' ? { max_completion_tokens: 90 } : {}), vendor_extension: { keep: 1 } };
+        const result = await post('/v1/chat/completions', request);
+        await result.text();
+        check(`${masked ? 'converted' : 'native'} Chat sends one correct limit for ${model}`, () => {
+          assert.equal(result.status, 200);
+          const sent = requests.at(-1).body;
+          assert.equal(sent.model, model);
+          if (!masked) assert.deepEqual(sent.vendor_extension, request.vendor_extension);
+          assert.equal(sent.max_completion_tokens, model === 'other/gpt-5' ? undefined : model === 'o3-mini' ? 90 : 180);
+          assert.equal(sent.max_tokens, model === 'other/gpt-5' ? 180 : undefined);
+        });
+      }
+    }
+    store.deleteProvider(limitProvider.id);
+  }
   const customInput = { model: 'fixture', input: [
     { type: 'custom_tool_call', call_id: 'custom-call', name: 'apply_patch', input: '*** Begin Patch\n*** End Patch' },
     { type: 'custom_tool_call_output', call_id: 'custom-call', output: 'applied' },
@@ -561,6 +782,35 @@ try {
       assert.equal(typeof call === 'string' ? JSON.parse(call).input : call.input, '*** Begin Patch\n*** End Patch');
     });
   }
+  check('Responses grammar tools preserve their syntax, instructions and explicit selection across protocols', () => {
+    const custom = customInput.tools[0];
+    const choice = { type: 'custom', name: custom.name };
+    const convert = (format, grammar) => {
+      const ir = parseClientRequest('openai-responses', { ...customInput, tools: [{ ...custom, format: grammar }], tool_choice: choice });
+      return JSON.parse(buildUpstreamHttp(ir, { format, baseUrl: upstreamUrl, apiKey: '', model: 'fixture' }, 'openai-responses').body);
+    };
+    for (const grammar of [{ type: 'grammar', syntax: 'lark', definition: 'start: "a" "\\n" "b"' },
+      { type: 'grammar', syntax: 'regex', definition: '^[a-z]+\\d+$' }]) {
+      const native = convert('openai-responses', grammar);
+      assert.deepEqual(native.tools, [{ ...custom, format: grammar }]);
+      assert.deepEqual(native.tool_choice, choice);
+      assert.equal(native.input[0].input, customInput.input[0].input);
+      const chat = convert('openai-chat', grammar), anthropic = convert('anthropic', grammar), gemini = convert('gemini', grammar);
+      assert.deepEqual(chat.tool_choice, { type: 'function', function: { name: custom.name } });
+      assert.deepEqual(anthropic.tool_choice, { type: 'tool', name: custom.name });
+      assert.deepEqual(gemini.toolConfig.functionCallingConfig, { mode: 'ANY', allowedFunctionNames: [custom.name] });
+      for (const tool of [chat.tools[0].function, anthropic.tools[0], gemini.tools[0].functionDeclarations[0]]) {
+        const schema = tool.parameters ?? tool.input_schema ?? tool.parametersJsonSchema;
+        assert.equal(tool.description, custom.description);
+        assert.deepEqual(schema.required, ['input']);
+        assert.equal(schema.properties.input.type, 'string');
+        assert(schema.properties.input.description.includes(grammar.syntax));
+        assert(schema.properties.input.description.includes(grammar.definition));
+      }
+    }
+    assert.throws(() => convert('gemini', { type: 'grammar', syntax: 'lark', definition: ' ' }), /语法定义/);
+    assert.throws(() => convert('openai-chat', { type: 'unknown' }), /暂不支持/);
+  });
   const customResponse = parseUpstreamJson('openai-chat', { choices: [{ message: {
     role: 'assistant', tool_calls: [{ id: 'call-returned', type: 'function', function: { name: 'apply_patch', arguments: '{"input":"done"}' } }],
   }, finish_reason: 'tool_calls' }] });
@@ -571,18 +821,87 @@ try {
     assert.equal(customJson.output[0].type, 'custom_tool_call');
     assert.equal(customJson.output[0].input, 'done');
   });
-  const customEncoder = createEncoder('openai-responses', {
-    requestId: 'custom-stream', model: 'fixture', clientModel: 'fixture', upstreamFormat: 'openai-chat', customToolNames: ['apply_patch'],
+  const customStream = upstreamFormat => createEncoder('openai-responses', {
+    requestId: 'custom-stream', model: 'fixture', clientModel: 'fixture', upstreamFormat, customToolNames: ['apply_patch'],
   });
-  let customSse = customEncoder.push({ type: 'start', id: 'upstream', model: 'fixture' });
-  customSse += customEncoder.push({ type: 'tool_start', index: 0, id: 'call-stream', name: 'apply_patch' });
-  customSse += customEncoder.push({ type: 'tool_delta', index: 0, json: 'stream text' });
-  customSse += customEncoder.end();
-  check('converted Chat custom function calls return custom_tool_call SSE', () => {
-    assert.ok(customSse.includes('response.custom_tool_call_input.delta'));
-    assert.match(customSse, /"type":"custom_tool_call"/);
-    assert.match(customSse, /"input":"stream text"/);
+  check('Responses SSE decodes fragmented JSON once per converted custom call, including escapes and parallel calls', () => {
+    const decoder = createDecoder('openai-chat'), encoder = customStream('openai-chat');
+    const text = '*** Begin Patch\n+"quoted" \\中🌏\n*** End Patch\n';
+    const wrapped = JSON.stringify({ input: text }).replace('🌏', '\\ud83c\\udf0f');
+    const fragment = (index, fragment, name) => {
+      const tool = { index, ...(name && { id: 'call-' + index, type: 'function' }), function: { name, arguments: fragment } };
+      return decoder.decode({ data: JSON.stringify({ choices: [{ delta: { tool_calls: [tool] } }] }) })
+        .map(event => encoder.push(event)).join('');
+    };
+    let customSse = fragment(0, wrapped[0], 'apply_patch') + fragment(1, '{"input":"', 'apply_patch');
+    const ordinary = fragment(2, '{"input":"normal"}', 'read_file');
+    assert(ordinary.includes('response.function_call_arguments.delta'));
+    customSse += ordinary;
+    for (const ch of wrapped.slice(1)) customSse += fragment(0, ch);
+    customSse += fragment(1, '"}') + encoder.end();
+    const events = eventsFrom(customSse), result = events.at(-1).response.output;
+    assert.deepEqual(result.map(item => item.call_id), ['call-0', 'call-1', 'call-2']);
+    for (const [index, expected] of [text, ''].entries()) {
+      const frames = events.filter(e => e.output_index === index);
+      assert.equal(result[index].type, 'custom_tool_call');
+      assert.equal(result[index].input, expected);
+      assert.equal(frames.filter(e => e.type === 'response.custom_tool_call_input.delta').map(e => e.delta).join(''), expected);
+      assert.equal(frames.find(e => e.type === 'response.custom_tool_call_input.done').input, expected);
+      assert.deepEqual(frames.at(-1).item, result[index]);
+    }
+    assert.equal(result[2].arguments, '{"input":"normal"}');
+    assert.equal(encoder.end(), '');
   });
+  check('Raw native custom input stays opaque even when it looks like a JSON wrapper', () => {
+    const encoder = customStream('openai-responses'), input = '{"input":"preserve this JSON text"}';
+    encoder.push({ type: 'tool_start', index: 0, name: 'apply_patch', id: 'native', responsesCustom: true });
+    const delta = encoder.push({ type: 'tool_delta', index: 0, json: input });
+    assert.equal(eventsFrom(delta)[0].delta, input);
+    const frames = eventsFrom(encoder.end());
+    assert.equal(frames[0].input, input);
+    assert.equal(frames.at(-1).response.output[0].input, input);
+  });
+  check('Malformed custom wrappers never become executable tool input or reveal a partial payload', () => {
+    for (const json of ['{"input":"private', '{"input":123}', '{"wrong":"private"}']) {
+      const encoder = customStream('anthropic');
+      encoder.push({ type: 'tool_start', index: 0, name: 'apply_patch', id: 'invalid' });
+      const wire = encoder.push({ type: 'tool_delta', index: 0, json }) + encoder.end();
+      assert.deepEqual(eventsFrom(wire).map(e => e.type), ['response.failed']);
+      assert.match(encoder.error, /input/);
+      assert(!wire.includes('private'));
+    }
+  });
+  {
+    const fixture = store.saveProvider({ name: 'Custom tool wrappers', format: 'openai-chat', baseUrl: upstreamUrl,
+      apiKeys: [{ id: 'test', key: 'test-only-key', enabled: true, weight: 1 }],
+      models: [{ id: 'custom-wrapper-valid' }, { id: 'custom-wrapper-invalid' }] });
+    for (const stream of [false, true]) for (const valid of [true, false]) {
+      const model = valid ? 'custom-wrapper-valid' : 'custom-wrapper-invalid';
+      const count = requests.length;
+      const result = await post('/v1/responses', { model: fixture.id + '/' + model, stream, input: 'test', tools: [
+        { type: 'custom', name: 'apply_patch', format: { type: 'grammar', syntax: 'lark', definition: 'start: /.+/s' } },
+      ], tool_choice: { type: 'custom', name: 'apply_patch' } });
+      const wire = await result.text(), record = store.readUsage().at(-1);
+      check(`Gateway ${stream ? 'SSE' : 'JSON'} ${valid ? 'unwraps custom tools' : 'logs malformed custom arguments as a single failure'}`, () => {
+        assert.equal(requests.length, count + 1);
+        assert.equal(result.status, stream || valid ? 200 : 502);
+        assert.equal(record.model, model);
+        assert.equal(record.status, valid ? 200 : 502);
+        const answer = stream ? eventsFrom(wire).at(-1).response : JSON.parse(wire);
+        if (valid) {
+          assert.equal(answer.output[0].type, 'custom_tool_call');
+          assert.equal(answer.output[0].input, 'patch\n"原文"');
+          assert.equal(answer.output[0].call_id, 'call-chat');
+        } else {
+          if (stream) assert.equal(answer.status, 'failed');
+          assert.match(record.error, /input/);
+          assert.match(answer.error.message, /input/);
+          assert(![wire, record.error, gateway.getStatus().lastError].some(value => value?.includes('private-fragment')));
+        }
+      });
+    }
+    store.deleteProvider(fixture.id);
+  }
 
   store.saveSettings({ maskSecrets: false });
   store.saveProvider({ id: provider.id, format: 'openai-responses' });
@@ -903,6 +1222,43 @@ try {
     assert.deepEqual(events.find(event => event.type === 'response.completed').response.usage,
       { input_tokens: 15, output_tokens: 3, total_tokens: 18 });
   });
+  check('Chat and Responses preserve unknown, zero and split reasoning counts without inflating output', () => {
+    for (const source of ['openai-chat', 'openai-responses']) {
+      const chat = source === 'openai-chat';
+      const target = chat ? 'openai-responses' : 'openai-chat';
+      const ctx = { requestId: 'reasoning', model: 'test', clientModel: 'test', upstreamFormat: source };
+      const input = chat ? { prompt_tokens: 10 } : { input_tokens: 10 };
+      const output = chat ? { completion_tokens: 200 } : { output_tokens: 200 };
+      const details = chat ? 'completion_tokens_details' : 'output_tokens_details';
+      const targetDetails = chat ? 'output_tokens_details' : 'completion_tokens_details';
+      for (const [breakdown, expected] of [
+        [{}, undefined],
+        [{ [details]: { reasoning_tokens: 0 }, reasoning_tokens: 80 }, 0],
+        [{ [details]: { reasoning_tokens: '180' }, reasoning_tokens: 80 }, 180],
+        [{ reasoning_tokens: '0' }, 0],
+        [{ reasoning_tokens: 80 }, 80],
+        [{ [details]: { reasoning_tokens: null }, reasoning_tokens: '15' }, 15],
+        [{ [details]: { reasoning_tokens: -1 }, reasoning_tokens: 'bad' }, undefined],
+        [{ [details]: { reasoning_tokens: 201 } }, undefined],
+      ]) {
+        const wanted = { total_tokens: 210, ...(chat ? { input_tokens: 10, output_tokens: 200 } : { prompt_tokens: 10, completion_tokens: 200 }) };
+        if (expected !== undefined) wanted[targetDetails] = { reasoning_tokens: expected };
+        const usage = { ...input, ...output, ...breakdown };
+        const parsed = parseUpstreamJson(source, chat ? { choices: [{ message: { content: 'answer' } }], usage } : { output: [], usage });
+        assert.deepEqual(buildClientJson(target, parsed, ctx).usage, wanted, source + ' JSON');
+        const decoder = createDecoder(source), encoder = createEncoder(target, ctx);
+        const frames = chat
+          ? [input, breakdown, output, { completion_tokens: 0, reasoning_tokens: null }].map(usage => ({ choices: [], usage }))
+          : [{ type: 'response.created', response: { usage: input } }, { type: 'response.in_progress', usage: breakdown },
+             { type: 'response.completed', response: { usage: { ...output, reasoning_tokens: null } } }];
+        for (const frame of frames) {
+          for (const event of decoder.decode({ data: JSON.stringify(frame) })) encoder.push(event);
+        }
+        const last = eventsFrom(encoder.end().replace('data: [DONE]', '')).at(-1);
+        assert.deepEqual(chat ? last.response.usage : last.usage, wanted, source + ' SSE');
+      }
+    }
+  });
   // Anthropic client usage when the OpenAI provider delivers token counts with the final frame.
   let sendTerminal;
   const usageSource = http.createServer(async (req, res) => {
@@ -913,6 +1269,7 @@ try {
     const cached = { cached_tokens: 80 };
     const usage = isChat ? { prompt_tokens: 120, completion_tokens: 7, prompt_tokens_details: cached }
       : { input_tokens: 120, output_tokens: 7, input_tokens_details: cached };
+    if (!stream) usage.reasoning_tokens = 0;
     const answer = isChat ? { id: 'chat', model, choices: [{ message: { content: 'hello' }, finish_reason: 'stop' }], usage }
       : { id: 'resp', model, status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'hello' }] }], usage };
     if (!stream) {
@@ -925,13 +1282,15 @@ try {
     if (isChat) {
       res.write(frame({ choices: [{ delta: { content: 'hello' }, finish_reason: 'stop' }] }));
       sendTerminal = () => res.end(frame({ choices: [], usage: { prompt_tokens: ' 120 ', prompt_tokens_details: { cached_tokens: '80' } } })
+        + frame({ choices: [], usage: { completion_tokens_details: { reasoning_tokens: '5' } } })
         + frame({ choices: [], usage: { completion_tokens: '7.9', prompt_tokens: null } })
         + frame({ choices: [], usage: { prompt_tokens: 0, completion_tokens: '0', prompt_tokens_details: { cached_tokens: null } } })
         + 'data: [DONE]\n\n');
     } else {
       res.write(frame({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'item', call_id: 'call', name: 'lookup' } })
         + frame({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'item', call_id: 'call', name: 'lookup', arguments: '{}' } }));
-      sendTerminal = () => res.end(frame({ type: 'response.incomplete', response: { status: 'incomplete', usage } }));
+      sendTerminal = () => res.end(frame({ type: 'response.in_progress', response: { usage: { output_tokens_details: { reasoning_tokens: 5 } } } })
+        + frame({ type: 'response.incomplete', response: { status: 'incomplete', usage } }));
     }
   });
   await new Promise(resolve => usageSource.listen(0, '127.0.0.1', resolve));
@@ -970,6 +1329,10 @@ try {
         if (format === 'openai-responses') assert.equal(events.at(-2).delta.stop_reason, 'max_tokens');
         assert.equal(records.length, 2);
         assert(records.every(record => record.inputTokens === 120 && record.cacheRead === 80 && record.outputTokens === 7));
+      });
+      check(format + ' records explicit zero and split reasoning counts within the same output total', () => {
+        assert.equal(records.find(record => !record.stream).reasoningTokens, 0);
+        assert.equal(records.find(record => record.stream).reasoningTokens, 5);
       });
     }
   } finally {

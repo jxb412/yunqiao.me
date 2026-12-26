@@ -18,12 +18,13 @@ import { runExtensionAction } from './extensions/index.js';
 import { AGENT_ADAPTERS, detectReset, getAdapter, connectionParameters, exportEnvScript, configureDesktopPath, codexPlan, planRevision, type ConnectContext } from './agents/adapters.js';
 import { detectAllAsync, detectDesktopAsync } from './agents/detectionAsync.js';
 import { resumeCommand } from './sessions.js';
-import { scanSessionsAsync, readSessionAsync, exportSessionAsync, listCodexAssetsAsync } from './readOnlyJobs.js';
+import { scanSessionsAsync, readSessionAsync, exportSessionAsync, listCodexAssetsAsync, codexLocalUsageAsync } from './readOnlyJobs.js';
 import { BUILTIN_MIDDLEWARE, SAMPLE_PLUGIN, getMiddlewareStatus } from './plugins/middleware.js';
 import { desktopInfo, launchAndInject, injectorStatus, BUILTIN_INJECT_SCRIPTS } from './injector.js';
 import { diagnoseSessions, repairSessions, toggleCodexAsset, readAgentsMd, writeAgentsMd, readCodexFlags, writeCodexFlag, CODEX_FLAGS } from './codex.js';
 import { openUpstream, readAll } from './gateway/upstream.js';
 import { buildUpstreamHttp, parseClientRequest } from './protocol/index.js';
+import { geminiApiBase } from './protocol/geminiBase.js';
 import type { GatewayStatus } from './gateway/server.js';
 import type { Provider, UsageRecord } from './store/types.js';
 import { buildInfo } from './buildInfo.js';
@@ -311,7 +312,7 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
   const key = preferredProviderKey(p);
   const base = p.baseUrl.replace(/\/+$/, '');
   const urls = p.format === 'gemini'
-    ? [`${base}${/\/v1(?:beta)?$/.test(base) ? '' : '/v1beta'}/models`]
+    ? [`${geminiApiBase(base)}/models`]
     : [...new Set([`${base}${/\/v1$/.test(base) ? '' : '/v1'}/models`, `${base}/models`])];
   const headers: Record<string, string> = {};
   if (p.format === 'anthropic') headers['anthropic-version'] = '2023-06-01';
@@ -928,6 +929,8 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
     }
     case 'usage.live':
       return activeRequests(store);
+    case 'usage.codexLocal':
+      return codexLocalUsageAsync(store.dir, payload?.days);
     case 'usage.summary': {
       const { records, unreadableFiles } = store.readUsageWithStatus(payload?.days ?? 14);
       const summary = summarizeUsage(records);

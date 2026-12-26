@@ -1,6 +1,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { scanSessions, readSession, exportSessionMarkdown } from './sessions.js';
 import { listCodexAssets } from './codex.js';
+import { codexLocalUsage } from './codexLocalUsage.js';
 import { detectCodingDesktop } from './desktopDetection.js';
 
 // Never accept code/module names, launch clients, or construct an AuroraStore here.
@@ -15,6 +16,7 @@ if (parentPort) {
       case 'sessions.export': value = input.summary ? exportSessionMarkdown(input.summary)
         : readSession(input.path).map(m => `## ${m.role}\n\n${m.text}\n`).join('\n'); break;
       case 'codex.assets': value = listCodexAssets(); break;
+      case 'usage.codexLocal': value = codexLocalUsage(input.storeDir, input.days); break;
       case 'desktop.detect': value = detectCodingDesktop(input?.exePath); break;
       default: throw new Error('不支持的只读扫描任务');
     }

@@ -31,6 +31,10 @@ const mock = http.createServer(async (req, res) => {
   const model = body.model || (geminiModel && decodeURIComponent(geminiModel));
   const record = { path: req.url, model, body, headers: req.headers };
   requests.push(record);
+  if (model === 'gpt-5.4' && req.url.endsWith('/chat/completions') && Object.hasOwn(body, 'max_tokens')) {
+    json(res, { error: { message: 'Use max_completion_tokens instead' } }, 400);
+    return;
+  }
   res.on('close', () => { if (!res.writableEnded) aborted.add(record); });
   if (model === 'slow') return;
   if (model === 'trickle') {
@@ -142,6 +146,18 @@ try {
     assert(!(await api.testProvider(deps, payload)).ok);
     assert.equal((await call({ providerId: local.id })).reason, 'missing_key');
     assert.equal(posts, 3);
+  });
+  await check('GPT-5 Chat probes use max_completion_tokens for provider, direct and local gateway tests', async () => {
+    const model = 'gpt-5.4';
+    const fixture = store.saveProvider({ name: 'Modern Chat', baseUrl: mockUrl, format: 'openai-chat', enabled: true, models: [{ id: model }] });
+    const payload = { providerId: fixture.id, model };
+    const start = requests.length;
+    assert.equal((await api.testProvider(deps, payload)).ok, true);
+    for (const target of ['upstream', 'local']) assert.equal((await call({ ...payload, target })).ok, true);
+    const sent = requests.slice(start);
+    assert.deepEqual(sent.map(r => r.body.max_completion_tokens), [8, 1024, 1024]);
+    assert(sent.every(r => r.model === model && !Object.hasOwn(r.body, 'max_tokens')));
+    store.deleteProvider(fixture.id);
   });
   await check('direct tests make exactly one real model request in each supplier protocol', async () => {
     for (const [agentId, format, endpoint] of protocols) {

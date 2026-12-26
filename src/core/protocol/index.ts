@@ -2,6 +2,7 @@
  * 协议注册表：客户端说 A，上游说 B，这里完成 A→IR→B 与 B→IR→A 的往返。
  */
 import type { IRRequest, IRResponse, ProtocolName, StreamEvent } from '../types.js';
+import { geminiApiBase } from './geminiBase.js';
 import {
   AnthropicStreamDecoder,
   AnthropicStreamEncoder,
@@ -15,6 +16,7 @@ import {
   OpenAIChatStreamEncoder,
   buildOpenAIChatResponse,
   encodeOpenAIChatRequest,
+  normalizeChatCompletionLimit,
   parseOpenAIChatRequest,
   parseOpenAIChatResponse,
 } from './openaiChat.js';
@@ -61,6 +63,35 @@ export interface UpstreamHttp {
   body: string;
 }
 
+export function lowestOutputLimit(...values: (number | undefined)[]): number | undefined {
+  const valid = values.filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0);
+  return valid.length ? Math.min(...valid) : undefined;
+}
+
+/** Preserve opaque native fields. Never mutate the caller's request across failover attempts. */
+export function nativeRequestBody(proto: ProtocolName, body: any, model: string, limit?: number) {
+  const request = proto === 'gemini' ? { ...body } : { ...body, model };
+  if (limit !== undefined) {
+    if (proto === 'gemini') {
+      const generation = { ...body.generationConfig };
+      generation.maxOutputTokens = lowestOutputLimit(generation.maxOutputTokens, limit);
+      request.generationConfig = generation;
+    } else if (proto === 'openai-responses') {
+      request.max_output_tokens = lowestOutputLimit(request.max_output_tokens, limit);
+    } else if (proto === 'openai-chat' && request.max_completion_tokens != null) {
+      request.max_completion_tokens = lowestOutputLimit(request.max_completion_tokens, limit);
+      delete request.max_tokens;
+    } else {
+      request.max_tokens = lowestOutputLimit(request.max_tokens, limit);
+      if (proto === 'anthropic' && request.thinking?.type === 'enabled' && request.thinking.budget_tokens >= request.max_tokens) {
+        request.thinking = request.max_tokens > 1024
+          ? { ...request.thinking, budget_tokens: request.max_tokens - 1 } : { type: 'disabled' };
+      }
+    }
+  }
+  return proto === 'openai-chat' ? normalizeChatCompletionLimit(request) : request;
+}
+
 function joinBase(base: string): string {
   let b = (base || '').trim().replace(/\/+$/, '');
   return b;
@@ -70,13 +101,27 @@ function hasVersionSuffix(base: string): boolean {
   return /\/v\d+[a-z0-9]*$/i.test(base);
 }
 
+/** A function schema can describe a custom grammar but cannot enforce Lark or regex syntax. */
+function customToolParameters(name: string, format: Record<string, any>) {
+  const input: { type: string; description?: string } = { type: 'string' };
+  if (format.type === 'grammar') {
+    if (!['lark', 'regex'].includes(format.syntax) || typeof format.definition !== 'string' || !format.definition.trim()) {
+      throw new Error(`custom 工具「${name}」需要有效的 Lark 或 regex 语法定义`);
+    }
+    input.description = `Raw input text must match this ${format.syntax} grammar:\n${format.definition}`;
+  } else if (format.type !== 'text') {
+    throw new Error(`跨协议暂不支持 custom 工具「${name}」的 ${format.type ?? '未知'} 格式`);
+  }
+  return { type: 'object', properties: { input }, required: ['input'], additionalProperties: false };
+}
+
 export function buildUpstreamHttp(
   ir: IRRequest,
   target: UpstreamTarget,
   clientProto: ProtocolName,
 ): UpstreamHttp {
   const base = joinBase(target.baseUrl);
-  const maxTokens = target.maxTokens && ir.maxTokens ? Math.min(target.maxTokens, ir.maxTokens) : ir.maxTokens ?? target.maxTokens;
+  const maxTokens = lowestOutputLimit(target.maxTokens, ir.maxTokens);
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     accept: ir.stream ? 'text/event-stream' : 'application/json',
@@ -88,17 +133,12 @@ export function buildUpstreamHttp(
   // Responses custom tools carry plain text input. Other protocols only have
   // JSON function arguments, so expose a small object wrapper that preserves
   // the text without guessing a vendor schema.
-  const customNames = new Set(ir.tools.filter((t) => t.responsesCustomFormat).map((t) => t.name));
+  const hasCustomTools = ir.tools.some(t => t.responsesCustomFormat);
   const hasCustomBlocks = ir.messages.some((m) => m.blocks.some((b) => b.type === 'tool_use' && b.responsesCustom));
-  if (target.format !== 'openai-responses') {
-    const unsupported = ir.tools.find((t) => t.responsesCustomFormat && t.responsesCustomFormat.type !== 'text');
-    if (unsupported) throw new Error(`跨协议暂不支持 custom 工具「${unsupported.name}」的 ${unsupported.responsesCustomFormat?.type ?? '未知'} 格式`);
-  }
-  const encodeIr = target.format === 'openai-responses' || (!customNames.size && !hasCustomBlocks) ? ir : {
+  const encodeIr = target.format === 'openai-responses' || (!hasCustomTools && !hasCustomBlocks) ? ir : {
     ...ir,
     tools: ir.tools.map((t) => t.responsesCustomFormat
-      ? { ...t, responsesCustomFormat: undefined,
-          parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'], additionalProperties: false } }
+      ? { ...t, responsesCustomFormat: undefined, parameters: customToolParameters(t.name, t.responsesCustomFormat) }
       : t),
     messages: ir.messages.map((m) => ({ ...m, blocks: m.blocks.map((b) =>
       b.type === 'tool_use' && b.responsesCustom ? { ...b, input: { input: typeof b.input === 'string' ? b.input : String(b.input ?? '') } } : b) })),
@@ -129,8 +169,7 @@ export function buildUpstreamHttp(
     }
     case 'gemini': {
       const action = ir.stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
-      const prefix = hasVersionSuffix(base) ? base : `${base}/v1beta`;
-      url = `${prefix}/models/${encodeURIComponent(target.model)}:${action}`;
+      url = `${geminiApiBase(base)}/models/${encodeURIComponent(target.model)}:${action}`;
       if (target.apiKey.trim()) headers['x-goog-api-key'] = target.apiKey;
       body = encodeGeminiRequest(encodeIr, { model: target.model, maxTokens, supportsImages: target.supportsImages });
       break;
@@ -215,6 +254,7 @@ export function createDecoder(format: ProtocolName): StreamCodecPair {
 export interface StreamEncoderPair {
   push(e: StreamEvent): string;
   end(): string;
+  readonly error?: string;
   contentType: string;
 }
 
@@ -223,9 +263,10 @@ export function createEncoder(
   ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName; customToolNames?: string[] },
 ): StreamEncoderPair {
   const contentType = 'text/event-stream; charset=utf-8';
-  const wrap = (enc: { push(e: StreamEvent): string; end(): string }): StreamEncoderPair => ({
+  const wrap = (enc: Omit<StreamEncoderPair, 'contentType'>): StreamEncoderPair => ({
     push: (e) => enc.push(e),
     end: () => enc.end(),
+    get error() { return enc.error; },
     contentType,
   });
   switch (proto) {

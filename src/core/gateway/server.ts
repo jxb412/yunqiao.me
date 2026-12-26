@@ -13,9 +13,12 @@ import {
   createDecoder,
   createEncoder,
   GeminiToolImageError,
+  lowestOutputLimit,
+  nativeRequestBody,
   parseClientRequest,
   parseUpstreamJson,
 } from '../protocol/index.js';
+import { openAIReasoningTokens } from '../protocol/openaiUsage.js';
 import { JsonLines } from '../store/jsonFile.js';
 import { Router } from './router.js';
 import { claudeDesktopModels, claudeDesktopTarget } from '../agents/claudeDesktopModels.js';
@@ -24,7 +27,7 @@ import { fillResponsePhases, ResponsePhaseStream } from './responsePhase.js';
 import { openUpstream, readAll } from './upstream.js';
 import { applyMiddleware } from '../plugins/middleware.js';
 import { Masker } from '../plugins/masking.js';
-import { dayKey, estimateTokens, newId, nowIso, SseParser, tokenCount, trimToWindow } from '../util.js';
+import { dayKey, estimateTokens, newId, nowIso, SseParser, trimToWindow } from '../util.js';
 import type { UsageRecord } from '../store/types.js';
 import { allowedHost, allowedOrigin, validGatewayToken, REMOTE_ACTIONS, redactRemoteResult } from './security.js';
 import { CODEX_COEXIST_BASE_PATH, authorizeCodexCoexistRequest, codexCoexistEndpoint, getCoexistCatalog,
@@ -55,9 +58,9 @@ export interface GatewayDeps {
 }
 
 const CORS = {
-  'access-control-allow-headers': 'Authorization, Content-Type, X-API-Key, X-Goog-API-Key, X-Aurora-Agent, Anthropic-Version',
+  'access-control-allow-headers': 'Authorization, Content-Type, X-API-Key, X-Goog-API-Key, X-Aurora-Agent, Anthropic-Version, X-Codex-Thread-Id, X-Thread-Id, Thread-Id, Session-Id, X-Session-Id, Session_Id',
   'access-control-allow-methods': 'GET,POST,OPTIONS',
-  'access-control-expose-headers': 'X-Aurora-Provider, X-Aurora-Model, X-Aurora-Route',
+  'access-control-expose-headers': 'X-Aurora-Provider, X-Aurora-Model, X-Aurora-Route, Retry-After',
   'x-content-type-options': 'nosniff',
 };
 
@@ -71,7 +74,8 @@ export class GatewayServer {
   }
 
   getStatus(): GatewayStatus {
-    return { ...this.status, ...(this.router.persistenceWarning ? { lastError: this.router.persistenceWarning } : {}) };
+    const warning = this.router.persistenceWarning ?? this.router.affinity.warning;
+    return { ...this.status, ...(warning ? { lastError: warning } : {}) };
   }
 
   async start(host?: string, port?: number): Promise<GatewayStatus> {
@@ -135,6 +139,7 @@ export class GatewayServer {
     this.status = { ...this.status, running: false };
     this.deps.onStatus?.(this.getStatus());
     if (s) await new Promise<void>((r) => { s.close(() => r()); s.closeAllConnections(); });
+    this.router.affinity.reset();
   }
 
   /* ------------------------------------------------------------------ */
@@ -596,7 +601,14 @@ export class GatewayServer {
       }
       fixedTarget = { providerId: provider.id, model: selected };
     }
-    const resolved = fixedTarget ? this.router.resolveProviderModel(fixedTarget.providerId, fixedTarget.model) : this.router.resolveModel(ir.model);
+    // Use explicit IDs only. User IDs, shared prompt cache keys and first-message hashes
+    // can be identical across unrelated conversations. New session headers stay out of logs.
+    const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,160}$/.test(id);
+    const threadHeaders = [req.headers['x-codex-thread-id'], req.headers['x-thread-id']];
+    const threadId = [...threadHeaders, body?.metadata?.thread_id].find(validId);
+    const session = [...threadHeaders, req.headers['thread-id'], body?.metadata?.thread_id, req.headers['session-id'], req.headers['session_id'],
+      req.headers['x-session-id'], body?.metadata?.session_id].find(validId);
+    const resolved = fixedTarget ? this.router.resolveProviderModel(fixedTarget.providerId, fixedTarget.model) : this.router.resolveModel(ir.model, session);
     if (!resolved.candidates.length) {
       const boundProvider = historyTarget ? store.getProvider(historyTarget.providerId) : undefined;
       res.writeHead(historyTarget ? !boundProvider ? 404 : !boundProvider.enabled ? 409 : 503 : 400, { 'content-type': 'application/json', ...CORS });
@@ -611,13 +623,11 @@ export class GatewayServer {
       return;
     }
 
-    const rawThreadId = req.headers['x-codex-thread-id'] || req.headers['x-thread-id'] || body?.metadata?.thread_id;
-    const threadId = typeof rawThreadId === 'string' && /^[a-zA-Z0-9_-]{1,160}$/.test(rawThreadId) ? rawThreadId : undefined;
     trackRequest(store, { id: requestId, threadId, agent, phase: 'connecting', model: ir.model, startedAtMs: startedAt, attempts: 0, autoRetries: 0 });
     res.once('close', () => finishRequest(store, requestId));
     let attempt = 0;
     let lastCandidate = resolved.candidates[0];
-    let lastErr: { status: number; message: string; raw?: string } | null = null;
+    let lastErr: { status: number; message: string; retryAfter?: string } | null = null;
     const maxAttempts = Math.min(resolved.candidates.length, 1 + Math.max(0, resolved.retries ?? settings.maxRetries));
     const attemptedProviders = new Set<string>();
 
@@ -633,7 +643,7 @@ export class GatewayServer {
         apiKey: cand.key.key,
         format: cand.provider.format,
         model: cand.model,
-        maxTokens: cand.providerModel.maxOutput,
+        maxTokens: lowestOutputLimit(cand.providerModel.maxOutput, resolved.maxOutput),
         supportsThinking: cand.providerModel.capabilities?.thinking,
         supportsImages,
         thinkingField: cand.providerModel.thinkingField,
@@ -649,7 +659,11 @@ export class GatewayServer {
       }
       // Native protocols carry opaque tool/reasoning fields that a generic IR cannot recreate.
       const native = cand.provider.format === proto && !settings.maskSecrets && !store.listPlugins().some((plugin) => plugin.enabled);
-      if (native) httpReq.body = JSON.stringify(proto === 'gemini' ? body : { ...body, model: cand.model });
+      if (native) {
+        // Leave provider defaults alone unless the request or the group sets an explicit limit.
+        const cap = resolved.maxOutput != null || ir.maxTokens != null ? target.maxTokens : undefined;
+        httpReq.body = JSON.stringify(nativeRequestBody(proto, body, cand.model, cap));
+      }
       if (native) for (const header of ['anthropic-beta', 'openai-beta']) {
         if (typeof req.headers[header] === 'string' && !httpReq.headers[header]) httpReq.headers[header] = req.headers[header] as string;
       }
@@ -676,11 +690,13 @@ export class GatewayServer {
           const text = await readAll(upstream.stream, 1024 * 256).catch(() => '');
           lastErr = { status: upstream.status >= 400 ? upstream.status : 502, message: this.redactError(extractError(text)) || `上游返回 ${upstream.status}` };
           if (upstream.status === 401 || upstream.status === 403 || upstream.status === 429) {
+            const retry = upstream.status === 429 ? rateLimitRetry(upstream.headers['retry-after']) : undefined;
+            if (retry) lastErr.retryAfter = retry.header;
             this.router.markKeyFailure(
               cand.provider.id,
               cand.key.id,
               `HTTP ${upstream.status}`,
-              upstream.status === 429 ? 30_000 : 120_000,
+              retry?.cooldownMs ?? 120_000,
               cand.key.key,
             );
           } else this.router.markProviderFailure(cand.provider.id);
@@ -695,12 +711,13 @@ export class GatewayServer {
         res.setHeader('x-aurora-model', header(cand.model));
         res.setHeader('x-aurora-route', header(resolved.reason));
 
+        const remember = () => resolved.rememberMember?.(cand);
         if (ir.stream) {
-          const complete = await this.pipeStream(upstream.stream, upstream.headers, proto, ir, cand, requestId, res, startedAt, attempt, agent, masker, native);
+          const complete = await this.pipeStream(upstream.stream, upstream.headers, proto, ir, cand, requestId, res, startedAt, attempt, agent, masker, native, [], remember);
           if (complete) this.router.markKeySuccess(cand.provider.id, cand.key.id, cand.key.key);
           else this.router.markProviderFailure(cand.provider.id);
         } else {
-          await this.pipeJson(upstream.stream, proto, ir, cand, requestId, res, startedAt, attempt, agent, masker, native);
+          await this.pipeJson(upstream.stream, proto, ir, cand, requestId, res, startedAt, attempt, agent, masker, native, remember);
           this.router.markKeySuccess(cand.provider.id, cand.key.id, cand.key.key);
         }
         return;
@@ -731,6 +748,8 @@ export class GatewayServer {
           `路由：${resolved.reason}。建议到「用量 → 请求」查看详细日志，或在供应商详情点「测试」。`,
       },
     };
+    // Delay writing the hint until the final error so a successful failover never inherits it.
+    if (lastErr?.retryAfter !== undefined) res.setHeader('retry-after', lastErr.retryAfter);
     res.writeHead(lastErr?.status || 502, { 'content-type': 'application/json', ...CORS });
     res.end(JSON.stringify(payload));
     this.record({
@@ -779,6 +798,7 @@ export class GatewayServer {
     agent: string,
     masker: Masker,
     native = false,
+    onComplete?: () => void,
   ): Promise<void> {
     const text = await readAll(stream, 64 * 1024 * 1024);
     let json: any;
@@ -799,16 +819,7 @@ export class GatewayServer {
     const irRes = parseUpstreamJson(cand.provider.format, json);
     const customToolNames = proto === 'openai-responses' && cand.provider.format !== 'openai-responses'
       ? ir.tools.filter((tool) => !!tool.responsesCustomFormat).map((tool) => tool.name) : undefined;
-    if (customToolNames?.length) {
-      for (const block of irRes.blocks) {
-        if (block.type !== 'tool_use' || !customToolNames.includes(block.name)) continue;
-        block.responsesCustom = true;
-        if (block.input && typeof block.input === 'object') {
-          const text = (block.input as any).input ?? (block.input as any)._raw;
-          if (typeof text === 'string') block.input = text;
-        }
-      }
-    }
+    // The Responses encoder validates custom wrappers before we send HTTP 200.
     const out = native ? { ...json, ...(json.model ? { model: ir.model } : {}) } : buildClientJson(proto, irRes, {
       requestId,
       model: cand.model,
@@ -819,7 +830,10 @@ export class GatewayServer {
     const phaseEnabled = proto === 'openai-responses' && /codex|chatgpt/i.test(agent) && this.deps.store.readExtra<any>('extensions.json', {})?.entries?.['builtin:reasoning-collapse']?.enabled;
     const body = JSON.stringify(masker.unmaskValue(phaseEnabled ? fillResponsePhases(out) : out));
     res.writeHead(200, { 'content-type': 'application/json', ...CORS });
+    const delivered = !res.destroyed;
     res.end(body);
+    if (delivered && irRes.stopReason !== 'max_tokens' && irRes.stopReason !== 'error' &&
+        (cand.provider.format !== 'openai-responses' || !json.status || json.status === 'completed')) onComplete?.();
 
     const usage = irRes.usage;
     const inputTokens = usage.inputTokens + (cand.provider.format === 'anthropic' ? (usage.cacheReadTokens || 0) + (usage.cacheWriteTokens || 0) : 0);
@@ -836,6 +850,7 @@ export class GatewayServer {
       status: 200,
       inputTokens,
       outputTokens: usage.outputTokens,
+      reasoningTokens: openAIReasoningTokens(usage, cand.provider.format),
       cacheReadKnown: usage.cacheReadTokens !== undefined,
       cacheWriteKnown: usage.cacheWriteTokens !== undefined,
       cacheRead: usage.cacheReadTokens ?? 0,
@@ -867,6 +882,7 @@ export class GatewayServer {
     masker: Masker,
     native = false,
     extraSecrets: string[] = [],
+    onComplete?: () => void,
   ): Promise<boolean> {
     if (!String(headers['content-type'] ?? '').toLowerCase().includes('text/event-stream')) {
       throw new Error('上游没有返回 SSE 流，请检查供应商协议和流式支持');
@@ -883,6 +899,7 @@ export class GatewayServer {
     updateRequest(this.deps.store, requestId, { phase: 'streaming' });
     let streamError: string | undefined;
     let terminal = false;
+    let completeTurn = false;
     const utf8 = new StringDecoder('utf8');
     const channels = new Map<string, StreamEvent>();
     const phase = proto === 'openai-responses' && /codex|chatgpt/i.test(agent) && this.deps.store.readExtra<any>('extensions.json', {})?.entries?.['builtin:reasoning-collapse']?.enabled ? new ResponsePhaseStream() : null;
@@ -916,20 +933,6 @@ export class GatewayServer {
     const processChunk = (chunk: string) => {
       if (native) write(chunk);
       for (const evt of parser.push(chunk)) {
-        if (cand.provider.format === 'openai-responses') {
-          try {
-            const json = JSON.parse(evt.data), raw = json.response?.usage || json.usage;
-            if (raw && typeof raw === 'object') {
-              const input = tokenCount(raw.input_tokens), output = tokenCount(raw.output_tokens), cached = tokenCount(raw.input_tokens_details?.cached_tokens), written = tokenCount(raw.cache_creation_input_tokens);
-              if (input !== undefined) { usage.inputTokens = input; reportedInput = true; }
-              if (output !== undefined) usage.outputTokens = output;
-              if (cached !== undefined) usage.cacheReadTokens = cached;
-              if (written !== undefined) usage.cacheWriteTokens = written;
-              updateRequest(this.deps.store, requestId, { inputTokens: reportedInput ? usage.inputTokens : undefined,
-                outputTokens: output, cacheRead: usage.cacheReadTokens, cacheWrite: usage.cacheWriteTokens });
-            }
-          } catch { /* usage observation must not alter opaque upstream events */ }
-        }
         if (decoder.isDone(evt.data)) { terminal = true; continue; }
         const events = decoder.decode(evt);
         if (!events) continue;
@@ -943,7 +946,11 @@ export class GatewayServer {
             outputCharacters += (e.type === 'tool_delta' ? e.json : e.text).length;
             updateRequest(this.deps.store, requestId, { estimatedOutputTokens: Math.ceil(outputCharacters / 4) });
           }
-          if (e.type === 'stop') { terminal = true; flushChannels(); }
+          if (e.type === 'stop') {
+            terminal = true;
+            completeTurn = e.stopReason !== 'max_tokens' && e.stopReason !== 'error';
+            flushChannels();
+          }
           if (e.type === 'error') { terminal = true; streamError = this.redactError(e.message, extraSecrets); e = { ...e, message: streamError }; }
           if (native) continue;
           if (e.type === 'block_stop') flushChannels(e.index);
@@ -983,9 +990,14 @@ export class GatewayServer {
     });
 
     flushChannels();
-    if (!streamError && !native) write(encoder.end());
+    if (!streamError && !native) {
+      write(encoder.end());
+      if (encoder.error) streamError = this.redactError(encoder.error, extraSecrets);
+    }
     if (phase) writeRaw(phase.end());
+    const delivered = !res.destroyed;
     res.end();
+    if (delivered && completeTurn && !streamError) onComplete?.();
     if (streamError) { this.status.errors++; this.status.lastError = streamError; }
 
     if (!reportedInput) usage.inputTokens = estimateTokens(ir.system + JSON.stringify(ir.messages));
@@ -1005,6 +1017,7 @@ export class GatewayServer {
       error: streamError,
       inputTokens,
       outputTokens: usage.outputTokens,
+      reasoningTokens: openAIReasoningTokens(usage, cand.provider.format),
       cacheReadKnown: usage.cacheReadTokens !== undefined,
       cacheWriteKnown: usage.cacheWriteTokens !== undefined,
       cacheRead: usage.cacheReadTokens ?? 0,
@@ -1046,6 +1059,23 @@ export class GatewayServer {
       result = result.split(key).join('[已隐藏密钥]');
     return result.slice(0, 2000);
   }
+}
+
+function rateLimitRetry(value: string | undefined): { header: string; cooldownMs: number } {
+  const raw = value?.trim() ?? '';
+  const maxSeconds = 3600;
+  if (/^\d+$/.test(raw)) {
+    const seconds = Math.min(Number(raw), maxSeconds);
+    return { header: String(seconds), cooldownMs: seconds * 1000 };
+  }
+  const date = new Date(raw);
+  const remaining = date.getTime() - Date.now();
+  // Date.parse accepts non-HTTP inputs and normalizes impossible dates. Require a canonical HTTP date.
+  if (remaining > 0 && date.toUTCString() === raw) {
+    if (remaining <= maxSeconds * 1000) return { header: raw, cooldownMs: remaining };
+    return { header: String(maxSeconds), cooldownMs: maxSeconds * 1000 };
+  }
+  return { header: '30', cooldownMs: 30_000 };
 }
 
 function extractError(text: string): string {

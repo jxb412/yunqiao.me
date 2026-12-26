@@ -59,6 +59,8 @@ export interface RoutingGroup {
   id: string;
   name: string;
   mode: RouteMode;
+  sessionAffinity?: 'off' | 'memory' | '30d';
+  maxOutput?: number | null;
   members: Array<{ providerId: string; model: string | null; weight: number }>;
   enabled: boolean;
   retries: number;
@@ -310,6 +312,8 @@ export interface UsageRecord {
   status: number;
   inputTokens: number;
   outputTokens: number;
+  /** Included in outputTokens when the upstream reports the breakdown. */
+  reasoningTokens?: number;
   cacheRead: number;
   cacheWrite: number;
   cost: number;

@@ -63,6 +63,9 @@ window.render=()=>root.render(<ToastHost>{window.visible&&<Groups state={window.
         reset()
         page.get_by_role('button', name='编辑', exact=True).click()
         dialog.get_by_label('路由策略').select_option('weight')
+        expect(dialog.get_by_label('会话固定')).to_have_value('off')
+        dialog.get_by_label('会话固定').select_option('30d')
+        dialog.get_by_label('分组最大输出').fill('4096')
         dialog.get_by_label('失败重试次数').fill('4')
         dialog.get_by_label('第 1 个成员模型').select_option('selected-a')
         dialog.get_by_label('第 1 个成员权重').fill('0')
@@ -73,6 +76,11 @@ window.render=()=>root.render(<ToastHost>{window.visible&&<Groups state={window.
         expect(dialog).to_have_count(0)
         payload = calls()[0]['payload']
         assert payload['mode'] == 'weight' and payload['retries'] == 4
+        assert payload['sessionAffinity'] == '30d'
+        assert payload['maxOutput'] == 4096
+        expect(page.get_by_text('最大输出 · 4096 Token', exact=True)).to_be_visible()
+        expect(page.get_by_text('会话固定 · 保留 30 天', exact=True)).to_be_visible()
+        checks.append('Older groups default to off and the 30-day affinity choice is saved and displayed')
         assert payload['members'] == [{'providerId':'b','model':'model-b','weight':2},{'providerId':'a','model':'selected-a','weight':0}]
         expect(page.get_by_text('不分流', exact=True)).to_be_visible()
         checks.append('Reordering, model selection, zero weight and retry budget reach group.save unchanged')

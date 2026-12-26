@@ -79,7 +79,8 @@ try {
   check('Native SDK operation paths match upstream tests for roots, prefixes and explicit versions', () => {
     const ir = api.parseClientRequest('openai-chat', { model: 'model-one', messages: [{ role: 'user', content: 'fixture' }], stream: false });
     for (const protocol of ['openai-chat', 'openai-responses', 'anthropic', 'gemini']) {
-      const paths = protocol === 'gemini' ? ['', '/proxy', '/v1beta', '/proxy/v1beta/', '/proxy/v1', '/proxy/v1alpha'] : ['', '/proxy', '/v1', '/proxy/v1/'];
+      const paths = protocol === 'gemini' ? ['', '/proxy', '/v1beta', '/proxy/v1beta/', '/proxy/v1', '/proxy/v1alpha',
+        '/v1beta/openai', '/proxy/v1beta/openai/v1/', '/proxy/openai/v1'] : ['', '/proxy', '/v1', '/proxy/v1/'];
       for (const pathname of paths) {
         const baseUrl = 'https://fixture.invalid' + pathname;
         const ep = api.connectionParameters({ ...context, mode: 'direct', provider: { ...provider, format: protocol, baseUrl } }, protocol);

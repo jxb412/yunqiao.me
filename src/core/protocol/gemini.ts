@@ -303,6 +303,7 @@ export class GeminiStreamDecoder {
 }
 
 export class GeminiStreamEncoder {
+  error?: string;
   private toolParts = new Map<number, { id: string; name: string; json: string; thoughtSignature?: string }>();
   private usage: any = null;
   private finish = 'STOP';
@@ -362,7 +363,10 @@ export class GeminiStreamEncoder {
           ...(tool.thoughtSignature ? { thoughtSignature: tool.thoughtSignature } : {}),
         });
       }
-      catch { return `data: ${JSON.stringify({ error: { code: 502, message: '上游返回了不完整的工具参数', status: 'INTERNAL' } })}\n\n`; }
+      catch {
+        this.error = '上游返回了不完整的工具参数';
+        return `data: ${JSON.stringify({ error: { code: 502, message: this.error, status: 'INTERNAL' } })}\n\n`;
+      }
     }
     out += `data: ${JSON.stringify({
       candidates: [
