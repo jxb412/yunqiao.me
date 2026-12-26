@@ -819,7 +819,8 @@ table.tbl tbody tr:hover {
 }
 .seg button.on {
   background: rgba(109, 140, 255, 0.24);
-  color: #dbe3ff;
+  color: var(--text);
+  font-weight: 600;
 }
 
 .kv {

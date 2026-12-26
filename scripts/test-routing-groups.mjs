@@ -54,12 +54,28 @@ try {
     records.length = 0; behaviors.clear();
     const store = new api.AuroraStore(path.join(root, 'store-' + ++sequence));
     store.saveSettings({ gatewayToken: 'fixture-gateway-token', maskSecrets: false, logRequests: true, maxRetries: 0, requestTimeoutMs: 5000, firstByteTimeoutMs: 2000 });
-    const gateway = active = new api.GatewayServer({ store }); await gateway.start('127.0.0.1', 0);
-    let url = `http://127.0.0.1:${gateway.getStatus().port}`;
+    const gateway = active = new api.GatewayServer({ store });
+    async function listen() {
+      // Windows may assign an ephemeral port rejected by the Fetch standard.
+      // Retry only this preflight condition, never a model request or application error.
+      for (let i = 0; ; i++) {
+        await gateway.start('127.0.0.1', 0);
+        const address = `http://127.0.0.1:${gateway.getStatus().port}`;
+        try {
+          const probe = await fetch(address + '/health');
+          await probe.arrayBuffer();
+          return address;
+        } catch (error) {
+          await gateway.stop();
+          if (i >= 9 || error.cause?.message !== 'bad port') throw error;
+        }
+      }
+    }
+    let url = await listen();
     const deps = { store, dataDir: store.dir, platform: process.platform, gatewayStatus: () => gateway.getStatus(), gatewayUrl: () => url };
     const restart = async () => {
-      await gateway.stop(); await gateway.start('127.0.0.1', 0);
-      url = `http://127.0.0.1:${gateway.getStatus().port}`;
+      await gateway.stop();
+      url = await listen();
     };
     const provider = (slot, options = {}) => {
       behaviors.set(slot, { format: options.format || 'openai-chat', ...options.behavior });

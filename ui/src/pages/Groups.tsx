@@ -194,22 +194,23 @@ export default function Groups({ state, reload }: PageProps) {
           </div>
           <p className="hint">{MODE_HINT[editing.mode || 'order']}</p>
           {editing.mode === 'pace' && !(editing.members || []).some(member => state.providers.find(provider => provider.id === member.providerId)?.quota?.windows?.some(window => Number.isFinite(window.usedPercent))) && <div className="notice">这些成员还没有额度窗口数据。当前会按失败记录和供应商优先级选择；余额查询结果不会自动变成额度窗口。</div>}
-          <Field label="失败重试次数" hint="0 表示只尝试一次。每次换密钥或换供应商都计入次数；已接受但响应损坏、或已经开始输出的请求不会自动重试。">
-            <input className="input" aria-label="失败重试次数" type="number" min={0} max={10} step={1} value={editing.retries ?? 2} onChange={event => setEditing({ ...editing, retries: Number(event.target.value) })} />
-          </Field>
-
-          <Field label="分组最大输出（可选）" hint="每次请求按客户端、模型和分组中较低的上限发送。过小可能截断回复或影响推理。">
-            <input className="input" aria-label="分组最大输出" type="number" min={1} step={1} placeholder="留空不设分组上限"
-              value={editing.maxOutput ?? ''} onChange={event => setEditing({ ...editing, maxOutput: event.target.value === '' ? null : Number(event.target.value) })} />
-          </Field>
-          <Field label="会话固定" hint="收到会话 ID 后，优先沿用上次成功的供应商和模型。不可用时按分组策略切换，密钥继续轮换。长期固定从最近成功时算起。">
-            <select className="select" aria-label="会话固定" value={editing.sessionAffinity ?? 'off'}
-              onChange={event => setEditing({ ...editing, sessionAffinity: event.target.value as RoutingGroup['sessionAffinity'] })}>
-              <option value="off">关闭</option>
-              <option value="memory">仅本次运行</option>
-              <option value="30d">长期固定（保留 30 天）</option>
-            </select>
-          </Field>
+          <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 196px), 1fr))' }}>
+            <Field label="失败重试次数" hint="换密钥或供应商各计一次。填 0 不重试。已接受或开始输出后不重试。">
+              <input className="input" aria-label="失败重试次数" type="number" min={0} max={10} step={1} value={editing.retries ?? 2} onChange={event => setEditing({ ...editing, retries: Number(event.target.value) })} />
+            </Field>
+            <Field label="分组最大输出（可选）" hint="取客户端、模型和分组中较低的上限。过小可能截断回复或影响推理。">
+              <input className="input" aria-label="分组最大输出" type="number" min={1} step={1} placeholder="留空不设分组上限"
+                value={editing.maxOutput ?? ''} onChange={event => setEditing({ ...editing, maxOutput: event.target.value === '' ? null : Number(event.target.value) })} />
+            </Field>
+            <Field label="会话固定" hint="按会话 ID 优先沿用上次成功的成员，密钥继续轮换。长期固定从最近成功时算起。">
+              <select className="select" aria-label="会话固定" value={editing.sessionAffinity ?? 'off'}
+                onChange={event => setEditing({ ...editing, sessionAffinity: event.target.value as RoutingGroup['sessionAffinity'] })}>
+                <option value="off">关闭</option>
+                <option value="memory">仅本次运行</option>
+                <option value="30d">长期固定（保留 30 天）</option>
+              </select>
+            </Field>
+          </div>
           <Field label="成员顺序" hint={editing.mode === 'weight' ? '权重为 0–1000 的整数；0 表示不参与本策略。' : '可用上下箭头调整顺序；只有按权重策略使用成员权重。'}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {(editing.members ?? []).map((m, i) => (
