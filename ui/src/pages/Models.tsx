@@ -4,6 +4,7 @@ import { Btn, Empty, Field, Ico, Modal, useToast } from '../components/ui';
 import { call, fmtCtx, fmtCost } from '../lib/api';
 import { DEFAULT_CHATGPT_CONTEXT_WINDOW, isChatgptTextModel } from '../../../src/core/modelContext';
 import ContextCompactHint from '../components/ContextCompactHint';
+import ModelFingerprint from './ModelFingerprint';
 
 export default function Models({ state, reload, go }: PageProps) {
   const toast = useToast();
@@ -65,7 +66,9 @@ export default function Models({ state, reload, go }: PageProps) {
   }
   function open(op: 'delete' | 'update', initial: Record<string, string> = {}) { setOperation(op); setPreview(null); setError(''); setDraft(initial); }
   return <>
-    <div className="page-head"><div><div className="eyebrow">MODELS</div><h1>模型管理</h1><p>{all.length} 条记录 · {new Set(all.map(r => r.model.id)).size} 个模型。批量修改能力与价格，清理不需要的模型。</p></div><Btn onClick={() => go('providers')}>从供应商同步模型</Btn></div>
+    <div className="page-head"><div><div className="eyebrow">MODELS</div><h1>模型管理</h1><p>{all.length} 条记录 · {new Set(all.map(r => r.model.id)).size} 个模型。批量修改能力与价格，清理不需要的模型。</p></div>
+      <div className="actions"><ModelFingerprint state={state} /><Btn onClick={() => go('providers')}>从供应商同步模型</Btn></div>
+    </div>
     {!desktop && <div className="notice">远程控制台可查看模型；批量编辑请在电脑客户端完成。</div>}
     {refreshError && <div className="notice warning" role="alert"><span>{refreshError}</span><Btn size="sm" disabled={busy} onClick={async () => {
       if (running.current) return; running.current = true; setBusy(true);

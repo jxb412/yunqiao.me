@@ -25,6 +25,8 @@ import { diagnoseSessions, repairSessions, toggleCodexAsset, readAgentsMd, write
 import { openUpstream, readAll } from './gateway/upstream.js';
 import { buildUpstreamHttp, parseClientRequest } from './protocol/index.js';
 import { geminiApiBase } from './protocol/geminiBase.js';
+import { compactionSettings, saveCompactionSettings } from './gateway/compactionPolicy.js';
+import { runModelFingerprint } from './modelFingerprint.js';
 import type { GatewayStatus } from './gateway/server.js';
 import type { Provider, UsageRecord } from './store/types.js';
 import { buildInfo } from './buildInfo.js';
@@ -455,6 +457,14 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
   if (action.startsWith('codex.repair.')) return runHistoryRepairAction(action, payload);
   if (action.startsWith('codex.indexRepair.')) return runSessionIndexRepairAction(action, payload);
   switch (action) {
+    case 'model.fingerprint':
+      if (deps.platform === 'web') throw new Error('请在桌面端发起模型指纹探测');
+      return runModelFingerprint(store, payload);
+    case 'codex.compaction.get':
+    case 'codex.compaction.save': {
+      if (deps.platform === 'web') throw new Error('请在桌面端管理会话压缩');
+      return action === 'codex.compaction.save' ? saveCompactionSettings(store, payload) : compactionSettings(store);
+    }
     case 'state.get': {
       const catalog = await ensureCatalog(store);
       const { nativeCatalog: _native, ...codexCoexist } = getCoexistCatalog(store);

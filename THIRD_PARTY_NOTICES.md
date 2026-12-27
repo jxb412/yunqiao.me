@@ -12,6 +12,32 @@ Dream, Snow, Glass and Tiger themes retain their upstream MIT notices. Whale art
 
 Public and full plugin markets are indexes of independently licensed plugins. Their metadata does not relicense those plugins. Packages downloaded on demand retain their own license, author, revision and integrity records; proprietary or unspecified licenses are not represented as AGPL.
 
+## dubias (lmfpd)
+
+The offline numerical fingerprint worker incorporates the challenge generator, reference detector, scoring and reranking components from [Ikaleio/dubias](https://github.com/Ikaleio/dubias/tree/8256f190c9cccb72e16ad0d2827e057644f657df). The bank metadata and conformance fixture have been reduced to the fields used by YunQiao. See third_party/dubias/README.md for the pinned revision and model data.
+
+MIT License
+
+Copyright (c) 2026 xqy2006
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## Other components and references
 
 Electron, React, Vite, esbuild, TypeScript and Capacitor retain their respective notices and licenses supplied in their packages. Electron redistributes Chromium and other dependencies with their upstream notices. cc-switch and magpie informed workflow research; their code is not vendored. sub2api is integrated through its published HTTP API; its source is not bundled in this project.

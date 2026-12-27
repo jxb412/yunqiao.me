@@ -27,7 +27,9 @@ import { fillResponsePhases, ResponsePhaseStream } from './responsePhase.js';
 import { openUpstream, readAll } from './upstream.js';
 import { applyMiddleware } from '../plugins/middleware.js';
 import { Masker } from '../plugins/masking.js';
-import { dayKey, estimateTokens, newId, nowIso, SseParser, trimToWindow } from '../util.js';
+import { dayKey, estimateTokens, newId, nowIso, SseParser } from '../util.js';
+import { compactionMode, expandLocalCheckpoints, tryCompaction } from './compaction.js';
+import { compactionSettings, noteCompaction, reasoningHeader } from './compactionPolicy.js';
 import type { UsageRecord } from '../store/types.js';
 import { allowedHost, allowedOrigin, validGatewayToken, REMOTE_ACTIONS, redactRemoteResult } from './security.js';
 import { CODEX_COEXIST_BASE_PATH, authorizeCodexCoexistRequest, codexCoexistEndpoint, getCoexistCatalog,
@@ -60,7 +62,7 @@ export interface GatewayDeps {
 const CORS = {
   'access-control-allow-headers': 'Authorization, Content-Type, X-API-Key, X-Goog-API-Key, X-Aurora-Agent, Anthropic-Version, X-Codex-Thread-Id, X-Thread-Id, Thread-Id, Session-Id, X-Session-Id, Session_Id',
   'access-control-allow-methods': 'GET,POST,OPTIONS',
-  'access-control-expose-headers': 'X-Aurora-Provider, X-Aurora-Model, X-Aurora-Route, Retry-After',
+  'access-control-expose-headers': 'X-Aurora-Provider, X-Aurora-Model, X-Aurora-Route, Retry-After, X-Reasoning-Included',
   'x-content-type-options': 'nosniff',
 };
 
@@ -295,16 +297,16 @@ export class GatewayServer {
     }
 
     if (req.method === 'POST') {
-      const bodyText = await readAll(req, 32 * 1024 * 1024);
+      const proto = this.detectProtocol(path);
       let body: any;
       try {
-        body = JSON.parse(bodyText || '{}');
-      } catch {
-        res.writeHead(400, { 'content-type': 'application/json', ...CORS });
+        body = proto === 'openai-responses' && req.headers['content-encoding']
+          ? await readCodexCoexistBody(req) : JSON.parse((await readAll(req, 32 * 1024 * 1024)) || '{}');
+      } catch (error) {
+        res.writeHead(error instanceof CodexCoexistError ? error.status : 400, { 'content-type': 'application/json', ...CORS });
         res.end(JSON.stringify({ error: { message: '请求体不是合法 JSON', type: 'invalid_request_error' } }));
         return;
       }
-      const proto = this.detectProtocol(path);
       if (!proto) {
         res.writeHead(404, { 'content-type': 'application/json', ...CORS });
         res.end(
@@ -413,13 +415,16 @@ export class GatewayServer {
     if (endpoint === 'responses' && req.method === 'GET') { fail(426, '共存网关使用 HTTP Responses；请让客户端回退到 HTTP'); return; }
     if (req.method !== 'POST' || endpoint === 'models') { fail(405, '此共存接口不支持该请求方法'); return; }
     try {
-      const body = await readCodexCoexistBody(req);
+      let body = await readCodexCoexistBody(req);
+      try { body = expandLocalCheckpoints(body); }
+      catch { fail(400, '无法读取云桥会话摘要，请重新压缩'); return; }
+      const turnMetadata = req.headers['x-codex-turn-metadata'];
       const plan = prepareCodexCoexistRequest(auth.authorization, this.deps.store, path, body, req.headers);
       if (plan.kind === 'gateway') {
         // The generic proxy must never see the native OAuth/account/cookie headers.
         req.headers = { ...plan.headers, 'x-aurora-agent': 'Codex / ChatGPT 桌面版' };
         req.rawHeaders = Object.entries(req.headers).flatMap(([key, value]) => [key, String(value)]);
-        await this.proxy('openai-responses', plan.body, req, res, plan.path, plan.historyTarget);
+        await this.proxy('openai-responses', plan.body, req, res, plan.path, plan.historyTarget, 'codex_cli_rs', turnMetadata);
       } else {
         await this.proxyOfficialCodex(plan, history ? { ...(body as Record<string, any>), model: history.target } : body as Record<string, any>, req, res);
       }
@@ -459,6 +464,7 @@ export class GatewayServer {
           : `官方服务返回 HTTP ${upstream.status}；未向第三方供应商重试`);
       }
       this.status.requests++;
+      if (reasoningHeader(upstream.headers, req.headers.originator, compactionSettings(store).reportedUsage)) res.setHeader('x-reasoning-included', 'true');
       res.setHeader('x-aurora-provider', encodeURIComponent(providerName));
       res.setHeader('x-aurora-model', encodeURIComponent(plan.model));
       res.setHeader('x-aurora-route', encodeURIComponent('官方账号直达官方 Responses'));
@@ -544,6 +550,8 @@ export class GatewayServer {
     res: ServerResponse,
     path: string,
     historyTarget?: CodexHistoryTarget,
+    nativeOriginator?: string,
+    turnMetadata?: string | string[],
   ): Promise<void> {
     const startedAt = Date.now();
     const requestId = newId(proto === 'anthropic' ? 'msg_' : proto === 'openai-responses' ? 'resp_' : 'chatcmpl-', 24);
@@ -554,6 +562,10 @@ export class GatewayServer {
 
     let ir: IRRequest;
     try {
+      if (proto === 'openai-responses') {
+        try { body = expandLocalCheckpoints(body); }
+        catch { throw new Error('无法读取云桥摘要，请用原会话继续或重新压缩'); }
+      }
       ir = parseClientRequest(proto, body);
     } catch (e: any) {
       res.writeHead(400, { 'content-type': 'application/json', ...CORS });
@@ -630,8 +642,55 @@ export class GatewayServer {
     let lastErr: { status: number; message: string; retryAfter?: string } | null = null;
     const maxAttempts = Math.min(resolved.candidates.length, 1 + Math.max(0, resolved.retries ?? settings.maxRetries));
     const attemptedProviders = new Set<string>();
+    const compact = proto === 'openai-responses' ? compactionSettings(store) : undefined;
+    const originator = nativeOriginator ?? req.headers.originator;
+    const applyReasoningHeader = (headers: IncomingMessage['headers']) => {
+      if (compact && reasoningHeader(headers, originator, compact.reportedUsage)) res.setHeader('x-reasoning-included', 'true');
+    };
+    const mode = compact?.enabled ? compactionMode(body, { 'x-codex-turn-metadata': turnMetadata ?? req.headers['x-codex-turn-metadata'] }) : undefined;
+    if (mode && compact) {
+      const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '');
+      // Never send raw input around middleware (including word blocking or rewriting).
+      if (!local || store.listPlugins().some(plugin => plugin.enabled)) {
+        noteCompaction(store, '非本机请求或网关中间件已启用，已保留原模型处理。');
+      } else {
+        const result = await tryCompaction(store, this.router, compact, resolved.candidates[0], mode, body, requestId, controller.signal)
+          .catch(() => { noteCompaction(store, '摘要请求未完成，已保留原模型处理。'); return undefined; });
+        if (controller.signal.aborted || res.destroyed) { finishRequest(store, requestId); return; }
+        if (result) {
+          const { record } = result;
+          if (result.body) {
+            this.status.requests++;
+            applyReasoningHeader(result.includeReasoning ? { 'x-reasoning-included': 'true' } : {});
+            res.writeHead(200, { ...CORS, 'content-type': ir.stream ? 'text/event-stream; charset=utf-8' : 'application/json',
+              'x-aurora-provider': encodeURIComponent(record.providerName), 'x-aurora-model': encodeURIComponent(record.model),
+              'x-aurora-route': 'codex-compaction' });
+            res.end(result.body);
+          }
+          try { this.record(record); } catch { this.status.lastError = '压缩用量暂未保存，请检查本机日志目录'; }
+          if (result.body) return;
+        }
+      }
+    }
 
+    // Only native Responses can process a vendor checkpoint or a V2 trigger. Converting
+    // it to chat would silently discard state or start a second ordinary completion.
+    const nativeState = proto === 'openai-responses' && Array.isArray(body.input) &&
+      body.input.some((item: any) => ['compaction_trigger', 'compaction', 'compaction_summary', 'context_compaction'].includes(item?.type));
+    if (nativeState && (resolved.candidates[0].provider.format !== 'openai-responses' || settings.maskSecrets ||
+        store.listPlugins().some(plugin => plugin.enabled))) {
+      const message = '当前线路无法安全处理原生压缩状态，已保留原会话。请检查压缩模型、原模型的 Responses 支持及网关中间件设置。';
+      noteCompaction(store, message);
+      finishRequest(store, requestId);
+      res.writeHead(409, { 'content-type': 'application/json', ...CORS });
+      res.end(JSON.stringify({ error: { type: 'unsupported_compaction', message } }));
+      return;
+    }
+    // A failed summary must not retry the full original turn on the summary provider or another group member.
+    const first = resolved.candidates[0];
+    const pinSource = nativeState || (mode === 'inline' && compact?.sourceId === first.provider.id && compact.sourceModel === first.model);
     for (const cand of this.router.attemptCandidates(resolved.candidates)) {
+      if (pinSource && (cand.provider.id !== first.provider.id || cand.model !== first.model)) continue;
       if (attempt >= maxAttempts) break;
       if (controller.signal.aborted || res.destroyed) { finishRequest(store, requestId); return; }
       attempt++;
@@ -706,6 +765,7 @@ export class GatewayServer {
         // 成功：记录并转发
         accepted = true;
         this.status.requests++;
+        applyReasoningHeader(upstream.headers);
         const header = (value: string) => encodeURIComponent(Buffer.from(value, 'utf8').toString('utf8'));
         res.setHeader('x-aurora-provider', header(cand.provider.name));
         res.setHeader('x-aurora-model', header(cand.model));

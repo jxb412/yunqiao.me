@@ -3,6 +3,7 @@ import type { PageProps } from '../App';
 import { Btn, Empty, Ico, useToast, copyText } from '../components/ui';
 import { SessionSummary, call, fmtBytes, fmtTime } from '../lib/api';
 import HistoryRepair from '../components/HistoryRepair';
+import CodexCompaction from './CodexCompaction';
 
 interface Msg {
   role: string;
@@ -20,7 +21,7 @@ const Message = memo(function Message({ message }: { message: Msg }) {
   </div>;
 });
 
-export default function Sessions({}: PageProps) {
+export default function Sessions({ state }: PageProps) {
   const toast = useToast();
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -142,6 +143,7 @@ export default function Sessions({}: PageProps) {
           </p>
         </div>
         <div className="actions">
+          <CodexCompaction state={state} />
           <Btn variant="primary" disabled={!window.aurora} onClick={() => setRepairing(true)}><Ico name="shield" size={13} />批量修复历史 / 区域迁移</Btn>
           <input className="input" aria-label="搜索历史会话" style={{ width: 220 }} placeholder="搜索标题 / 目录 / 会话 ID" value={q} onChange={(e) => setQ(e.target.value)} />
           <Btn onClick={scan} disabled={loading}>

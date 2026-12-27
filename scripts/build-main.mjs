@@ -27,11 +27,13 @@ const entries = [
   { in: 'src/main/gateway-cli.ts', out: 'dist/main/gateway-cli.cjs', external: ['electron'] },
   { in: 'src/core/agents/detectionWorker.ts', out: 'dist/main/detection-worker.cjs', external: ['electron'] },
   { in: 'src/core/readOnlyWorker.ts', out: 'dist/main/read-only-worker.cjs', external: ['electron'] },
+  { in: 'src/core/modelFingerprintWorker.ts', out: 'dist/main/model-fingerprint-worker.cjs', external: [] },
 ];
 
 for (const e of entries) {
   await build({
     ...common,
+    loader: { '.bin': 'binary' },
     entryPoints: [path.resolve(base, e.in)],
     outfile: path.resolve(base, e.out),
     external: e.external,
