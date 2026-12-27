@@ -64,8 +64,20 @@ export default function Sessions({ state }: PageProps) {
   }
 
   useEffect(() => {
-    scan();
-    return () => { readSequence.current++; scanSequence.current++; };
+    // Let navigation and the loading state paint before starting a potentially large history read.
+    const initial = scanSequence.current;
+    let timer: number | undefined;
+    const frame = requestAnimationFrame(() => {
+      timer = window.setTimeout(() => {
+        if (scanSequence.current === initial) void scan();
+      }, 0);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+      readSequence.current++;
+      scanSequence.current++;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

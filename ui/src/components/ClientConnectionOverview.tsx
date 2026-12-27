@@ -64,7 +64,7 @@ export default function ClientConnectionOverview({ state, go, onConfigure }: Pic
         if (!alive) return;
         if (!Array.isArray(response)) throw new Error();
         setRecords(merge(response, pushed)); setError('');
-      } catch { if (alive) setError('请求记录无法读取，请检查数据目录的权限或磁盘状态后重试。'); }
+      } catch { if (alive) setError('请求记录暂时无法更新。请检查数据目录的权限或磁盘状态后重试。'); }
       finally { pending = false; if (alive) setLoading(false); }
     };
     refreshRef.current = () => { void refresh(); };
@@ -84,7 +84,7 @@ export default function ClientConnectionOverview({ state, go, onConfigure }: Pic
     <div className="section-heading"><h2>当前连接 <span className="connection-count">{rows.length}</span></h2>
       <Btn size="sm" variant="ghost" disabled={loading || balances.anyBusy} onClick={() => { refreshRef.current(); void balances.refreshAll(true); }}><Ico name="refresh" size={13} />{loading || balances.anyBusy ? '刷新中…' : '刷新连接状态'}</Btn>
     </div>
-    {error && <div className="notice warning" role="alert">{error}</div>}
+    {error && <div className="notice warning" role="alert">{error}{records.length > 0 && '当前仍显示已读取的记录。'}</div>}
     <div className="client-connection-list">{rows.map(row => {
       const balanceEntries = row.provider ? connectionBalanceEntries(row.provider, balances.views[row.provider.id]) : [];
       const balanceUpdatedAt = balanceEntries[0]?.item.updatedAt;

@@ -257,6 +257,8 @@ window.renderOverview();"""
             page.get_by_role('button', name='刷新连接状态', exact=True).click()
             ready(page)
             expect(page.get_by_role('alert')).to_contain_text('请求记录暂时无法更新')
+            expect(page.get_by_role('alert')).to_contain_text('仍显示已读取的记录')
+            expect(page.get_by_role('alert')).not_to_contain_text('请求日志读取失败')
             expect(row(page).get_by_text('Claude 请求成功 · 待客户端核验', exact=True)).to_be_visible()
             expect(balance_summary(page)).to_contain_text('上次成功结果')
             expect(balance_summary(page).locator('strong')).to_have_text(re.compile(r'^0\s*CNY$'))
