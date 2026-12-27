@@ -110,7 +110,7 @@ function runClaimWorkers(string $directory, array $credentials): void
     $workers = [];
     for ($i = 0; $i < 8; $i++) {
         $command = [PHP_BINARY];
-        if (PHP_OS_FAMILY === 'Windows') array_push($command, '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=pdo_sqlite', '-d', 'extension=openssl');
+        if (PHP_OS_FAMILY === 'Windows') array_push($command, '-n', '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=pdo_sqlite', '-d', 'extension=openssl');
         array_push($command, __FILE__, '--worker', $directory, $credentialsPath);
         $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
         check(is_resource($process), 'worker launch'); fclose($pipes[0]); $workers[] = [$process, $pipes];
@@ -392,7 +392,7 @@ $test('simultaneous first requests initialize one complete ledger', static funct
     $workers = [];
     for ($i = 1; $i <= 8; $i++) {
         $command = [PHP_BINARY];
-        if (PHP_OS_FAMILY === 'Windows') array_push($command, '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=pdo_sqlite', '-d', 'extension=openssl');
+        if (PHP_OS_FAMILY === 'Windows') array_push($command, '-n', '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=pdo_sqlite', '-d', 'extension=openssl');
         array_push($command, __FILE__, '--init-worker', $dir, (string)$i);
         $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
         check(is_resource($process), 'initialization worker launch'); fclose($pipes[0]); $workers[] = [$process, $pipes];

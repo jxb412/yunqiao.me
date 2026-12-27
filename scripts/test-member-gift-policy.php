@@ -126,7 +126,7 @@ function makeLegacyGiftLedger(string $dir): array
 function giftWorkerCommand(array $arguments): array
 {
     $command = [PHP_BINARY];
-    if (PHP_OS_FAMILY === 'Windows') array_push($command, '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=pdo_sqlite', '-d', 'extension=openssl');
+    if (PHP_OS_FAMILY === 'Windows') array_push($command, '-n', '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=pdo_sqlite', '-d', 'extension=openssl');
     return array_merge($command, [__FILE__, '--worker'], $arguments);
 }
 if (($argv[1] ?? '') === '--worker') {
@@ -182,7 +182,7 @@ $test('default policy preserves ten-dollar campaign and public configuration wit
 $test('process exit immediately after first schema commit preserves complete policy and allows normal restart', static function ($dir): void {
     $config = $dir . '/crash-config.json'; file_put_contents($config, json_encode(giftConfig($dir), JSON_THROW_ON_ERROR));
     $command = [PHP_BINARY];
-    if (PHP_OS_FAMILY === 'Windows') array_push($command, '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=pdo_sqlite', '-d', 'extension=openssl');
+    if (PHP_OS_FAMILY === 'Windows') array_push($command, '-n', '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=pdo_sqlite', '-d', 'extension=openssl');
     array_push($command, __FILE__, '--initialization-crash-worker', $config);
     $process = proc_open($command, [0 => ['pipe','r'],1 => ['pipe','w'],2 => ['pipe','w']], $pipes);
     verifyGift(is_resource($process), 'Crash worker started'); fclose($pipes[0]);

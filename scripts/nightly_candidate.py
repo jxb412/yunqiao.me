@@ -209,11 +209,16 @@ def blob_text(root, entry):
     return text(raw.decode(), MAX_SOURCE).replace('\r\n', '\n')
 
 
+class ProposalNeedsReview(ValueError):
+    """A concrete source proposal was reviewed but must not be applied automatically."""
+
+
 def replacements(edits, originals):
     if not isinstance(edits, list) or len(edits) > 16:
         raise ValueError('Too many proposed edits')
     sections = defaultdict(list)
     budget = 0
+    outside_scope = False
     for edit in edits:
         if not isinstance(edit, dict) or set(edit) != {'path', 'before', 'after'}:
             raise ValueError('Malformed exact replacement')
@@ -227,7 +232,7 @@ def replacements(edits, originals):
         if before == after or originals[path].count(before) != 1:
             raise ValueError('Replacement must identify one original region and change it')
         if set(NEW_CAPABILITY.findall(after)) - set(NEW_CAPABILITY.findall(before)):
-            raise ValueError('Proposal adds capabilities outside nightly scope')
+            outside_scope = True
         budget += len(before.encode()) + len(after.encode())
         if budget > 32_000:
             raise ValueError('Replacement budget exceeded')
@@ -243,6 +248,10 @@ def replacements(edits, originals):
             parts.extend([originals[path][end:start], after])
             end = stop
         changed[path] = ''.join(parts) + originals[path][end:]
+    if outside_scope:
+        if not PRODUCT.intersection(changed):
+            raise ValueError('Missing product change')
+        raise ProposalNeedsReview('Proposal adds capabilities outside nightly scope')
     return changed
 
 
@@ -295,9 +304,13 @@ def propose(worktree: Path, evidence: dict) -> dict:
             '"sources":["exact cited URL"],"edits":[{"path":"exact selected path","before":"unique literal '
             'from original text","after":"replacement text"}]}. Use no more than 16 non-overlapping small '
             'changes over the original source in public_files. read_only_reference_files are for context only. '
-            'Include a regression fixture for logic when possible. Preserve '
+            'Include the matching regression fixture for each logic change. Do not add URLs, imports, '
+            'network, shell or file operations, including in fixtures. If this would be necessary, '
+            'return an empty edits array and explain the limitation in Chinese. Preserve '
             'line endings as LF in edits. Test-only or documentation-only proposals are insufficient.')
+    rejected = False
     for attempt in range(2):
+        cited = []
         try:
             result = request_model(task, data, 7500)
             if not isinstance(result, dict):
@@ -306,18 +319,26 @@ def propose(worktree: Path, evidence: dict) -> dict:
             notes = text(result.get('notes'), 3000, chinese=True)
             cited = subset(result.get('sources'), sources, 8)
             edits = result.get('edits')
+            if edits and (not cited or '\n' in title or '\r' in title):
+                raise ValueError('Missing citations or single-line title')
             changed = replacements(edits, original)
             if changed:
-                if not cited or not PRODUCT.intersection(changed) or '\n' in title or '\r' in title:
-                    raise ValueError('Missing product change, citations or single-line title')
+                if not PRODUCT.intersection(changed):
+                    raise ValueError('Missing product change')
                 if TESTS.intersection(paths) and not TESTS.intersection(changed) and any(p.endswith('.ts') for p in changed):
-                    raise ValueError('Include the selected regression fixture for the logic change')
+                    raise ProposalNeedsReview('Include the selected regression fixture for the logic change')
                 if any(REGRESSION[p] not in changed for p in REGRESSION.keys() & changed.keys()):
-                    raise ValueError('Include the matching regression fixture for the logic change')
+                    raise ProposalNeedsReview('Include the matching regression fixture for the logic change')
             return {'title': title, 'notes': notes, 'sources': cited, 'edits': edits}
         except ValueError as exc:
+            # Only a twice-rejected, correctly cited proposal can finish the review window.
+            # A malformed response, transport failure or incomplete assessment must be retried.
+            reviewable = isinstance(exc, ProposalNeedsReview) and bool(cited)
             if attempt:
+                if isinstance(exc, ProposalNeedsReview) and not (rejected and reviewable):
+                    raise ValueError(str(exc)) from None
                 raise
+            rejected = reviewable
             data['validation_feedback'] = str(exc)[:220]
 
 

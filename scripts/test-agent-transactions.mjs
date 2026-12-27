@@ -236,6 +236,22 @@ try {
     write(files[2], '{"appliedId":"existing","entries":[{"id":"existing","name":"Keep"}]}\n');
     return { ...f, files, connect: () => f.call('agent.connect', { agentId: 'claude-desktop', model: 'claude-sonnet-4-6', authMode: 'api' }), disconnect: () => f.call('agent.disconnect', { agentId: 'claude-desktop' }) };
   }
+  await check('Claude Desktop first restore failure preserves the connection and allows a retry without claiming changes', async () => {
+    const f = claudeFixture('claude-first-restore'), original = snapshot(f.files);
+    const first = await f.connect(); assert(first.ok, first.message);
+    const files = snapshot(f.files), before = stateSnapshot(f);
+    const rename = fs.renameSync;
+    fs.renameSync = function(source, target, ...args) {
+      if (target === f.files[0]) throw Object.assign(new Error(secretFault), { code: 'EROFS' });
+      return rename.call(this, source, target, ...args);
+    };
+    let result;
+    try { result = await f.disconnect(); } finally { fs.renameSync = rename; }
+    assert.equal(result.ok, false); assert.equal(result.configApplied, false); assert.equal(result.partialConfig, false);
+    assert.deepEqual(result.appliedFiles, []); assert.equal(result.failedFile, f.files[0]); assert.equal(result.backup, first.backup);
+    assert.match(result.message, /尚未写入/); assertNoSecrets(result); assertSnapshot(files); assertStates(f, before);
+    assert((await f.disconnect()).ok); assertSnapshot(original);
+  });
   await check('Claude Desktop multi-file first connection keeps written files together', async () => {
     const f = claudeFixture('claude-connect'), files = snapshot(f.files), before = stateSnapshot(f);
     const result = await failState(f, f.connect);

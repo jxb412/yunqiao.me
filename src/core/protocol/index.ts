@@ -154,6 +154,7 @@ export function buildUpstreamHttp(
         model: target.model,
         maxTokens,
         supportThinking: target.supportsThinking,
+        supportsImages: target.supportsImages,
       });
       break;
     }
@@ -164,6 +165,7 @@ export function buildUpstreamHttp(
         model: target.model,
         maxTokens,
         supportReasoning: target.supportsThinking,
+        supportsImages: target.supportsImages,
       });
       break;
     }

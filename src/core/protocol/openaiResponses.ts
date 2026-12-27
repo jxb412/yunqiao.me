@@ -78,7 +78,7 @@ export function parseResponsesRequest(body: any): IRRequest {
             {
               type: 'tool_result',
               toolUseId: item.call_id ?? item.id ?? '',
-              content: [{ type: 'text', text: outputToText(item.output) }],
+              content: toolOutputBlocks(item.output),
               ...(item.type === 'custom_tool_call_output' || customByCallId.get(item.call_id ?? item.id ?? '')
                 ? { responsesCustom: true as const }
                 : {}),
@@ -134,6 +134,18 @@ function outputToText(output: any): string {
   return JSON.stringify(output);
 }
 
+function toolOutputBlocks(output: any): Block[] {
+  // Text-only arrays keep their historical newline separators. Never serialize image bytes as a prompt.
+  if (!Array.isArray(output) || !output.some(part => part?.type === 'input_image')) {
+    return [{ type: 'text', text: outputToText(output) }];
+  }
+  return output.flatMap((part): Block[] => {
+    if (part?.type !== 'input_image') return [{ type: 'text', text: outputToText([part]) }];
+    const image = responsesContentToBlocks([part]);
+    return image.length ? image : [{ type: 'text', text: '[图片不可用]' }];
+  });
+}
+
 const INVALID_CUSTOM_INPUT = '上游返回的自定义工具参数缺少完整的 input 字符串';
 
 function wrappedCustomInput(input: unknown): string | undefined {
@@ -155,11 +167,13 @@ function responsesContentToBlocks(content: any): Block[] {
   if (!Array.isArray(content)) return [];
   const out: Block[] = [];
   for (const p of content) {
+    if (p == null) continue;
     if (typeof p === 'string') out.push({ type: 'text', text: p });
     else if (p.type === 'input_text' || p.type === 'output_text' || p.type === 'text')
       out.push({ type: 'text', text: p.text ?? '' });
     else if (p.type === 'input_image') {
-      const url: string = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url ?? '';
+      const url = typeof p.image_url === 'string' ? p.image_url : p.image_url?.url;
+      if (typeof url !== 'string') continue;
       if (url.startsWith('data:')) {
         const m = /^data:([^;]+);base64,(.*)$/.exec(url);
         if (m) out.push({ type: 'image', mediaType: m[1], data: m[2], source: 'base64' });
@@ -180,9 +194,15 @@ function safeParse(s: any): unknown {
 
 /* ============================ 出站编码 ============================ */
 
+function responsesInputPart(part: Block, supported = true) {
+  if (part.type !== 'image') return { type: 'input_text', text: blocksToText([part]) };
+  if (!supported) return { type: 'input_text', text: '[图片已省略：该供应商不支持图像输入]' };
+  return { type: 'input_image', image_url: part.source === 'url' ? part.data : `data:${part.mediaType};base64,${part.data}` };
+}
+
 export function encodeResponsesRequest(
   ir: IRRequest,
-  opt: { model: string; maxTokens?: number; supportReasoning?: boolean },
+  opt: { model: string; maxTokens?: number; supportReasoning?: boolean; supportsImages?: boolean },
 ): any {
   const input: any[] = [];
   for (const m of ir.messages) {
@@ -211,14 +231,11 @@ export function encodeResponsesRequest(
     const toolOutputs: any[] = [];
     const content: any[] = [];
     for (const b of m.blocks) {
-      if (b.type === 'tool_result')
-        toolOutputs.push({ type: b.responsesCustom ? 'custom_tool_call_output' : 'function_call_output', call_id: b.toolUseId, output: blocksToText(b.content) });
-      else if (b.type === 'text') content.push({ type: 'input_text', text: b.text });
-      else if (b.type === 'image')
-        content.push({
-          type: 'input_image',
-          image_url: b.source === 'url' ? b.data : `data:${b.mediaType};base64,${b.data}`,
-        });
+      if (b.type === 'tool_result') {
+        const parts = b.content.map(part => responsesInputPart(part, opt.supportsImages));
+        const output = parts.some(part => part.type === 'input_image') ? parts : parts.map(part => part.text).join('');
+        toolOutputs.push({ type: b.responsesCustom ? 'custom_tool_call_output' : 'function_call_output', call_id: b.toolUseId, output });
+      } else if (b.type === 'text' || b.type === 'image') content.push(responsesInputPart(b, opt.supportsImages));
     }
     input.push(...toolOutputs);
     if (content.length) input.push({ type: 'message', role: 'user', content });

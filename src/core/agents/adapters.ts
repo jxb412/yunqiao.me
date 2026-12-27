@@ -171,10 +171,11 @@ function makeAdapter(spec: AdapterSpec): AgentAdapter {
         return { ok: true, path: files[0].path, backup, extraFiles: files.slice(1).map(f => f.path), restartRequired: true, message: `${spec.name} 配置已保存并备份。${this.launchHint(ctx.model)}。` };
       } catch (error) {
         const message = String((error as Error).message);
-        if (error instanceof PartialConfigApplyError) return {
-          ok: false, configApplied: error.appliedFiles.length > 0, partialConfig: error.appliedFiles.length > 0,
-          backup: error.backup, appliedFiles: error.appliedFiles, failedFile: error.failedFile, message,
-        };
+        if (error instanceof PartialConfigApplyError) {
+          if (error.configApplied) detectReset();
+          return { ok: false, configApplied: error.configApplied, partialConfig: error.configApplied,
+            backup: error.backup, appliedFiles: error.appliedFiles, failedFile: error.failedFile, message };
+        }
         const codex = this.id === 'codex-cli' || this.id === 'chatgpt-desktop';
         // Match only errors emitted by the validated Codex backup checks; never forward path suffixes as a reason.
         const io = error as NodeJS.ErrnoException & { path?: string };
@@ -192,8 +193,11 @@ function makeAdapter(spec: AdapterSpec): AgentAdapter {
       if (spec.support !== 'automatic') return { ok: false, message: '此客户端没有由云桥写入的配置' };
       try { restorePlan(this.id.startsWith('codex-') || this.id === 'chatgpt-desktop' ? 'codex-cli' : this.id, backup, this.restorePaths?.(backup) ?? this.configPaths()); detectReset(); return { ok: true, message: `已恢复首次接入前的 ${spec.name} 配置，请重新启动客户端。`, restartRequired: true }; }
       catch (error) {
-        if (error instanceof PartialConfigRestoreError) return { ok: false, configApplied: true, partialConfig: error.partialConfig,
-          backup: error.backup, appliedFiles: error.appliedFiles, failedFile: error.failedFile, message: error.message };
+        if (error instanceof PartialConfigRestoreError) {
+          if (error.configApplied) detectReset();
+          return { ok: false, configApplied: error.configApplied, partialConfig: error.partialConfig,
+            backup: error.backup, appliedFiles: error.appliedFiles, failedFile: error.failedFile, message: error.message };
+        }
         return { ok: false, message: String((error as Error).message) };
       }
     },

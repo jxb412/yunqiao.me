@@ -195,7 +195,7 @@ $test('concurrent PHP processes share one rotation and all receive the same memb
     $workers = [];
     for ($i = 0; $i < 8; $i++) {
         $command = [PHP_BINARY];
-        if (PHP_OS_FAMILY === 'Windows') array_push($command, '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=pdo_sqlite', '-d', 'extension=openssl');
+        if (PHP_OS_FAMILY === 'Windows') array_push($command, '-n', '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=pdo_sqlite', '-d', 'extension=openssl');
         array_push($command, __FILE__, '--worker', $dir, $file);
         $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
         verify(is_resource($process), 'Could not launch isolated renewal worker'); fclose($pipes[0]); $workers[] = [$process, $pipes];
@@ -203,7 +203,8 @@ $test('concurrent PHP processes share one rotation and all receive the same memb
     foreach ($workers as [$process, $pipes]) {
         $output = stream_get_contents($pipes[1]); $error = stream_get_contents($pipes[2]); fclose($pipes[1]); fclose($pipes[2]);
         verify(proc_close($process) === 0, 'Renewal worker failed: ' . $error . $output);
-        verify((json_decode($output, true)['member']['id'] ?? null) === 1, 'Concurrent worker returned the wrong member');
+        $status = json_decode($output, true, 32, JSON_THROW_ON_ERROR);
+        verify(($status['member']['id'] ?? null) === 1, 'Concurrent worker returned the wrong member');
     }
     verify(counter($dir, 'refresh') === 1, 'The single-use refresh credential must be rotated exactly once');
 });

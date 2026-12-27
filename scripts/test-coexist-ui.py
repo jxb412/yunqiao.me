@@ -190,6 +190,8 @@ def main():
                 assert time.monotonic() < deadline, 'Isolated gateway startup timed out'
                 page.wait_for_timeout(200)
             initial = state()
+            version = json.loads((ROOT / 'package.json').read_text(encoding='utf-8'))['version']
+            assert initial['version'] == version, 'The launched app does not match the project version'
             assert Path(initial['dataDir']).resolve() == data
             assert len(initial['providers']) == 1 and len(initial['localClients']['sources']) == 2
             supplier = initial['providers'][0]
@@ -300,13 +302,13 @@ def main():
             checks.append('An empty supplier accepts a manually typed model ID, persists it before preview, applies and restores successfully')
             assert not errors, errors
             checks.append('No renderer exceptions, real client profile writes or OAuth mutations')
-            report = {'version': '0.6.0', 'passed': True, 'count': len(checks), 'checkedAt': datetime.now(timezone.utc).isoformat(), 'checks': checks,
+            report = {'version': version, 'passed': True, 'count': len(checks), 'checkedAt': datetime.now(timezone.utc).isoformat(), 'checks': checks,
                 'runtime': 'packaged Windows EXE' if args.exe else 'actual local Electron with built UI and main process',
                 'executable': str(executable), 'exeSha256': hashlib.sha256(executable.read_bytes()).hexdigest(),
                 'asarSha256': hashlib.sha256((executable.parent / 'resources/app.asar').read_bytes()).hexdigest() if args.exe else None,
                 'profile': 'isolated temporary app, Chromium and native client directories',
                 'screenshots': ['docs/images/coexist-v0.6.png'], 'scope': 'local validation only; no real provider requests or publication'}
-            (ROOT / 'docs/COEXIST-UI-VALIDATION-0.6.0.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            (ROOT / 'docs' / f'COEXIST-UI-VALIDATION-{version}.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
             print(json.dumps(report, ensure_ascii=True), flush=True)
             browser.close()
             browser = None

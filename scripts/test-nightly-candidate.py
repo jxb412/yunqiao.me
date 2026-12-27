@@ -225,6 +225,24 @@ class CandidateTests(unittest.TestCase):
             c.apply_edits(self.root, self.edits)
         self.assertEqual(self.file.read_text(), 'private local overlay')
 
+    def test_only_two_completed_cited_rejections_can_be_archived_for_review(self):
+        invalid = dict(self.candidate, edits=[dict(self.edits[0], after='fetch("https://example.invalid/")')])
+        with patch.object(c, 'request_model', side_effect=[self.selection, invalid, invalid]):
+            with self.assertRaisesRegex(c.ProposalNeedsReview, 'outside nightly scope'):
+                c.propose(self.root, evidence())
+        for previous, last in [(invalid, dict(invalid, sources=[])), (dict(invalid, sources=[]), invalid),
+                               (invalid, dict(invalid, title='无效\n标题')),
+                               (invalid, dict(invalid, edits=invalid['edits'] + [{}])),
+                               (invalid, dict(invalid, edits=invalid['edits'] * 2)),
+                               (invalid, dict(invalid, edits=[dict(self.edits[1], after='fetch()')])),
+                               (ValueError('Model response was incomplete'), invalid),
+                               (invalid, ValueError('Model response was incomplete'))]:
+            with patch.object(c, 'request_model', side_effect=[self.selection, previous, last]):
+                with self.assertRaises(ValueError) as caught:
+                    c.propose(self.root, evidence())
+                self.assertNotIsInstance(caught.exception, c.ProposalNeedsReview)
+        self.assertEqual(self.file.read_bytes(), b'export const limit = 2;\n')
+
     def test_invalid_model_patch_has_one_bounded_repair(self):
         invalid = dict(self.candidate, edits=[self.edits[0]])
         with patch.object(c, 'request_model', side_effect=[self.selection, invalid, self.candidate]) as model:

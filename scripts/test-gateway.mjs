@@ -1014,6 +1014,54 @@ try {
     { role: 'user', content: [imageResult] },
   ];
   const sendHistory = (model, messages) => post('/v1/messages', { model, messages, max_tokens: 32 });
+  const imageContent = { type: 'input_image', image_url: 'data:image/png;base64,' + media.source.data };
+  const resultContent = [imageContent, { type: 'input_text', text: 'second view' }, imageContent];
+  check('Text-only Messages and Responses targets omit image data and preserve tool text', () => {
+    const ir = parseClientRequest('anthropic', { model: 'test', messages: mediaHistory });
+    for (const format of ['anthropic', 'openai-responses']) {
+      const target = { format, model: 'test', baseUrl: upstreamUrl, apiKey: '', supportsImages: false };
+      const body = JSON.parse(buildUpstreamHttp(ir, target, 'anthropic').body);
+      const output = format === 'anthropic' ? body.messages.at(-1).content[0].content.map(x => x.text).join('') : body.input.at(-1).output;
+      assert.match(output, /图片已省略.*second view.*图片已省略/);
+      assert(!JSON.stringify(body).includes(media.source.data));
+    }
+  });
+  check('Responses custom tool results retain image URLs and text-only results keep line breaks', () => {
+    const input = [{ type: 'custom_tool_call_output', call_id: 'custom1', output: [{ type: 'input_image', image_url: 'https://example.org/a.png' }] },
+      { type: 'function_call_output', call_id: 'call2', output: [{ type: 'input_text', text: 'first' }, { type: 'input_text', text: 'second' }] }];
+    const ir = parseClientRequest('openai-responses', { model: 'test', input });
+    const target = { format: 'openai-responses', model: 'test', baseUrl: upstreamUrl, apiKey: '' };
+    const body = JSON.parse(buildUpstreamHttp(ir, target, 'openai-responses').body);
+    assert.deepEqual(body.input, [input[0], { ...input[1], output: 'first\nsecond' }]);
+  });
+  store.saveProvider({ id: documentProvider.id, format: 'openai-responses' });
+  response = await sendHistory('document-fixture', mediaHistory);
+  check('Responses receives ordered Claude tool images and text with the original call ID', () => {
+    assert.equal(response.status, 200);
+    assert.deepEqual(requests.at(-1).body.input.at(-1), { type: 'function_call_output', call_id: 'read-file', output: resultContent });
+  });
+  store.saveSettings({ maskSecrets: true });
+  for (const format of ['anthropic', 'openai-responses', 'openai-chat']) {
+    store.saveProvider({ id: documentProvider.id, format });
+    const input = [{ type: 'function_call', call_id: 'call_read', name: 'read', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_read', output: resultContent }];
+    response = await post('/v1/responses', { model: 'document-fixture', input });
+    check('Responses tool images survive re-encoding for ' + format + ' with masking', () => {
+      assert.equal(response.status, 200);
+      const sent = requests.at(-1).body;
+      if (format === 'anthropic') assert.deepEqual(sent.messages.at(-1).content[0].content, imageResult.content);
+      else if (format === 'openai-responses') assert.deepEqual(sent.input.at(-1), input[1]);
+      else {
+        const [tool, user] = sent.messages.slice(-2);
+        assert.equal(tool.tool_call_id, 'call_read');
+        assert(!tool.content.includes(media.source.data));
+        assert(tool.content.includes('second view'));
+        assert.deepEqual(user.content.filter(part => part.type === 'image_url').map(part => part.image_url.url),
+          [imageContent.image_url, imageContent.image_url]);
+      }
+    });
+  }
+  store.saveSettings({ maskSecrets: false });
   response = await sendHistory('gemini-4-neon', [...mediaHistory, { role: 'assistant', content: 'Read them.' }, { role: 'user', content: 'Compare them.' }]);
   const carried = requests.at(-1).body.contents[2].parts[0].functionResponse;
   check('translated Gemini tool history carries both image bytes in order with their text', () => {

@@ -19,7 +19,7 @@ $socket = stream_socket_server('tcp://127.0.0.1:0', $errorCode, $errorMessage);
 if (!$socket) throw new RuntimeException('Cannot reserve loopback address');
 $address = stream_socket_get_name($socket, false); fclose($socket);
 $command = [PHP_BINARY];
-if (PHP_OS_FAMILY === 'Windows') array_push($command, '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=mbstring');
+if (PHP_OS_FAMILY === 'Windows') array_push($command, '-n', '-d', 'extension_dir=' . ini_get('extension_dir'), '-d', 'extension=mbstring');
 array_push($command, '-d', 'session.save_path=' . $root . '/sessions', '-d', 'display_errors=0', '-S', $address, '-t', $root . '/web');
 $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['file', $root . '/server.log', 'a'], 2 => ['file', $root . '/server.log', 'a']], $pipes);
 if (!is_resource($process)) throw new RuntimeException('Cannot start isolated PHP server');

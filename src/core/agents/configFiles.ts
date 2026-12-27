@@ -17,13 +17,13 @@ interface BackupEntry { path: string; backup: string | null; installedHash: stri
 interface BackupManifest { format: 'aurora-client-backup-v1'; agentId: string; files: BackupEntry[] }
 
 export class PartialConfigApplyError extends Error {
-  readonly configApplied = true;
+  readonly configApplied: boolean;
   constructor(
     message: string,
     readonly backup: string,
     readonly appliedFiles: string[],
     readonly failedFile: string,
-  ) { super(message); }
+  ) { super(message); this.configApplied = appliedFiles.length > 0; }
 }
 
 export class PartialConfigRestoreError extends Error {
@@ -405,12 +405,16 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
   }
   const written: PlannedFile[] = [];
   let attempted = '';
+  let writing: PlannedFile | undefined;
   try {
     for (const f of files) {
       attempted = f.path;
       if (fs.existsSync(f.path) !== f.existed || readText(f.path) !== f.before) throw new Error('配置刚被其他程序修改，请重新预览');
       if (f.existed && f.before === f.after) continue;
-      atomicWrite(f.path, f.after, { existed: f.existed, content: f.before }); written.push(f);
+      writing = f;
+      atomicWrite(f.path, f.after, { existed: f.existed, content: f.before });
+      written.push(f);
+      writing = undefined;
     }
   } catch (error) {
     // Every completed atomic rename is reported as applied, even when another
@@ -418,6 +422,14 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
     // recovery list complete and avoids suggesting that an external replacement
     // can safely be overwritten by an automatic rollback.
     const appliedFiles = written.map(f => f.path);
+    // Some filesystems report a late error after replacing the destination.
+    // Check only the in-flight write, never an unrelated future plan entry.
+    if (writing) {
+      try {
+        const visible = snapshotConfigText(writing.path);
+        if (visible.existed && visible.before === writing.after) appliedFiles.push(writing.path);
+      } catch { /* The failed path remains in the manual recovery message. */ }
+    }
     const reason = configWriteReason(error) ?? '配置写入失败或遇到外部修改';
     const message = appliedFiles.length
       ? `${reason}：${attempted}；已有部分配置写入，已保留，不会自动恢复。已写入路径：${appliedFiles.join('、')}。请先检查客户端配置，需要恢复时根据备份清单手动还原：${manifestPath}`
@@ -440,13 +452,17 @@ export function restorePlan(agentId: string, backup: string | undefined, allowed
   });
   const restored: typeof before = [];
   let attempted = '';
+  let restoring: typeof before[number] | undefined;
   try {
     for (const f of before) {
       attempted = f.entry.path;
       if (!fs.existsSync(f.entry.path) || readText(f.entry.path) !== f.current) throw new Error('恢复过程中配置被其他程序修改');
+      if (f.restored === f.current) continue;
+      restoring = f;
       if (f.restored === null) fs.unlinkSync(f.entry.path);
       else atomicWrite(f.entry.path, f.restored, { existed: true, content: f.current });
       restored.push(f);
+      restoring = undefined;
     }
   } catch (error) {
     // A failed restore must leave every completed restore in place. A second
@@ -454,17 +470,13 @@ export function restorePlan(agentId: string, backup: string | undefined, allowed
     // Include paths known to have been restored, plus a path whose atomic
     // rename completed before the operation reported its error. Keep external
     // edits in place and let the failed path identify the point of conflict.
-    const appliedFiles = new Set(restored.map(file => file.entry.path));
-    for (const file of before) {
-      if (appliedFiles.has(file.entry.path)) continue;
+    const applied = restored.map(file => file.entry.path);
+    if (restoring) {
       try {
-        const exists = fs.existsSync(file.entry.path), current = readText(file.entry.path);
-        const matchesRestored = exists === (file.restored !== null) && current === (file.restored ?? '');
-        const differsFromCurrent = exists !== true || current !== file.current;
-        if (matchesRestored && differsFromCurrent) appliedFiles.add(file.entry.path);
+        const visible = snapshotConfigText(restoring.entry.path);
+        if (visible.existed === (restoring.restored !== null) && visible.before === (restoring.restored ?? '')) applied.push(restoring.entry.path);
       } catch { /* The attempted path below is enough to direct manual inspection. */ }
     }
-    const applied = [...appliedFiles];
     const reason = configWriteReason(error) ?? '恢复配置失败或遇到外部修改';
     const message = applied.length
       ? `${reason}：${attempted}；原配置已有部分恢复，已保留，不会自动撤回。已恢复的路径：${applied.join('、')}。请先检查客户端配置，需要继续恢复时按备份清单手动处理：${backup}`

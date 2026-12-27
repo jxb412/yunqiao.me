@@ -182,6 +182,7 @@ export function parseAnthropicContent(content: any): Block[] {
 export interface EncodeTargetOptions {
   model: string;
   maxTokens?: number;
+  supportsImages?: boolean;
   /** 上游是否支援思考 */
   supportThinking?: boolean;
 }
@@ -189,7 +190,7 @@ export interface EncodeTargetOptions {
 export function encodeAnthropicRequest(ir: IRRequest, opt: EncodeTargetOptions): any {
   const messages = ir.messages
     .filter((m) => m.role !== 'system')
-    .map((m) => ({ role: m.role, content: encodeAnthropicContent(m.blocks, m.role) }))
+    .map((m) => ({ role: m.role, content: encodeAnthropicContent(m.blocks, m.role, opt.supportsImages) }))
     .filter((m) => m.content.length > 0);
 
   const body: any = {
@@ -222,7 +223,14 @@ export function encodeAnthropicRequest(ir: IRRequest, opt: EncodeTargetOptions):
   return body;
 }
 
-export function encodeAnthropicContent(blocks: Block[], role: string): any[] {
+function anthropicImage(part: Extract<Block, { type: 'image' }>, supported: boolean) {
+  if (!supported) return { type: 'text', text: '[图片已省略：该供应商不支持图像输入]' };
+  return { type: 'image', source: part.source === 'url'
+    ? { type: 'url', url: part.data }
+    : { type: 'base64', media_type: part.mediaType, data: part.data } };
+}
+
+export function encodeAnthropicContent(blocks: Block[], role: string, supportsImages = true): any[] {
   const out: any[] = [];
   for (const b of blocks) {
     switch (b.type) {
@@ -230,14 +238,7 @@ export function encodeAnthropicContent(blocks: Block[], role: string): any[] {
         if (b.text) out.push({ type: 'text', text: b.text });
         break;
       case 'image':
-        out.push(
-          b.source === 'url'
-            ? { type: 'image', source: { type: 'url', url: b.data } }
-            : {
-                type: 'image',
-                source: { type: 'base64', media_type: b.mediaType, data: b.data },
-              },
-        );
+        out.push(anthropicImage(b, supportsImages));
         break;
       case 'tool_use':
         out.push({ type: 'tool_use', id: b.id, name: b.name, input: b.input ?? {} });
@@ -246,9 +247,8 @@ export function encodeAnthropicContent(blocks: Block[], role: string): any[] {
         out.push({
           type: 'tool_result',
           tool_use_id: b.toolUseId,
-          content: b.content.map((x) =>
-            x.type === 'text' ? { type: 'text', text: x.text } : { type: 'text', text: '[附件]' },
-          ),
+          content: b.content.map(x => x.type === 'image' ? anthropicImage(x, supportsImages)
+            : { type: 'text', text: x.type === 'text' ? x.text : '[附件]' }),
           ...(b.isError ? { is_error: true } : {}),
         });
         break;

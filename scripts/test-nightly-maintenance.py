@@ -110,6 +110,43 @@ class MaintenanceTests(unittest.TestCase):
         # The pending run collects recent feedback only; the next run reviews from the actual release checkpoint.
         self.assertEqual(self.collect.call_args_list[1].args[0], datetime.fromisoformat(pending['until']))
 
+    def test_rejected_proposal_review_is_durable_before_checkpoint_and_next_run_resumes(self):
+        cutoff = self.fixed_trigger(36)
+        self.propose.side_effect = runner.nightly_candidate.ProposalNeedsReview('outside nightly scope')
+        self.assertEqual(runner.run_schedule(self.root, False), 2)
+        review, = (self.root / 'needs-review').glob('*.json')
+        self.assertEqual(runner.read_json(review), self.report())
+        self.assertEqual(self.report()['status'], 'needs_review')
+        self.assertEqual(self.report()['stage'], 'proposal')
+        self.assertEqual(self.report()['evidence'], evidence())
+        self.assertFalse(self.checkout_dir.exists())
+        self.assertFalse(self.pending_path.exists())
+        self.apply.assert_not_called()
+        self.command.assert_not_called()
+        self.assert_cursor_advanced_to_reviewed_window()
+        self.collect.return_value = evidence(0)
+        self.assertEqual(runner.run_schedule(self.root, False), 0)
+        self.assertEqual(self.collect.call_args.args, (START + timedelta(hours=25), cutoff))
+
+    def test_review_archive_failure_keeps_cursor_and_checkout(self):
+        self.propose.side_effect = runner.nightly_candidate.ProposalNeedsReview('outside nightly scope')
+        (self.root / 'needs-review').write_text('fixture', encoding='utf-8')
+        self.assertEqual(runner.run_schedule(self.root, False), 1)
+        self.assertEqual(runner.read_json(self.cursor_path), self.initial_cursor)
+        self.assertTrue(self.checkout_dir.exists())
+        self.assertFalse(self.pending_path.exists())
+        self.apply.assert_not_called()
+
+    def test_preview_rejection_and_invalid_assessments_never_advance(self):
+        self.propose.side_effect = runner.nightly_candidate.ProposalNeedsReview('outside nightly scope')
+        self.assertEqual(runner.run_schedule(self.root, True), 2)
+        self.propose.side_effect = ValueError('Model response was incomplete')
+        self.assertEqual(runner.run_schedule(self.root, False), 1)
+        self.assertEqual(runner.read_json(self.cursor_path), self.initial_cursor)
+        self.assertFalse((self.root / 'needs-review').exists())
+        self.apply.assert_not_called()
+        self.command.assert_not_called()
+
     def test_schedule_stops_on_needs_review_even_when_cursor_advanced(self):
         self.fixed_trigger(72)
         pending = self.pending()

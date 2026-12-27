@@ -153,11 +153,15 @@ def cursor(root, now=None):
     return (now or datetime.now(timezone.utc)) - timedelta(days=1)
 
 
-def clear_finished_files(root, pending):
-    checkout_dir = Path(pending['checkout'])
-    if (checkout_dir.is_dir() and checkout_dir.resolve().parent == (root / 'checkouts').resolve()
+def clear_clean_checkout(root, checkout_dir):
+    if (checkout_dir.is_dir() and not checkout_dir.is_symlink()
+            and checkout_dir.resolve().parent == (root / 'checkouts').resolve()
             and not git(checkout_dir, 'status', '--porcelain')):
         shutil.rmtree(checkout_dir, onexc=remove_readonly)
+
+
+def clear_finished_files(root, pending):
+    clear_clean_checkout(root, Path(pending['checkout']))
     release_dir = root / 'releases' / (pending['version'] + '-' + pending['sha'])
     if release_dir.resolve().parent == (root / 'releases').resolve() and release_dir.is_dir():
         shutil.rmtree(release_dir, onexc=remove_readonly)
@@ -212,7 +216,17 @@ def run(root, preview, *, cutoff=None, deadline=None):
                     write_json(root / 'cursor.json', {'until': until.isoformat()})
                 return 0
             path = checkout(root, stamp)
-            proposal = nightly_candidate.propose(path, evidence)
+            try:
+                proposal = nightly_candidate.propose(path, evidence)
+            except nightly_candidate.ProposalNeedsReview as exc:
+                # Save the reviewed evidence, never the rejected patch. No writes or release follow.
+                record('needs_review', stage='proposal', reason=str(exc))
+                if not preview:
+                    write_json(root / 'needs-review' / report_path.name, report)
+                clear_clean_checkout(root, path)
+                if not preview:
+                    write_json(root / 'cursor.json', {'until': until.isoformat()})
+                return 2
             record('reviewed', title=proposal['title'], notes=proposal['notes'],
                    sources=proposal['sources'], files=sorted({e['path'] for e in proposal['edits']}))
             if preview or not proposal['edits']:
@@ -220,8 +234,7 @@ def run(root, preview, *, cutoff=None, deadline=None):
                 if not preview:
                     write_json(root / 'cursor.json', {'until': until.isoformat()})
                 # Only this run's generated, disposable, unmodified clone is removed.
-                if path.parent.resolve() == (root / 'checkouts').resolve() and not git(path, 'status', '--porcelain'):
-                    shutil.rmtree(path, onexc=remove_readonly)
+                clear_clean_checkout(root, path)
                 return 0
             branch = 'nightly/upstream-' + local.strftime('%Y%m%d') + '-' + path.name.split('-')[-1]
             git(path, 'switch', '-c', branch)

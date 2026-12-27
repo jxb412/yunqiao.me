@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -663,7 +664,20 @@ def published_targets(payload):
 
 
 def public_github(sha, version, records):
-    release = json.loads(public_bytes(f'https://api.github.com/{API}/releases/tags/v{version}'))
+    endpoint = f'releases/tags/v{version}'
+    try:
+        release = json.loads(public_bytes(f'https://api.github.com/{API}/{endpoint}'))
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code not in (403, 429) or (error.headers or {}).get('X-RateLimit-Remaining') != '0':
+            raise
+        # Shared networks can exhaust the anonymous API quota even after upload succeeded.
+        # Verify anonymous access to the actual release page before using the CLI for metadata.
+        url = f'{GITHUB}/releases/tag/v{version}'
+        request = urllib.request.Request(url, method='HEAD', headers={'Cache-Control': 'no-cache'})
+        with urllib.request.urlopen(request, timeout=40) as response:
+            require(response.status == 200 and response.geturl() == url, 'Public GitHub release page unavailable')
+        release = api(endpoint)
     require(not release['draft'] and not release['prerelease'] and release['tag_name'] == 'v' + version,
             'Public GitHub release is unavailable')
     require(tag_commit('v' + version) == sha, 'Public release tag changed')

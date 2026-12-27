@@ -300,6 +300,44 @@ try {
     }
   });
 
+  check('First-file failure distinguishes a rejected write from a rename already visible on disk', () => {
+    for (const committed of [false, true]) {
+      const f = fixture();
+      const error = fault(() => api.applyPlan('fixture-client', f.plan()), (_from, to, rename) => {
+        if (to !== f.paths[0]) return rename();
+        if (committed) rename();
+        throw Error(injectedSecret);
+      });
+      assert.equal(error.configApplied, committed);
+      assert.deepEqual(error.appliedFiles, committed ? [f.paths[0]] : []);
+      assert.equal(read(f.paths[0]), committed ? f.installed[0] : f.original[0]);
+      assert.equal(read(f.paths[1]), f.original[1]); assertOriginals(f);
+    }
+  });
+  check('A locked, already identical file does not block restoration of a later changed file', () => {
+    const f = fixture();
+    f.installed[0] = f.original[0];
+    const backup = api.applyPlan('fixture-client', f.plan());
+    let firstWrites = 0;
+    fs.renameSync = (from, to) => {
+      if (to === f.paths[0]) { firstWrites++; throw Error(injectedSecret); }
+      return rawRename(from, to);
+    };
+    try { api.restorePlan('fixture-client', backup, f.paths); }
+    finally { fs.renameSync = rawRename; }
+    assert.equal(firstWrites, 0);
+    assert.deepEqual(f.paths.map(read), f.original); assertOriginals(f);
+  });
+  check('A rejected restore does not claim untouched or independently restored files', () => {
+    const f = installedFixture(3);
+    const error = fault(() => api.restorePlan('fixture-client', f.backup, f.paths), (_from, to, rename) => {
+      if (to !== f.paths[0]) return rename();
+      write(f.paths[2], f.original[2]);
+      throw Error(injectedSecret);
+    });
+    assert.equal(error.configApplied, false); assert.deepEqual(error.appliedFiles, []);
+    assert.equal(error.failedFile, f.paths[0]); assertOriginals(f);
+  });
   check('Apply failure keeps earlier writes and retains every original backup', () => {
     const f = fixture(3, [1]);
     const error = fault(() => api.applyPlan('fixture-client', f.plan()), (_from, to, rename) => { if (to === f.paths[2]) throw Error(injectedSecret); return rename(); });

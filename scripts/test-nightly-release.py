@@ -285,6 +285,43 @@ class ReleaseTests(unittest.TestCase):
                     release.stage_github(self.path, self.path, 'note', [record], SHA, VERSION, MagicMock())
                 gh.assert_not_called()
 
+    def test_public_rate_limit_still_requires_visible_page_and_identical_assets(self):
+        from urllib.error import HTTPError
+        record = {'file': 'package', 'bytes': 4, 'sha256': 'b' * 64}
+        asset = {'name': 'package', 'state': 'uploaded', 'size': 4, 'digest': 'sha256:' + record['sha256']}
+        metadata = dict(draft=False, prerelease=False, tag_name='v' + VERSION, assets=[asset])
+        public_url = release.GITHUB + '/releases/tag/v' + VERSION
+        page = MagicMock()
+        page.__enter__.return_value.status = 200
+        page.__enter__.return_value.geturl.return_value = public_url
+        def quota(code=403, remaining='0'):
+            return HTTPError('https://api.github.com/', code, 'error', {'X-RateLimit-Remaining': remaining}, None)
+        with patch.object(release, 'public_bytes', side_effect=quota()) as read, \
+             patch.object(release.urllib.request, 'urlopen', return_value=page) as visible, \
+             patch.object(release, 'api', return_value=metadata) as api, \
+             patch.object(release, 'tag_commit', return_value=SHA) as tag:
+            release.public_github(SHA, VERSION, [record])
+            api.assert_called_once_with('releases/tags/v' + VERSION)
+            self.assertFalse(visible.call_args.args[0].has_header('Authorization'))
+            for delta in [dict(draft=True), dict(prerelease=True), dict(assets=[]),
+                          dict(assets=[dict(asset, size=1)]), dict(tag_name='v2.0.0')]:
+                api.return_value = dict(metadata, **delta)
+                with self.assertRaises(ValueError):
+                    release.public_github(SHA, VERSION, [record])
+            api.return_value = metadata
+            tag.return_value = 'c' * 40
+            with self.assertRaisesRegex(ValueError, 'tag changed'):
+                release.public_github(SHA, VERSION, [record])
+            api.reset_mock()
+            page.__enter__.return_value.geturl.return_value = release.GITHUB + '/login'
+            with self.assertRaisesRegex(ValueError, 'page unavailable'):
+                release.public_github(SHA, VERSION, [record])
+            for error in [quota(403, '3'), quota(404), quota(503), HTTPError('https://api.github.com/', 403, '', None, None)]:
+                read.side_effect = error
+                with self.assertRaises(HTTPError):
+                    release.public_github(SHA, VERSION, [record])
+            api.assert_not_called()
+
     def test_downgrade_skips_mutation(self):
         with patch.object(release, 'newer_public_version', return_value='2.0.0'), patch.object(release, 'gh') as gh:
             result = release.publish(SHA, VERSION, self.path, 0)
