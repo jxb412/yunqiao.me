@@ -122,7 +122,14 @@ try {
     fs.mkdirSync(sqliteHome, { recursive: true });
     fs.mkdirSync(userDataDir, { recursive: true });
     fs.writeFileSync(path.join(codexHome, 'config.toml'), 'cli_auth_credentials_store = "file"\nsqlite_home = ' + JSON.stringify(sqliteHome) + '\n');
-    profiles.push({ id: randomUUID(), codexHome, userDataDir, sqliteHome, env: {} });
+    // Desktop can start background Git clones for optional extensions. These may
+    // outlive the two test windows and lock their disposable profiles on Windows.
+    // Limit Git to local files and avoid consulting the user's Git configuration.
+    const env = process.platform === 'win32' ? {
+      GIT_ALLOW_PROTOCOL: 'file', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never',
+      GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1',
+    } : {};
+    profiles.push({ id: randomUUID(), codexHome, userDataDir, sqliteHome, env });
   }
   const results = await Promise.all(profiles.map(profile => launchCodexInstance(profile, () => { launchAttempted = true; return profile; })));
   for (const result of results) console.log(result.message);
