@@ -2,7 +2,7 @@
 import { manualChatClients } from './manualChatClients.js';
 
 export const MANUAL_TOKEN_PLACEHOLDER = 'YOUR_YUNQIAO_GATEWAY_TOKEN';
-export type ManualGuideVariant = 'workbuddy' | 'codebuddy-cli' | 'codebuddy-ide' | 'opencode-v1' | 'opencode-v2' | 'cline-extension' | 'cline-cli';
+export type ManualGuideVariant = 'workbuddy' | 'codebuddy-cli' | 'codebuddy-ide' | 'opencode-v1' | 'opencode-v2' | 'opencode-desktop-v1' | 'opencode-desktop-v2' | 'cline-extension' | 'cline-cli';
 export interface ManualGuideInput {
   agentId: string;
   protocol: string;
@@ -32,8 +32,10 @@ export function manualGuideVariants(agentId: string): Array<{ value: ManualGuide
     { value: 'codebuddy-ide', label: 'CodeBuddy IDE' },
   ];
   if (agentId === 'opencode') return [
-    { value: 'opencode-v1', label: 'OpenCode V1 · provider 格式' },
-    { value: 'opencode-v2', label: 'OpenCode V2 · providers 格式' },
+    { value: 'opencode-v1', label: 'OpenCode CLI · V1（provider 格式）' },
+    { value: 'opencode-v2', label: 'OpenCode CLI · V2（providers 格式）' },
+    { value: 'opencode-desktop-v1', label: 'OpenCode 桌面版 · V1（provider 格式）' },
+    { value: 'opencode-desktop-v2', label: 'OpenCode 桌面版 · V2（providers 格式）' },
   ];
   if (agentId === 'cline') return [
     { value: 'cline-extension', label: 'Cline 编辑器扩展' },
@@ -117,18 +119,24 @@ export function buildManualGuide(input: ManualGuideInput, apiKey = MANUAL_TOKEN_
     guide.command = { label: input.platform === 'win32' ? 'PowerShell 启动命令' : '终端启动命令', content: input.platform === 'win32' ? 'kimi --config-file "$env:USERPROFILE\\.kimi\\yunqiao.toml"' : 'kimi --config-file "$HOME/.kimi/yunqiao.toml"' };
     guide.docs = [{ label: 'Kimi 官方配置格式', url: 'https://moonshotai.github.io/kimi-cli/en/configuration/config-files.html' }, { label: '供应商与协议', url: 'https://moonshotai.github.io/kimi-cli/en/configuration/providers.html' }];
   } else if (input.agentId === 'opencode') {
-    const v2 = variant === 'opencode-v2';
-    guide.title = `OpenCode ${v2 ? 'V2' : 'V1'} · 自定义供应商`;
+    const desktop = variant === 'opencode-desktop-v1' || variant === 'opencode-desktop-v2';
+    const v2 = variant === 'opencode-v2' || variant === 'opencode-desktop-v2';
+    guide.title = `OpenCode ${desktop ? '桌面版 ' : ''}${v2 ? 'V2' : 'V1'} · 自定义供应商`;
     guide.path = homePath(input.platform, '.config/opencode/opencode.json');
     guide.pathNote = '也支持 opencode.jsonc。自定义配置目录、项目中的 opencode.json 或 .opencode/opencode.json 可能覆盖用户设置。';
-    guide.steps = ['先运行 opencode --version，并在上方选择匹配的 V1 / V2 格式。', `备份已有配置，再合并示例中的 ${v2 ? 'providers' : 'provider'} 和 model 设置。若已有 yunqiao 供应商，请核对后合并，保留其他设置。`, '重新启动 OpenCode，在 /models 中选择“云桥”下的模型，再发起一条对话。'];
+    guide.steps = [
+      desktop ? '仅使用桌面版无需另装 CLI。请对照已有配置或下方官方文档选择匹配的格式：V1 使用 provider，V2 使用 providers。' : '先运行 opencode --version，并在上方选择匹配的 V1 / V2 格式。',
+      `备份已有配置，再合并示例中的 ${v2 ? 'providers' : 'provider'} 和 model 设置。若已有 yunqiao 供应商，请核对后合并，保留其他设置。`,
+      desktop ? '完全退出并重新打开 OpenCode 桌面版，在模型选择器中选择“云桥”下的模型，新建对话验证。' : '重新启动 OpenCode，在 /models 中选择“云桥”下的模型，再发起一条对话。',
+    ];
+    guide.notices.push('OpenCode 桌面版与 CLI 默认共用用户配置，修改可能同时影响两端。未检测到独立 CLI 不代表桌面版未安装。');
     guide.document = { label: 'opencode.json 配置示例', language: 'JSON', content: json({
       $schema: 'https://opencode.ai/config.json', model: 'yunqiao/current',
       ...(v2 ? { providers: { yunqiao: { name: '云桥', package: '@opencode/ai/providers/openai-compatible', settings: { baseURL: baseUrl, apiKey }, models: { current: { name: model, modelID: model } } } } }
         : { provider: { yunqiao: { name: '云桥', npm: '@ai-sdk/openai-compatible', options: { baseURL: baseUrl, apiKey }, models: { current: { name: model, id: model } } } } }),
     }) };
     guide.notices.push('yunqiao/current 是 OpenCode 内的选择名称；配置里的实际模型 ID 保留完整供应商前缀。V1 与 V2 字段不能混用。');
-    guide.command = { label: '启动命令', content: 'opencode' };
+    if (!desktop) guide.command = { label: '启动命令', content: 'opencode' };
     guide.docs = [{ label: 'OpenCode 官方供应商说明', url: 'https://opencode.ai/docs/providers/' }, { label: '配置文件位置', url: 'https://opencode.ai/docs/config/' }];
   } else if (input.agentId === 'zcode-desktop') {
     guide.title = 'ZCode 桌面版 · 自定义供应商';
