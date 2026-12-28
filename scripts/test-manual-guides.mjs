@@ -112,6 +112,35 @@ check('OpenCode V1 and V2 map a safe selector to the full upstream model ID', ()
   assert.equal(v2.providers.yunqiao.models.current.modelID, base.parameters.model);
   assert.equal(v2.providers.yunqiao.settings.baseURL, base.parameters.baseUrl); assert.equal(v2.provider, undefined);
 });
+check('OpenCode Desktop shares both configuration formats without requiring a standalone CLI', () => {
+  const variants = manualGuideVariants('opencode');
+  assert.deepEqual(variants.map(item => item.value), ['opencode-v1', 'opencode-v2', 'opencode-desktop-v1', 'opencode-desktop-v2']);
+  assert(variants.slice(2).every(item => item.label.includes('桌面版')));
+  assert.deepEqual(make('opencode'), make('opencode', { variant: 'opencode-v1' }));
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    for (const version of ['v1', 'v2']) {
+      const cli = make('opencode', { platform, variant: `opencode-${version}` });
+      const desktop = make('opencode', { platform, variant: `opencode-desktop-${version}` });
+      assert.equal(cli.command.content, 'opencode');
+      assert(cli.steps.some(step => step.includes('--version')));
+      assert.equal(desktop.command, undefined);
+      assert.match(desktop.title, /桌面版/);
+      assert(!desktop.steps.some(step => step.includes('--version') || step.includes('/models')));
+      assert(desktop.steps.some(step => step.includes('无需另装 CLI')));
+      assert(desktop.steps.some(step => step.includes('模型选择器') && step.includes('验证')));
+      assert(desktop.notices.some(note => note.includes('共用用户配置') && note.includes('不代表桌面版未安装')));
+      assert.equal(desktop.path, cli.path);
+      assert.deepEqual(desktop.document, cli.document);
+      assert.deepEqual(desktop.fields, cli.fields);
+      assert(desktop.document.content.includes(placeholder));
+      const copied = make('opencode', { platform, variant: `opencode-desktop-${version}` }, 'fixture-clipboard-token');
+      assert(copied.document.content.includes('fixture-clipboard-token'));
+      assert(!JSON.stringify([copied.steps, copied.notices]).includes('fixture-clipboard-token'));
+      assert.equal(copied.command, undefined);
+    }
+  }
+  assert.throws(() => make('workbuddy', { variant: 'opencode-desktop-v1' }), /版本不匹配/);
+});
 check('Qwen explicitly selects Chat Completions and its credential environment key', () => {
   const c = JSON.parse(make('qwen-code').document.content);
   const model = c.modelProviders.openai[0];
