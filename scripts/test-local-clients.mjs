@@ -81,6 +81,52 @@ try {
       assert.deepEqual(f.store.listProviders(), []);
     });
   });
+  test('Explicit API login ignores stale Codex OAuth records on both surfaces while importing only the selected API key', () => {
+    const f = fixture('account-api-mode');
+    codex(f, 'model="test"\n', { auth_mode: 'apikey', OPENAI_API_KEY: 'sk-fixture-api-login',
+      tokens: { access_token: 'fixture-private-stale', id_token: 'fixture-private-id', refresh_token: 'fixture-private-refresh' } });
+    withLocalLogin(f, inspect => inspect('codex-cli', 'missing'));
+    const result = scan(f);
+    assert.equal(result.accounts.length, 0); assert.equal(result.added, 1);
+    assert.equal(f.store.listProviders()[0].apiKeys[0].key, 'sk-fixture-api-login');
+    assert(!JSON.stringify(result).includes('fixture-private'));
+  });
+  test('Codex account cards and login checks agree on JWT expiry, ID-only records, malformed values and opaque access', () => {
+    const f = fixture('account-codex-status');
+    const seconds = Math.floor(Date.now() / 1000);
+    const jwt = exp => 'fixture-private.' + Buffer.from(JSON.stringify({ exp })).toString('base64url') + '.token';
+    const auth = path.join(f.home, '.codex', 'auth.json');
+    withLocalLogin(f, inspect => {
+      for (const [tokens, expected, expires] of [
+        [{ access_token: jwt(seconds - 30), expires_at: seconds + 30 }, 'expired', seconds - 30],
+        [{ access_token: jwt(seconds + 90) }, 'present', seconds + 90],
+        [{ access_token: 'fixture-private-opaque', expires_at: seconds - 10 }, 'expired', seconds - 10],
+        [{ access_token: 'fixture-private-opaque' }, 'present'],
+        [{ id_token: jwt(seconds + 90) }, 'record-only'],
+        [{ refresh_token: 'fixture-private-refresh', expires_at: seconds + 90 }, 'record-only'],
+        [{ access_token: 'fixture-private-invalid\n' }, 'record-only'],
+      ]) {
+        write(auth, { auth_mode: 'chatgpt', tokens, OPENAI_API_KEY: 'sk-ignored-unrelated' });
+        const before = fs.readFileSync(auth);
+        inspect('chatgpt-desktop', expected);
+        const snapshot = scan(f); assert.equal(snapshot.accounts.length, 1); assert.equal(snapshot.added, 0);
+        assert.equal(snapshot.accounts[0].credentialStatus, expected);
+        assert.equal(snapshot.accounts[0].expiresAt, expires ? new Date(expires * 1000).toISOString() : undefined);
+        assert(!JSON.stringify(snapshot).includes('fixture-private'));
+        assert.deepEqual(fs.readFileSync(auth), before);
+      }
+    });
+  });
+  test('Gemini refresh-only and Claude metadata-only records never count as access credentials', () => {
+    const f = fixture('account-refresh-only');
+    write(path.join(f.home, '.gemini', 'oauth_creds.json'), { refresh_token: 'fixture-private-refresh', expiry_date: Date.now() + 60000 });
+    write(path.join(f.home, '.claude', '.credentials.json'), { claudeAiOauth: { refreshToken: 'fixture-private-refresh' } });
+    withLocalLogin(f, inspect => { inspect('gemini-cli', 'record-only'); inspect('claude-code', 'record-only'); });
+    const snapshot = scan(f);
+    assert.equal(snapshot.accounts.length, 2);
+    assert(snapshot.accounts.every(account => account.credentialStatus === 'record-only' && !account.expiresAt));
+    assert.equal(snapshot.added, 0); assert(!JSON.stringify(snapshot).includes('fixture-private'));
+  });
   test('Claude Code and Gemini recognize records and expiry without inferring desktop or Copilot CLI sessions', () => {
     const f = fixture('login-identity');
     const claude = path.join(f.home, '.claude', '.credentials.json');
@@ -121,6 +167,8 @@ try {
     withLocalLogin(f, inspect => {
       inspect('codex-cli', 'present'); inspect('claude-code', 'record-only'); inspect('gemini-cli', 'present');
     }, { ...env, AURORA_CLIENT_HOME: undefined });
+    const account = scan(f, { environment: env }).accounts.find(row => row.kind === 'claude');
+    assert.equal(account?.source, path.join(custom, '.claude.json')); assert.equal(account.credentialStatus, 'record-only');
   });
   test('Malformed, non-file and redirected login records fail without exposing paths or raw errors', () => {
     const f = fixture('login-invalid');
@@ -378,6 +426,22 @@ try {
     const f = fixture('snapshot'); codex(f, relayConfig('sk-never-return-from-snapshot')); scan(f);
     const snapshot = api.getLocalClientsSnapshot(f.store); assert(!JSON.stringify(snapshot).includes('sk-never-return-from-snapshot')); snapshot.sources.length = 0;
     assert(api.getLocalClientsSnapshot(f.store).sources.length > 0); assert.equal(f.store.listProviders().length, 1);
+  });
+  test('Cached account cards honor the access deadline before the next scan without rewriting the ledger', () => {
+    const f = fixture('account-cache');
+    const current = Date.now, now = current();
+    const ledger = path.join(f.store.dir, 'local-client-imports.json');
+    write(path.join(f.home, '.gemini', 'oauth_creds.json'), { access_token: 'fixture-private-current', expiry_date: now + 1000 });
+    try {
+      Date.now = () => now;
+      assert.equal(scan(f).accounts[0].credentialStatus, 'present');
+      const previous = fs.readFileSync(ledger);
+      Date.now = () => now + 1000;
+      withLocalLogin(f, inspect => inspect('gemini-cli', 'expired'));
+      assert.equal(api.getLocalClientsSnapshot(f.store).accounts[0].credentialStatus, 'expired');
+      assert.equal(api.syncLocalClients(f.store, f.options).accounts[0].credentialStatus, 'expired');
+      assert.deepEqual(fs.readFileSync(ledger), previous);
+    } finally { Date.now = current; }
   });
   test('structurally damaged tombstone ledger cannot resurrect a deleted import', () => {
     const f = fixture('broken-ledger'); codex(f, relayConfig('sk-ledger-test-key')); const result = scan(f); f.store.deleteProvider(f.store.listProviders()[0].id);

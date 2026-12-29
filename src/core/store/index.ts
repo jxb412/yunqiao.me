@@ -273,12 +273,12 @@ export class AuroraStore {
     const providers = this.listProviders(), provider = providers.find(p => p.id === id);
     if (!provider) throw new Error('供应商不存在，请刷新列表');
     const { states } = this.readAgentSnapshot();
-    const { next, detachedAgentIds } = planProviderDeletion(this, provider, states);
+    const { next, detachedAgentIds, clearedSelection } = planProviderDeletion(this, provider, states);
     const groups = this.listGroups();
     commitStoreFiles([
       { file: this.providers, before: providers, after: providers.filter(p => p.id !== id) },
       { file: this.groups, before: groups, after: groups.map(g => ({ ...g, members: g.members.filter(m => m.providerId !== id) })) },
-      ...(detachedAgentIds.length ? [{ file: this.agents, before: states, after: next }] : []),
+      ...(detachedAgentIds.length || clearedSelection ? [{ file: this.agents, before: states, after: next }] : []),
     ]);
     return { detachedAgentIds, message: detachedAgentIds.length
       ? '已删除供应商并清理过期的接入记录，客户端配置、原备份与历史会话均保留。' : '已删除供应商。' };
@@ -558,7 +558,7 @@ export class AuroraStore {
       groups: this.listGroups(),
       settings: this.getSettings(),
       plugins: this.listPlugins(),
-      agents: this.listAgents(),
+      agents: Object.fromEntries(Object.entries(this.listAgents()).map(([id, { lastRelay, officialSwitchBackup, ...agent }]) => [id, agent])),
     };
     // Another desktop or CLI can write these files while the backup is read.
     // Check the raw cached settings, which can have a different key order from getSettings().

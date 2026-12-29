@@ -3,6 +3,7 @@ import type { PageProps } from '../App';
 import { call, type LocalAccount } from '../lib/api';
 import { Btn, Ico, Modal } from './ui';
 import ClientRestart from './ClientRestart';
+import ClientPermissions from './ClientPermissions';
 import type { OfficialSwitchResult } from '../../../src/core/agents/officialSwitch';
 import type { LocalLoginInspection } from '../../../src/core/localClients';
 
@@ -65,6 +66,7 @@ function LoginFlow({ client, state, reload, onBusy }: Props & {
   const [waiting, setWaiting] = useState(false);
   const [retry, setRetry] = useState(0);
   const [backups, setBackups] = useState<string[]>([]);
+  const [permissionDialog, setPermissionDialog] = useState(false);
   const sequence = useRef(0);
   const running = useRef(false);
   const inspect = () => call<LocalLoginInspection>('account.inspect', { agentId });
@@ -73,6 +75,7 @@ function LoginFlow({ client, state, reload, onBusy }: Props & {
   const existing = inspection?.status === 'present';
   const needsSwitch = plan?.ok && plan.needsSwitch;
   const binding = state.agents?.[agentId];
+  const previousBackup = binding?.officialSwitchBackup;
   const provider = state.providers.find(p => p.id === binding?.providerId);
 
   useEffect(() => {
@@ -113,7 +116,7 @@ function LoginFlow({ client, state, reload, onBusy }: Props & {
   }, [waiting, agentId, reload]);
 
   async function run(launch: boolean) {
-    if (!plan?.ok || running.current || waiting) return;
+    if (!plan?.ok || running.current || waiting || permissionDialog) return;
     const current = ++sequence.current;
     running.current = true; setBusy(true); onBusy(true); setError(''); setNotice('');
     try {
@@ -144,8 +147,16 @@ function LoginFlow({ client, state, reload, onBusy }: Props & {
       {plan && <p role={plan.ok ? 'status' : 'alert'}>{plan.message}</p>}
       {!!needsSwitch && !!plan?.files?.length && <details><summary>查看将修改的文件</summary>{plan.files.map(file => <code key={file}>{file}</code>)}</details>}
       {!!backups.length && <details><summary>查看切换前的备份</summary>{backups.map(path => <code key={path}>{path}</code>)}</details>}
+      {!backups.length && previousBackup && <details><summary>查看上次切回官方账号前的备份</summary><code>{previousBackup}</code></details>}
       {inspection && <p className="hint">{inspection.message}</p>}
     </div>
+    {agent && (permissionDialog || needsSwitch && binding?.connected && binding.permissionMode === 'full-access' && !busy) &&
+      <div className="notice warning"><div>
+        <b>当前已开启高级执行权限</b>
+        <p>切换账号会保留现有权限。如果想恢复原来的审批设置，请在切换前单独恢复。</p>
+        <ClientPermissions agent={agent} onActiveChange={setPermissionDialog}
+          onRestored={async () => { setPlan(undefined); try { await reload(); } finally { setRetry(n => n + 1); } }} />
+      </div></div>}
     <div><b>{client.name}</b><p className="hint">{client.hint}</p>
       {desktop && <p className="hint">如果客户端已打开，请先保存工作，完全退出后再打开以加载新配置。</p>}
     </div>
@@ -153,8 +164,8 @@ function LoginFlow({ client, state, reload, onBusy }: Props & {
     {error && <div className="notice warning" role="alert">{error}</div>}
     <div className="row wrap official-actions">
       {waiting ? <Btn onClick={() => { setWaiting(false); setNotice('已停止检测。客户端中的授权仍可继续。'); }}>停止检测</Btn> : <>
-        {needsSwitch && <Btn variant={existing ? 'primary' : 'default'} disabled={busy} onClick={() => run(false)}>仅切回官方账号</Btn>}
-        {plan?.ok && <Btn variant={existing && needsSwitch ? 'default' : 'primary'} disabled={busy} onClick={() => run(true)}>
+        {needsSwitch && <Btn variant={existing ? 'primary' : 'default'} disabled={busy || permissionDialog} onClick={() => run(false)}>仅切回官方账号</Btn>}
+        {plan?.ok && <Btn variant={existing && needsSwitch ? 'default' : 'primary'} disabled={busy || permissionDialog} onClick={() => run(true)}>
           <Ico name="user" size={14} />{busy ? '处理中…' : needsSwitch ? (desktop ? '切回并打开客户端' : existing ? '切回并重新授权' : '切回并登录') : desktop ? '打开客户端登录' : existing ? '重新授权' : '登录授权'}
         </Btn>}
       </>}

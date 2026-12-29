@@ -622,6 +622,12 @@ export class GatewayServer {
       req.headers['x-session-id'], body?.metadata?.session_id].find(validId);
     const resolved = fixedTarget ? this.router.resolveProviderModel(fixedTarget.providerId, fixedTarget.model) : this.router.resolveModel(ir.model, session);
     if (!resolved.candidates.length) {
+      if (resolved.modelRetryAt) {
+        const remaining = Math.max(1, Math.ceil((resolved.modelRetryAt - Date.now()) / 1000));
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(remaining), ...CORS });
+        res.end(JSON.stringify({ error: { type: 'rate_limit_exceeded', message: '该模型仍在限流冷却，请稍后重试或选择其他模型。' } }));
+        return;
+      }
       const boundProvider = historyTarget ? store.getProvider(historyTarget.providerId) : undefined;
       res.writeHead(historyTarget ? !boundProvider ? 404 : !boundProvider.enabled ? 409 : 503 : 400, { 'content-type': 'application/json', ...CORS });
       res.end(
@@ -751,7 +757,8 @@ export class GatewayServer {
           if (upstream.status === 401 || upstream.status === 403 || upstream.status === 429) {
             const retry = upstream.status === 429 ? rateLimitRetry(upstream.headers['retry-after']) : undefined;
             if (retry) lastErr.retryAfter = retry.header;
-            this.router.markKeyFailure(
+            if (retry && isModelRateLimit(text, cand.model)) this.router.markModelRateLimit(cand, retry.cooldownMs);
+            else this.router.markKeyFailure(
               cand.provider.id,
               cand.key.id,
               `HTTP ${upstream.status}`,
@@ -1119,6 +1126,30 @@ export class GatewayServer {
       result = result.split(key).join('[已隐藏密钥]');
     return result.slice(0, 2000);
   }
+}
+
+/** Only positive, exact evidence scopes a 429. A model mentioned in an account error isn't enough. */
+function isModelRateLimit(text: string, model: string): boolean {
+  let error: any;
+  try { const body = JSON.parse(text); error = body?.error ?? body; } catch { return false; }
+  if (!error || typeof error !== 'object' || !model) return false;
+  const matches = (name: unknown) => typeof name === 'string' &&
+    name.replace(/^models\//, '') === model.replace(/^models\//, '');
+  if (error.model !== undefined && !matches(error.model)) return false;
+  if (['insufficient_quota', 'billing_hard_limit_reached', 'account_rate_limit_exceeded'].some(code => error.code === code || error.type === code)) return false;
+  const scope = error.rate_limit_scope ?? error.scope;
+  if (scope !== undefined) return scope === 'model';
+  if (error.code === 'model_rate_limit_exceeded' || error.type === 'model_rate_limit_exceeded') return true;
+  // Google RPC can report more than one exhausted quota. A shared limit takes precedence.
+  if (Array.isArray(error.details)) {
+    const failures = error.details.filter((item: any) => item?.['@type'] === 'type.googleapis.com/google.rpc.QuotaFailure');
+    if (failures.length) return failures.every((item: any) => Array.isArray(item.violations) && item.violations.length &&
+      item.violations.every((v: any) => matches(v?.quotaDimensions?.model)));
+  }
+  // OpenAI and Groq name the model before the organization and RPM/TPM details.
+  const message = typeof error.message === 'string' ? error.message.trim() : '';
+  const match = /^Rate limit reached for (?:model )?[\x60"']?([^\s\x60"']+?)[\x60"']?(?= in organization\b|[:.](?:\s|$)|$)/i.exec(message);
+  return matches(match?.[1]);
 }
 
 function rateLimitRetry(value: string | undefined): { header: string; cooldownMs: number } {

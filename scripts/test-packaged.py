@@ -601,6 +601,29 @@ def main():
             assert all(not after_switch['agents'][name]['connected'] for name in ('codex-cli','chatgpt-desktop','codex-desktop'))
             assert not errors, errors
             checks.append('Relay to official account from Local Accounts backs up shared settings and preserves the supplier, official auth and all history')
+            # The reverse shortcut only selects a previously reviewed relay. Opening
+            # it must neither write a configuration nor silently grant permissions.
+            official = (clients / '.codex/config.toml').read_bytes()
+            page.locator('nav').get_by_role('button', name='客户端接入', exact=True).click()
+            card.get_by_role('button', name='切回上次中转').click()
+            expect(wizard.get_by_label('选择模型', exact=True)).to_have_value(selection['model'])
+            expect(wizard.get_by_label('客户端执行权限', exact=True)).to_have_value('preserve')
+            wizard.get_by_role('button', name='预览配置 →', exact=True).click()
+            expect(wizard.get_by_role('button', name='保存配置', exact=True)).to_be_enabled()
+            assert (clients / '.codex/config.toml').read_bytes() == official
+            assert history_fixture['snapshot']() == before_switch
+            wizard.get_by_role('button', name='保存配置', exact=True).click()
+            expect(wizard.get_by_role('button', name='完成', exact=True)).to_be_enabled(timeout=30000)
+            wizard.get_by_role('button', name='完成', exact=True).click()
+            rebound = tomllib.loads((clients / '.codex/config.toml').read_text(encoding='utf-8'))
+            assert rebound['model_provider'] == 'yunqiao' and rebound['model'] == supplier['id'] + '/' + selection['model']
+            actual = page.evaluate("async () => (await window.aurora.invoke('state.get')).agents")
+            assert all(actual[key]['connected'] and not actual[key].get('lastRelay') for key in ('codex-cli','chatgpt-desktop','codex-desktop'))
+            restored_again = page.evaluate("() => window.aurora.invoke('agent.disconnect',{agentId:'codex-cli'})")
+            assert restored_again['ok'], restored_again.get('message')
+            assert (clients / '.codex/config.toml').read_bytes() == official
+            assert (clients / '.codex/auth.json').read_bytes() == original[clients / '.codex/auth.json']
+            checks.append('Official to last relay requires review, saves the chosen supplier and restores the fresh official baseline byte-for-byte')
             report = {
                 'version': args.version, 'platform': sys.platform, 'passed': True, 'count': len(checks), 'checks': checks,
                 'configurationAcceptance': 'native-apply-restore',

@@ -20,7 +20,10 @@ const upstream = http.createServer(async (req, res) => {
   records.push(record);
   const status = typeof behavior.status === 'function' ? await behavior.status(record) : behavior.status;
   if (behavior.reset) { res.destroy(); return; }
-  if (status) { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'fixture upstream failure' } })); return; }
+  if (status) {
+    res.writeHead(status, { 'content-type': 'application/json', ...behavior.headers });
+    res.end(JSON.stringify({ error: behavior.error || { message: 'fixture upstream failure' } })); return;
+  }
   if (behavior.invalidJson) { res.writeHead(200, { 'content-type': 'application/json' }); res.end('invalid JSON fixture'); return; }
   const stream = body.stream || /:streamGenerateContent/.test(req.url), text = '来自 ' + slot + ' 的测试回答';
   if (stream) {
@@ -313,6 +316,96 @@ try {
     const a = f.provider('a', { behavior: { status: 429 } }), b = f.provider('b'); await f.group([a, b], { retries: 1 });
     assert.equal((await f.request()).status, 200); assert.equal((await f.request()).status, 200); assert.deepEqual(records.map(record => record.slot), ['a', 'b', 'b']);
     f.gateway.router.resetCooldowns(); behaviors.set('a', {}); assert.equal((await f.request()).status, 200); assert.equal(records.at(-1).slot, 'a');
+  });
+  for (const code of [429, 401, 403]) await check('Shared HTTP ' + code + ' cooldown never sends a known model to a catalog-free provider', async f => {
+    f.provider('declared', { models: [{ id: 'known' }, { id: 'other' }], behavior: { status: code, headers: { 'retry-after': '41' } } });
+    f.provider('fallback', { models: [] });
+    assert.equal((await f.request('known')).status, code);
+    for (const model of ['known', 'other']) {
+      const blocked = await f.request(model);
+      assert.notEqual(blocked.status, 200);
+      if (code === 429) {
+        assert.equal(blocked.status, 429);
+        const delay = Number(blocked.headers.get('retry-after')); assert(delay > 0 && delay <= 41);
+      }
+    }
+    assert.deepEqual(records.map(r => r.slot), ['declared']);
+    assert.equal((await f.request('genuinely-unknown')).status, 200);
+    assert.equal((await f.request('fallback/known')).status, 200);
+    assert.deepEqual(records.map(r => r.slot), ['declared', 'fallback', 'fallback']);
+  });
+  await check('Rate-limited declared providers still fail over to another declared match before a catch-all', async f => {
+    f.provider('primary', { priority: 10, models: [{ id: 'known' }], behavior: { status: 429 } });
+    f.provider('secondary', { priority: 1, models: [{ id: 'known' }] });
+    f.provider('fallback', { priority: 100, models: [] });
+    f.store.saveSettings({ maxRetries: 1 });
+    for (let i = 0; i < 2; i++) {
+      const reply = await f.request('known'); assert.equal(reply.status, 200); assert.equal(reply.headers.get('retry-after'), null);
+    }
+    assert.deepEqual(records.map(r => r.slot), ['primary', 'secondary', 'secondary']);
+  });
+  await check('A shared 429 applies even to already queued sibling candidates and late successful responses', async f => {
+    const a = f.provider('a', { models: [{ id: 'one' }, { id: 'two' }], behavior: { status: r => r.model === 'one' ? 429 : 0 } });
+    await f.group(a.models.map(m => ({ providerId: a.id, model: m.id, weight: 1 })), { retries: 1 });
+    const outcome = await f.request();
+    assert.equal(outcome.status, 429); assert.equal(outcome.headers.get('retry-after'), '30');
+    assert.deepEqual(records.map(r => r.model), ['one']);
+    f.gateway.router.markKeySuccess(a.id, a.apiKeys[0].id, a.apiKeys[0].key);
+    assert.equal(f.gateway.router.resolveProviderModel(a.id, 'two').candidates.length, 0);
+    assert(f.store.getProvider(a.id).apiKeys[0].cooldownUntil);
+  });
+  await check('A model cooldown applies only to the affected key, expires and ignores a replaced key’s delayed 429', async f => {
+    const a = f.provider('a', { keys: 2, models: [{ id: 'one' }, { id: 'two' }] });
+    const router = f.gateway.router;
+    const available = model => router.resolveProviderModel(a.id, model).candidates.map(c => c.key.id);
+    const candidate = router.resolveProviderModel(a.id, 'one').candidates[0];
+    const clock = Date.now; let now = clock();
+    try {
+      Date.now = () => now;
+      router.markModelRateLimit(candidate, 50); router.markModelRateLimit(candidate, 5);
+      now += 10; assert.deepEqual(available('one'), ['a-1']); assert.deepEqual(available('two'), ['a-0', 'a-1']);
+      now += 40; assert.deepEqual(available('one'), ['a-0', 'a-1']);
+    } finally { Date.now = clock; }
+    f.store.saveProvider({ id: a.id, apiKeys: [{ ...a.apiKeys[0], key: 'changed' }, a.apiKeys[1]] });
+    router.markModelRateLimit(candidate, 50000);
+    f.store.saveProvider({ id: a.id, apiKeys: a.apiKeys });
+    assert.deepEqual(available('one'), ['a-0', 'a-1']);
+  });
+  await check('A named model 429 allows same-key fallback to a sibling and keeps only the original model cooling', async f => {
+    const a = f.provider('a', { models: [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }], behavior: {
+      status: r => r.model === 'gpt-4o' ? 429 : 0, headers: { 'retry-after': '75' },
+      error: { code: 'rate_limit_exceeded', message: 'Rate limit reached for gpt-4o in organization org-fixture on tokens per min (TPM).' },
+    } });
+    await f.group(a.models.map(m => ({ providerId: a.id, model: m.id, weight: 1 })), { retries: 1 });
+    const reply = await f.request(); assert.equal(reply.status, 200); assert.equal(reply.headers.get('retry-after'), null);
+    assert.equal((await f.request()).status, 200);
+    assert.deepEqual(records.map(r => r.model), ['gpt-4o', 'gpt-4o-mini', 'gpt-4o-mini']);
+    assert.equal(f.store.getProvider(a.id).apiKeys[0].cooldownUntil, undefined);
+    assert.equal(f.gateway.router.resolveProviderModel(a.id, 'gpt-4o').candidates.length, 0);
+    const blocked = await f.request('gpt-4o');
+    assert.equal(blocked.status, 429); assert(+blocked.headers.get('retry-after') > 0); assert.equal(records.length, 3);
+    f.gateway.router.resetCooldowns(); behaviors.set('a', {});
+    assert.equal((await f.request('gpt-4o')).status, 200);
+  });
+  await check('Concurrent sibling success cannot clear a model cooldown, and replacing the key allows the model again', async f => {
+    let started, release;
+    const waiting = new Promise(resolve => { started = resolve; }), finished = new Promise(resolve => { release = resolve; });
+    const a = f.provider('a', { models: [{ id: 'slow' }, { id: 'limited' }], behavior: {
+      status: async r => { if (r.model === 'limited') return 429; started(); await finished; return 0; },
+      headers: { 'retry-after': '42' }, error: { message: 'Rate limit reached for limited.' },
+    } });
+    const slow = f.request('slow');
+    await waiting;
+    try {
+      const denied = await f.request('limited');
+      assert.equal(denied.status, 429); assert.equal(denied.headers.get('retry-after'), '42');
+    } finally { release(); }
+    assert.equal((await slow).status, 200);
+    assert.equal((await f.request('limited')).status, 429); assert.equal(records.length, 2);
+    assert.equal((await f.request('slow')).status, 200);
+    f.store.saveProvider({ id: a.id, apiKeys: [{ ...a.apiKeys[0], key: 'replacement-fixture' }] });
+    behaviors.set('a', {}); assert.equal((await f.request('limited')).status, 200);
+    assert.equal(records.at(-1).key, 'Bearer replacement-fixture');
   });
   await check('Transport failure before an accepted response can switch suppliers', async f => {
     const a = f.provider('a', { behavior: { reset: true } }), b = f.provider('b'); await f.group([a, b], { retries: 1 });

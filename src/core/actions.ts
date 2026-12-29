@@ -477,7 +477,9 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
         localClients: { ...localClients, ok: localClients.ok && !localWarnings.length, warnings: [...localClients.warnings, ...localWarnings] },
         codexCoexist,
         groups: store.listGroups(),
-        agents: store.listAgents(),
+        agents: deps.platform === 'web'
+          ? Object.fromEntries(Object.entries(store.listAgents()).map(([id, { lastRelay, officialSwitchBackup, ...entry }]) => [id, entry]))
+          : store.listAgents(),
         plugins: store.listPlugins(),
         middlewareStatus: getMiddlewareStatus(store),
         presets: catalogPresets(store, catalog),
@@ -811,7 +813,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
             if (catalogPlan) atomicWrite(catalogFile, catalogPlan.after, { existed: catalogPlan.existed, content: catalogPlan.before });
             return adapter.connect(context);
           },
-          states: result => CODEX_STATE_IDS.map(id => ({ id, connected: true, pendingReapply: false, providerId: provider.id, model: context.model,
+          states: result => CODEX_STATE_IDS.map(id => ({ id, connected: true, pendingReapply: false, lastRelay: undefined, providerId: provider.id, model: context.model,
             modelMap: context.modelMap, mode: context.mode, authMode, permissionMode: context.permissionMode, skipOnboarding: context.skipOnboarding,
             configPath: result.path, backupPath: result.backup })),
         });
@@ -872,7 +874,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
             opus: oldDesktop.modelMap?.opus || oldDesktop.model,
             haiku: oldDesktop.modelMap?.haiku || oldDesktop.model,
           } : undefined);
-          store.saveAgents(ids.map(id => ({ id, connected: true, pendingReapply: false, providerId: provider.id, model: context.model, modelMap, mode: context.mode, authMode, permissionMode: context.permissionMode, skipOnboarding: context.skipOnboarding, configPath: result.path, backupPath: result.backup })));
+          store.saveAgents(ids.map(id => ({ id, connected: true, pendingReapply: false, lastRelay: undefined, providerId: provider.id, model: context.model, modelMap, mode: context.mode, authMode, permissionMode: context.permissionMode, skipOnboarding: context.skipOnboarding, configPath: result.path, backupPath: result.backup })));
         } catch { return clientStateFailure(result.backup); }
         if (offlineReminder) result.message += ' ' + offlineReminder;
       }

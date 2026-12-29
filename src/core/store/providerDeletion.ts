@@ -106,11 +106,14 @@ export function planProviderDeletion(store: AuroraStore, provider: Provider, age
     throw new Error('跨模型压缩正在使用此供应商，请更换对应模型或关闭跨模型压缩后重试。');
   }
   const next = { ...agents }, detachedAgentIds: string[] = [];
-  for (const [id, state] of Object.entries(agents)) {
+  let clearedSelection = false;
+  for (const [id, record] of Object.entries(agents)) {
+    const state = record.lastRelay?.providerId === provider.id ? { ...record, lastRelay: undefined } : record;
+    if (state !== record) { next[id] = state; clearedSelection = true; }
     if (state.providerId !== provider.id) continue;
     const { providerId, model, modelMap, ...rest } = state;
     next[id] = { ...rest, connected: false, pendingReapply: false };
     detachedAgentIds.push(id);
   }
-  return { next, detachedAgentIds };
+  return { next, detachedAgentIds, clearedSelection };
 }

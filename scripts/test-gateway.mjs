@@ -288,10 +288,32 @@ try {
       ['expired', ['Sun, 06 Nov 1994 08:49:37 GMT', '30']], ['invalid', ['not-a-date', '30']],
       ['oversized', ['999999999999999999999', '3600']], ['distant', [new Date(Date.now() + 86_400_000).toUTCString(), '3600']],
     ]);
+    const violation = (...models) => ({ '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+      violations: models.map(model => ({ quotaDimensions: { model } })) });
+    const scopeCases = new Map([
+      ['org/fast:1', [true, { message: 'Rate limit reached for model \x60org/fast:1\x60 in organization org_01 on tokens per day.' }]],
+      ['gemini-3', [true, { status: 'RESOURCE_EXHAUSTED', details: [violation('models/gemini-3')] }]],
+      ['explicit-scope', [true, { scope: 'model', model: 'explicit-scope' }]],
+      ['scope-zero', [true, { code: 'model_rate_limit_exceeded' }, 429, 0]],
+      ['mismatch', [false, { message: 'Rate limit reached for mismatch-large in organization org_01' }]],
+      ['different-model', [false, { scope: 'model', model: 'not-the-requested-model' }]],
+      ['uncertain', [false, { model: 'uncertain', code: 'rate_limit_exceeded', message: 'Too many requests' }]],
+      ['mixed', [false, { details: [violation('mixed', undefined)] }]],
+      ['org', [false, { message: 'This request would exceed the rate limit for your organization (org).' }]],
+      ['account', [false, { scope: 'account', message: 'Rate limit reached for account.' }]],
+      ['billing', [false, { code: 'insufficient_quota', message: 'Rate limit reached for billing.' }]],
+      ['forbidden', [false, { scope: 'model' }, 403]],
+      ['unauthorized', [false, { scope: 'model' }, 401]],
+    ]);
     const limited = http.createServer(async (req, res) => {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const { model } = JSON.parse(Buffer.concat(chunks));
+      if (scopeCases.has(model)) {
+        const [, error, status = 429, delay = 37] = scopeCases.get(model);
+        res.writeHead(status, { 'retry-after': String(delay) });
+        return res.end(JSON.stringify({ error }));
+      }
       if (req.headers.authorization === 'Bearer backup') {
         if (model === 'failover') return res.end(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }));
         res.writeHead(model === 'second-limit' ? 429 : 503, { 'retry-after': '17' });
@@ -323,6 +345,21 @@ try {
           else assert.ok(until >= start + Number(expected) * 1000 && until <= end + Number(expected) * 1000);
           const available = gateway.router.resolveModel(requested).candidates.map(c => c.key.id);
           assert.deepEqual(available, model === 'zero' ? ['first'] : model === 'failover' || model === 'second-error' ? ['backup'] : []);
+        });
+        store.deleteProvider(fixture.id);
+      }
+      for (const [model, [local, , status = 429, delay = 37]] of scopeCases) {
+        const fixture = store.saveProvider({ name: 'scope-' + model, format: 'openai-chat', enabled: true,
+          baseUrl: 'http://127.0.0.1:' + limited.address().port + '/v1', models: [{ id: model }, { id: 'sibling' }],
+          apiKeys: [{ id: 'main', key: 'main', enabled: true, weight: 1 }] });
+        const reply = await post('/v1/chat/completions', chat(fixture.id + '/' + model));
+        await reply.text();
+        check('Rate limit scope and exact upstream model: ' + model, () => {
+          assert.equal(reply.status, status);
+          assert.equal(reply.headers.get('retry-after'), status === 429 ? String(delay) : null);
+          assert.equal(gateway.router.resolveModel(fixture.id + '/' + model).candidates.length, delay === 0 ? 1 : 0);
+          assert.equal(gateway.router.resolveProviderModel(fixture.id, 'sibling').candidates.length, local ? 1 : 0);
+          assert.equal(!!store.getProvider(fixture.id).apiKeys[0].cooldownUntil, !local);
         });
         store.deleteProvider(fixture.id);
       }

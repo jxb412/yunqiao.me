@@ -6,7 +6,7 @@ import { applyEdits, modify, parse as parseJsonc, parseTree, type ParseError } f
 import type { AuroraStore } from '../store/index.js';
 import type { AgentId, AgentState } from '../store/types.js';
 import { CODEX_STATE_IDS } from '../codex.js';
-import { CODEX_COEXIST_BASE_PATH } from '../gateway/coexist.js';
+import { CODEX_COEXIST_BASE_PATH, CODEX_OFFICIAL_MODEL_PREFIX } from '../gateway/coexist.js';
 import { CLAUDE_DESKTOP_PROFILE } from '../claudeDesktopPaths.js';
 import { sameConfigPath } from '../clientPaths.js';
 import { detectReset, getAdapter } from './adapters.js';
@@ -35,14 +35,14 @@ function localEndpoint(value: unknown, pathname: string): boolean {
 }
 
 /** Proof for clients whose settings have no provider namespace. A stale state by itself is insufficient. */
-function managedEndpoint(ctx: Context, protocol: string, base: unknown, token: unknown, model: unknown): boolean {
-  if (typeof base !== 'string' || typeof model !== 'string' || typeof token !== 'string') return false;
+function managedEndpoint(ctx: Context, protocol: string, base: unknown, token: unknown, model: unknown, matchedRole = false): boolean {
+  if (typeof base !== 'string' || typeof token !== 'string') return false;
   const { store, state } = ctx;
-  const gateway = localEndpoint(base, protocol === 'openai-chat' ? '/v1' : '');
-  if (gateway && token && token === store.settings.read().gatewayToken && model.includes('/')) return true;
+  const gateway = localEndpoint(base, protocol === 'openai-chat' || protocol === 'openai-responses' ? '/v1' : '');
+  if (gateway && token && token === store.settings.read().gatewayToken && (matchedRole || (typeof model === 'string' && model.includes('/')))) return true;
   if (!state?.providerId || !state.model) return false;
   if (state.mode === 'direct') {
-    if (model !== state.model) return false;
+    if (model !== state.model && !matchedRole) return false;
     if (ctx.unchanged) return true;
     const provider = store.getProvider(state.providerId);
     return !!provider && provider.apiKeys.some(slot => slot.key === token)
@@ -64,8 +64,16 @@ function codex(file: File, ctx: Context): PlannedFile[] {
   const coexist = layers.some(({ data }) => localEndpoint(data.openai_base_url, CODEX_COEXIST_BASE_PATH));
   const activeProvider = layers.at(-1)!.data.model_provider ?? original.model_provider ?? 'openai';
   if (activeProvider !== 'openai' && activeProvider !== 'yunqiao') unsupported('Codex 当前供应商');
-  const routed = (model: unknown) => typeof model === 'string' && ctx.state?.mode !== 'direct'
-    && !!ctx.state?.providerId && model.startsWith(ctx.state.providerId + '/');
+  const transport = original.model_providers?.yunqiao;
+  const routed = (model: unknown) => {
+    if (typeof model !== 'string') return false;
+    if ((coexist || ctx.state?.authMode === 'coexist') && model.includes('/')) {
+      if (model.startsWith(CODEX_OFFICIAL_MODEL_PREFIX) || ctx.store.getProvider(model.split('/')[0])) return true;
+    }
+    if (ctx.state?.mode === 'direct') return model === ctx.state.model && transport?.name === '云桥 AI'
+      && managedEndpoint(ctx, 'openai-responses', transport.base_url, transport.experimental_bearer_token, model);
+    return !!ctx.state?.providerId && model.startsWith(ctx.state.providerId + '/');
+  };
   const managedCatalog = (file: unknown) => typeof file === 'string' && (isGatewayCatalogPath(file, ctx.store.dir)
     || sameConfigPath(file, path.join(ctx.store.dir, 'codex-model-catalog.json')));
   for (const { data } of layers) {
@@ -81,8 +89,10 @@ function codex(file: File, ctx: Context): PlannedFile[] {
   for (const { section, data } of layers) {
     const remove: Record<string, null> = {};
     const provider = data.model_provider ?? original.model_provider;
-    if (data.model_provider === 'yunqiao' || (coexist && data.model_provider === 'openai')) remove.model_provider = null;
-    if (data.model !== undefined && (provider === 'yunqiao' || routed(data.model) || (coexist && (!provider || provider === 'openai')))) remove.model = null;
+    // A newly selected native profile may share the root coexist endpoint but have its own model.
+    const routedModel = provider === 'yunqiao' || routed(data.model);
+    if (data.model_provider === 'yunqiao' || (coexist && data.model_provider === 'openai' && routedModel)) remove.model_provider = null;
+    if (data.model !== undefined && routedModel) remove.model = null;
     if (localEndpoint(data.openai_base_url, CODEX_COEXIST_BASE_PATH)) remove.openai_base_url = null;
     if (managedCatalog(data.model_catalog_json)) remove.model_catalog_json = null;
     if (Object.keys(remove).length) after = patchToml(after, section, remove);
@@ -104,18 +114,27 @@ function claudeCode(file: File, ctx: Context): PlannedFile[] {
     throw new SwitchIssue('Claude Code 配置了其他登录策略、密钥助手或云平台认证，请先在客户端核对。');
   }
   if (env.ANTHROPIC_API_KEY) unsupported('Claude Code 环境中的 API 密钥');
-  if (!env.ANTHROPIC_BASE_URL && !env.ANTHROPIC_AUTH_TOKEN) return [];
-  if (!managedEndpoint(ctx, 'anthropic', env.ANTHROPIC_BASE_URL, env.ANTHROPIC_AUTH_TOKEN, env.ANTHROPIC_MODEL)) unsupported('Claude Code 接口');
-  const gatewayPrefix = localEndpoint(env.ANTHROPIC_BASE_URL, '') && env.ANTHROPIC_AUTH_TOKEN === ctx.store.settings.read().gatewayToken
-    ? env.ANTHROPIC_MODEL.split('/')[0] + '/' : undefined;
-  for (const role of ['OPUS', 'SONNET', 'HAIKU']) {
-    const k = 'ANTHROPIC_DEFAULT_' + role + '_MODEL';
-    const model = ctx.state?.modelMap?.[role.toLowerCase()];
-    const expected = model && (ctx.state?.mode === 'direct' ? model : ctx.state?.providerId + '/' + model);
-    if (env[k] === env.ANTHROPIC_MODEL || env[k] === expected || ctx.unchanged ||
-      (gatewayPrefix && typeof env[k] === 'string' && env[k].startsWith(gatewayPrefix))) delete env[k];
+  const { state } = ctx;
+  const hasEndpoint = !!(env.ANTHROPIC_BASE_URL || env.ANTHROPIC_AUTH_TOKEN);
+  const models = ['', 'opus', 'sonnet', 'haiku'].map(role => {
+    const key = role ? 'ANTHROPIC_DEFAULT_' + role.toUpperCase() + '_MODEL' : 'ANTHROPIC_MODEL';
+    const model = state?.modelMap?.[role] || state?.model;
+    const expected = state?.mode === 'direct' ? model : state?.providerId && model && state.providerId + '/' + model;
+    return { key, matches: !!expected && env[key] === expected };
+  });
+  // A user may have changed the primary selection or already removed both endpoint fields.
+  // Without an endpoint a bare primary model alone is not proof of a direct connection.
+  const matchedRole = models.slice(1).some(m => m.matches);
+  if (!hasEndpoint && !matchedRole && (state?.mode === 'direct' || !models[0].matches)) return [];
+  if (hasEndpoint && !managedEndpoint(ctx, 'anthropic', env.ANTHROPIC_BASE_URL, env.ANTHROPIC_AUTH_TOKEN,
+    env.ANTHROPIC_MODEL, matchedRole)) unsupported('Claude Code 接口');
+  const gateway = localEndpoint(env.ANTHROPIC_BASE_URL, '') && env.ANTHROPIC_AUTH_TOKEN === ctx.store.settings.read().gatewayToken;
+  const prefix = gateway && (state?.providerId || (typeof env.ANTHROPIC_MODEL === 'string' && env.ANTHROPIC_MODEL.split('/')[0]));
+  for (const { key, matches } of models) {
+    if (matches || ctx.unchanged || (prefix && typeof env[key] === 'string' && env[key].startsWith(prefix + '/'))) delete env[key];
   }
-  for (const key of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL']) delete env[key];
+  delete env.ANTHROPIC_BASE_URL;
+  delete env.ANTHROPIC_AUTH_TOKEN;
   if (!Object.keys(env).length) delete settings.env;
   return [plannedJson(file, settings)];
 }
@@ -248,9 +267,17 @@ export function officialSwitch(store: AuroraStore, payload: unknown): OfficialSw
     const backup = files.length ? applyPlan(canonical, changes) : undefined;
     detectReset();
     try {
-      if (states.length) store.saveAgentsIfUnchanged(ids.map(id => ({
+      // Only remember a previously applied choice. Never replay an imported record,
+      // saved secrets, onboarding or elevated execution settings on a later switch.
+      const lastRelay = backup && state?.connected && !state.pendingReapply && state.providerId && state.model
+        && state.providerId !== 'official' && store.getProvider(state.providerId)
+        ? { providerId: state.providerId, model: state.model, mode: state.mode ?? 'gateway', authMode: state.authMode ?? 'api',
+            ...(canonical === 'claude-code' && state.modelMap ? { modelMap: state.modelMap } : {}) }
+        : undefined;
+      if (states.length || backup) store.saveAgentsIfUnchanged(ids.map(id => ({
         id, connected: false, pendingReapply: false, providerId: undefined, model: undefined, modelMap: undefined,
         mode: undefined, authMode: undefined, skipOnboarding: undefined, permissionMode: undefined, backupPath: undefined,
+        lastRelay, officialSwitchBackup: backup,
       })), snapshot);
     } catch {
       return { ok: false, configApplied: !!backup, backup, files, message: (backup ? '客户端配置已保存，' : '') + '云桥连接记录未更新，请重新检查后重试。' };

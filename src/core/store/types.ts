@@ -133,6 +133,10 @@ export interface AgentState {
   configPath?: string;
   /** 接入前备份路径 */
   backupPath?: string;
+  /** Last reviewed relay selection, never an active binding or a copy of its credentials. */
+  lastRelay?: { providerId: string; model: string; modelMap?: Record<string, string>; mode: 'gateway' | 'direct'; authMode: 'api' | 'coexist' };
+  /** Receipt only. Never use this as the baseline for a fresh connection. */
+  officialSwitchBackup?: string;
   /** Settings were imported; retain this machine's undo information until the client is reapplied. */
   pendingReapply?: boolean;
   lastSyncAt?: string;

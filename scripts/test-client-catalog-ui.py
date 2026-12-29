@@ -329,6 +329,35 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
             assert cloud.locator('.cloud-item .ellipsis').all_text_contents()[0:6:2] == ['OpenAI', 'Anthropic Claude', 'Google Gemini']
             checks.append('Cloud-import chooser presents the same international-first order without changing imported data')
 
+            reset()
+            page.evaluate("""()=>{
+              const s=window.state;
+              s.providers=['other','relay'].map(id=>({id,name:id,enabled:true,format:'anthropic',baseUrl:'https://fixture.invalid',models:[{id:'first'},{id:'main'},{id:'small'}],apiKeys:[]}));
+              s.agentCatalog=[{id:'claude-code',name:'Claude Code',vendor:'Anthropic',description:'fixture',support:'automatic',protocol:'anthropic',category:'cli'}];
+              s.agents={'claude-code':{id:'claude-code',connected:false,lastRelay:{providerId:'relay',model:'main',modelMap:{haiku:'small'},mode:'direct',authMode:'api'}}};
+              window.renderPage()
+            }""")
+            shortcut = page.get_by_role('button', name='切回上次中转')
+            shortcut.click()
+            dialog = page.get_by_role('dialog',name='配置 Claude Code')
+            expect(dialog.get_by_label('选择模型',exact=True)).to_have_value('main')
+            expect(dialog.get_by_label('接入方式',exact=True)).to_have_value('direct')
+            expect(dialog.get_by_label('客户端执行权限',exact=True)).to_have_value('preserve')
+            dialog.get_by_text('分别设置 Opus',exact=False).click()
+            expect(dialog.get_by_label('haiku 模型',exact=True)).to_have_value('small')
+            dialog.get_by_label('opus 模型',exact=True).select_option('first')
+            assert not page.evaluate("window.calls.some(c=>c.action==='agent.connect'||c.action==='agent.preview')")
+            dialog.get_by_role('button',name='预览配置 →',exact=True).click()
+            expect(dialog.get_by_role('button',name='保存配置',exact=True)).to_be_enabled()
+            selected=page.evaluate("window.calls.find(c=>c.action==='agent.preview').payload")
+            assert selected['modelMap']=={'opus':'first','haiku':'small'} and selected['providerId']=='relay' and not selected['skipOnboarding']
+            assert not page.evaluate("window.calls.some(c=>c.action==='agent.connect')")
+            dialog.get_by_role('button',name='取消',exact=True).click()
+            page.evaluate("window.state.providers[1].enabled=false;window.renderPage()")
+            expect(shortcut).to_have_count(0)
+            page.evaluate("window.state.providers[1].enabled=true;window.state.providers[1].models=[];window.renderPage()")
+            expect(shortcut).to_have_count(0)
+            checks.append('Relay shortcut keeps the last provider, mode and editable Claude roles, requires review, and hides missing or inactive choices')
             assert not errors, errors
             checks.append('No renderer exceptions or real client/configuration/network actions occurred')
             browser.close()

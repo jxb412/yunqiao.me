@@ -26,12 +26,22 @@ const BRANDS: Record<string, { mark: string; color: string; bg: string }> = {
 const ORDER = ['claude-code', 'claude-desktop', 'codex-cli', 'chatgpt-desktop', 'workbuddy', 'deepseek', 'gemini-cli'];
 const FILTERS = [['all', '全部客户端'], ['desktop', '桌面应用'], ['cli', '命令行工具'], ['service', 'API / 服务'], ['connected', '已接入']];
 const NEW_PROVIDER: Partial<Provider> = { name: '', baseUrl: '', format: 'openai-chat', models: [] };
+const claudeRoles = ['opus', 'sonnet', 'haiku'] as const;
+function reusableRelay(state: PageProps['state'], id: string) {
+  const agent = state.agents[id], choice = agent?.lastRelay;
+  if (!window.aurora || !choice || agent.connected || agent.pendingReapply) return;
+  const provider = state.providers.find(p => p.id === choice.providerId && p.enabled);
+  if (!provider || !provider.models.some(m => m.id === choice.model)) return;
+  if (choice.authMode === 'coexist' && (!state.codexCoexist?.identity.available || !state.codexCoexist.models.some(m => m.official))) return;
+  return { choice, provider };
+}
 export function ClientMark({ id, name }: { id: string; name: string }) { const b = BRANDS[id] || { mark: name.charAt(0), color: '#586781', bg: '#eff2f7' }; return <span className="client-mark" style={{ color: b.color, background: b.bg }}>{b.mark}</span>; }
 
 export default function Agents({ state, reload, go }: PageProps) {
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<AgentCatalogItem | null>(null);
+  const [reuse, setReuse] = useState(false);
   const [signIn, setSignIn] = useState('');
   const [restoring, setRestoring] = useState<AgentCatalogItem | null>(null);
   const [restoreFailure, setRestoreFailure] = useState<any>(null);
@@ -65,6 +75,7 @@ export default function Agents({ state, reload, go }: PageProps) {
     <div className="filter-bar"><div className="segments">{FILTERS.map(([id, name]) => <button className={filter === id ? 'selected' : ''} key={id} onClick={() => setFilter(id)}>{name}</button>)}</div><div className="search-input"><Ico name="search" size={15} /><input aria-label="搜索客户端" value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索客户端…" /></div></div>
     <div className="client-grid">{clients.map(a => {
       const st = state.agents[a.id]; const found = state.detected[a.id];
+      const relay = reusableRelay(state, a.id);
       return <article className={`client-card ${st?.connected ? 'is-connected' : ''}`} key={a.id}>
         <div className="client-card-top"><ClientMark id={a.id} name={a.name} /><span className={`client-state ${st?.connected ? 'connected' : ''}`}><span className={`dot ${st?.connected ? 'on' : 'off'}`} />{st?.connected ? '已接入' : found?.installed ? '已检测到' : found?.configured ? '发现本地配置' : found?.detecting ? '正在检测' : a.category === 'service' ? 'API 服务' : '待配置'}</span></div>
         <h3>{a.name}</h3>{found?.productName && <small className="hint">识别为 {found.productName}{found.version ? ` · ${found.version}` : ''}</small>}<div className="client-vendor">{a.vendor}<span>·</span>{a.category === 'desktop' ? '桌面应用' : a.category === 'cli' ? '命令行工具' : 'API / 服务'}</div>
@@ -72,18 +83,22 @@ export default function Agents({ state, reload, go }: PageProps) {
         <div className="tag-list"><span className={`chip ${a.support === 'automatic' ? 'accent' : ''}`}>{a.support === 'automatic' ? '自动配置' : a.support === 'unsupported' ? '官方账号登录' : '手动接入'}</span>{st?.connected && <span className="chip ok ellipsis" title={st.model}>{st.model}</span>}{a.protocol && a.support !== 'unsupported' && <span className="chip">{PROTOCOL_TEXT[a.protocol] || a.protocol}</span>}</div>
         <div className="client-card-actions"><button className="text-button" onClick={() => a.docsUrl ? call('app.openExternal', { url: a.docsUrl }) : setSelected(a)}>接入说明 <span>↗</span></button><div className="grow" />{st?.connected && <Btn variant="ghost" size="sm" onClick={() => { setRestoreFailure(null); setRestoring(a); }}>恢复</Btn>}<Btn variant={a.support === 'unsupported' ? 'default' : 'primary'} size="sm" onClick={() => setSelected(a)}>{a.support === 'unsupported' ? '查看说明' : st?.connected ? '更换配置' : '开始配置'} <span>→</span></Btn></div>
         {window.aurora && officialKind(a.id) && <button className="official-shortcut" onClick={() => setSignIn(a.id)}><Ico name="user" size={14} />{st?.connected || st?.pendingReapply ? '切回官方账号' : '官方账号登录'}<span className="grow" />→</button>}
+        {relay && <button className="official-shortcut" onClick={() => { setReuse(true); setSelected(a); }}>
+          <Ico name="route" size={14} />切回上次中转<span className="grow ellipsis" title={relay.choice.model}>{relay.provider.name}</span>→
+        </button>}
         <div className="client-tools"><ClientRestart agent={a} /><ClientDiagnostics agent={a} />{st?.connected && <ClientPermissions agent={a} onRestored={reload} />}</div>
       </article>;
     })}</div>
     {!clients.length && <Empty icon="⌕" title="没有匹配的客户端" hint="调整筛选条件，或搜索 Claude、Codex、WorkBuddy。" />}
     <div className="page-footnote"><Ico name="cloud" size={15} /><span>还没有模型服务？从厂商目录发现国内外供应商。</span><button className="text-button" onClick={() => go('catalog')}>浏览厂商目录 →</button></div>
-    {selected && <ConnectWizard agent={state.agentCatalog.find(agent => agent.id === selected.id) || selected} state={state} reload={reload} onClose={() => setSelected(null)} />}
+    {selected && <ConnectWizard agent={state.agentCatalog.find(agent => agent.id === selected.id) || selected} state={state} reload={reload}
+      reuse={reuse} onClose={() => { setSelected(null); setReuse(false); }} />}
     {signIn && <OfficialAccountDialog kind={officialKind(signIn)!} agentId={signIn} state={state} reload={reload} onClose={() => setSignIn('')} />}
     {restoring && <Modal title={`恢复 ${restoring.name} 的原配置`} sub="恢复接入前保存的配置备份。此操作会退出云桥的网关配置。" onClose={() => { if (!busy) setRestoring(null); }} foot={<><Btn disabled={busy} onClick={() => setRestoring(null)}>取消</Btn><Btn variant="primary" disabled={busy} onClick={async () => { setBusy(true); setRestoreFailure(null); try { const r = await call('agent.disconnect', { agentId: restoring.id }); if (!r.ok) { if (r.configApplied === true) setRestoreFailure(r); throw new Error(r.message); } await reload(); setRestoring(null); toast.push(r.message || '原配置已恢复，重启客户端后生效', 'ok'); } catch (e: any) { toast.push(e.message, 'bad'); } finally { setBusy(false); } }}>{busy ? '正在恢复配置…' : '恢复原配置'}</Btn></>}><div className="notice">{['codex-cli', 'chatgpt-desktop', 'codex-desktop'].includes(restoring.id) ? '先恢复原配置，再尝试整理对应历史。客户端运行中或历史处理暂未完成，都不影响配置恢复；保存工作并重启客户端后生效。' : '恢复后，请重启对应客户端。你的历史会话不受此操作影响。'}</div>{restoreFailure?.configApplied === true && <div className="notice warning" role="alert"><b>{restoreFailure.partialConfig ? '原配置只完成了部分恢复。' : restoreFailure.pendingReapply ? '原配置已恢复，但云桥连接记录未保存。' : '客户端配置已有更改，操作未完成。'}</b>{restoreFailure.partialConfig ? '已恢复的文件保持原样，没有自动改回当前网关配置。请退出客户端，核对以下路径，并按备份清单手动完成或调整恢复。' : restoreFailure.pendingReapply ? '已完成的配置恢复保持原样，不会自动改回网关设置。请退出客户端，检查实际配置，再按备份清单手动处理连接状态。' : '配置不会自动撤回。请退出客户端，按备份清单手动检查。'}{Array.isArray(restoreFailure.appliedFiles) && restoreFailure.appliedFiles.map((file: string, index: number) => <p className="mono muted" key={`${file}-${index}`}>{file}</p>)}{typeof restoreFailure.failedFile === 'string' && <p>发生问题的路径 <span className="mono muted">{restoreFailure.failedFile}</span></p>}{typeof restoreFailure.backup === 'string' && <p className="mono muted">备份清单 {restoreFailure.backup}</p>}</div>}</Modal>}
   </>;
 }
 
-function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogItem; state: PageProps['state']; reload: PageProps['reload']; onClose: () => void }) {
+function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentCatalogItem; state: PageProps['state']; reload: PageProps['reload']; onClose: () => void; reuse: boolean }) {
   const [signIn, setSignIn] = useState(false);
   const previous = state.agents[agent.id];
   const codingDesktop = ['chatgpt-desktop', 'codex-desktop'].includes(agent.id);
@@ -92,14 +107,17 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
   const officialModels = (state.codexCoexist?.models || []).filter(m => m.official).map(m => ({ id: m.upstreamModel, displayName: m.displayName, contextWindow: m.contextWindow }));
   const officialProvider: Provider | undefined = officialAvailable ? { id: 'official', name: 'ChatGPT 官方账号', format: 'openai-responses', baseUrl: 'https://chatgpt.com/backend-api/codex', apiKeys: [], models: officialModels, enabled: officialModels.length > 0, priority: 0, createdAt: '', updatedAt: '' } : undefined;
   const choices = [...(officialProvider ? [officialProvider] : []), ...state.providers];
-  const [step, setStep] = useState(0);
-  const [providerId, setProviderId] = useState(previous?.providerId || choices.find(p => p.enabled)?.id || '');
-  const [authMode, setAuthMode] = useState<'api' | 'coexist'>(previous?.authMode || (previous?.mode !== 'direct' && officialAvailable && officialModels.length > 0 ? 'coexist' : 'api'));
-  const [mode, setMode] = useState<'gateway' | 'direct'>(previous?.mode === 'direct' ? 'direct' : 'gateway');
+  const [resume] = useState(() => reuse ? reusableRelay(state, agent.id)?.choice : undefined);
+  const initial = resume || previous;
+  const [step, setStep] = useState(resume ? 1 : 0);
+  const [providerId, setProviderId] = useState(initial?.providerId || choices.find(p => p.enabled)?.id || '');
+  const [authMode, setAuthMode] = useState<'api' | 'coexist'>(initial?.authMode || (initial?.mode !== 'direct' && officialAvailable && officialModels.length > 0 ? 'coexist' : 'api'));
+  const [mode, setMode] = useState<'gateway' | 'direct'>(initial?.mode === 'direct' ? 'direct' : 'gateway');
   const previouslyManaged = !!(previous?.connected || previous?.pendingReapply);
   const [permissionMode, setPermissionMode] = useState<'preserve' | 'full-access'>(previouslyManaged ? previous?.permissionMode || 'preserve' : 'preserve');
   const [skipOnboarding, setSkipOnboarding] = useState(previouslyManaged && previous?.skipOnboarding === true);
-  const [model, setModel] = useState(previous?.model || '');
+  const [model, setModel] = useState(initial?.model || '');
+  const [roleModels, setRoleModels] = useState<Record<string, string>>(initial?.modelMap || {});
   const [manualModel, setManualModel] = useState(false);
   const [creating, setCreating] = useState(!!window.aurora && !choices.some(p => p.enabled));
   const presets = state.presets;
@@ -131,7 +149,8 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
   const availableModels = desktopClaude ? providerModels.filter(m => isClaudeDesktopModel(m.id)) : providerModels;
   const excludedModels = providerModels.length - availableModels.length;
   const catalogSelection = availableModels.some(m => m.id === model) ? model : '';
-  const chosenModel = manualModel ? model.trim() : catalogSelection || availableModels[0]?.id || '';
+  const returning = resume && resume.providerId === providerId;
+  const chosenModel = manualModel ? model.trim() : catalogSelection || (returning && model ? '' : availableModels[0]?.id || '');
   const modelIssue = desktopClaude && chosenModel && !isClaudeDesktopModel(chosenModel) ? 'Claude Desktop 需要包含 Claude 型号的模型 ID 或供应商路由。' : '';
   const selectedModel = provider?.models.find(m => m.id === chosenModel);
   const selectedContextWindow = selectedModel || providerId === 'official' ? selectedModel?.contextWindow
@@ -154,7 +173,11 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
   const desktopModelHint = 'Claude Desktop 的模型菜单会显示兼容的 Claude 型号，所选默认模型排在首位。'
     + (excludedModels ? ` 供应商目录中另有 ${excludedModels} 项未识别为 Claude 型号。` : '');
   const canSetPermissions = codex || agent.id === 'claude-code';
-  const payload = { agentId: agent.id, providerId, model: chosenModel, mode: connectionMode, authMode: selectedAuthMode, permissionMode: canSetPermissions ? permissionMode : 'preserve', skipOnboarding: agent.id === 'claude-code' && skipOnboarding };
+  const modelMap = agent.id === 'claude-code'
+    ? Object.fromEntries(claudeRoles.filter(role => roleModels[role]).map(role => [role, roleModels[role]])) : {};
+  const missingRole = Object.entries(modelMap).find(([, id]) => !providerModels.some(m => m.id === id));
+  const payload = { agentId: agent.id, providerId, model: chosenModel, mode: connectionMode, authMode: selectedAuthMode, permissionMode: canSetPermissions ? permissionMode : 'preserve', skipOnboarding: agent.id === 'claude-code' && skipOnboarding,
+    ...(Object.keys(modelMap).length ? { modelMap } : {}) };
   const testRevision = JSON.stringify([provider?.name, provider?.enabled, provider?.baseUrl, provider?.format, provider?.proxy, provider?.headers, provider?.apiKeys, state.settings.proxy, state.gatewayUrl, state.settings.gatewayHost, state.settings.gatewayPort, state.settings.gatewayToken]);
   const previewScope = JSON.stringify([payload, testRevision]);
   const preview = review?.scope === previewScope ? review : null;
@@ -190,10 +213,12 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
     }
     await reload();
     setDraft(NEW_PROVIDER); setKey(''); setModelIds('');
-    setProviderId(saved.id); setModel(saved.models[0]?.id || discovered?.models?.[0]?.id || ''); setManualModel(false); clearSelectionFeedback(); setCreating(false); setStep(1);
+    setProviderId(saved.id); setModel(saved.models[0]?.id || discovered?.models?.[0]?.id || ''); setRoleModels({}); setManualModel(false); clearSelectionFeedback(); setCreating(false); setStep(1);
     if (discovered?.ok === false) setError(`供应商已保存，模型列表暂未同步：${discovered.message || '请稍后重试'}。可继续选择已有模型或手动输入模型 ID。`);
   }
   async function ensureSelectedModel() {
+    if (!provider?.enabled) throw new Error('供应商已删除或停用，请返回上一步重新选择。');
+    if (missingRole) throw new Error(missingRole[0] + ' 对应的模型已不在供应商目录中，请重新选择或改为跟随默认模型。');
     if (modelIssue) throw new Error(modelIssue);
     if (manualModel && providerId !== 'official' && provider && !provider.models.some(m => m.id === chosenModel)) {
       if (!window.aurora) throw new Error('请在电脑端先保存此模型 ID');
@@ -295,9 +320,14 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
           <Field label="API 地址"><input aria-label="API 地址" className="input mono" value={draft.baseUrl || ''} onChange={e => setDraft({ ...draft, baseUrl: e.target.value })} placeholder="填写供应商提供的 API 地址" /></Field>
           <Field label="API Key" hint="密钥只保存在本机；无需认证的本地服务可以留空。"><input aria-label="API Key" className="input mono" type="password" autoComplete="off" value={key} onChange={e => setKey(e.target.value)} placeholder="输入你的 API Key" /></Field>
           <Field label="模型 ID" hint="保存后会尝试同步模型，并保留这里填写的模型。手动填写时每行一个，或用逗号分隔。"><textarea aria-label="模型 ID" className="textarea mono" rows={3} value={modelIds} onChange={e => setModelIds(e.target.value)} placeholder="留空自动读取，或填写实际模型 ID" /></Field>
-        </div> : <div className="provider-choices">{choices.map(p => <button className={`provider-choice ${providerId === p.id ? 'selected' : ''}`} key={p.id} disabled={!p.enabled} onClick={() => { setProviderId(p.id); setModel(p.models[0]?.id || ''); setManualModel(false); if (p.id === 'official') { setAuthMode('coexist'); setMode('gateway'); } clearSelectionFeedback(); }}><span className="vendor-avatar" style={{ color: p.color || 'var(--accent)' }}>{p.name.slice(0, 1)}</span><div><b>{p.name}</b><small>{p.id === 'official' ? '使用官方登录 · ' : ''}{p.models.length} 个模型 · {PROTOCOL_TEXT[p.format]}{!p.enabled ? p.id === 'official' ? ' · 请先在官方客户端加载模型' : ' · 已停用' : ''}</small></div><span className="choice-radio">{providerId === p.id ? '●' : '○'}</span></button>)}</div>}
+        </div> : <div className="provider-choices">{choices.map(p => <button className={`provider-choice ${providerId === p.id ? 'selected' : ''}`} key={p.id} disabled={!p.enabled} onClick={() => { if (p.id !== providerId) setRoleModels({}); setProviderId(p.id); setModel(p.models[0]?.id || ''); setManualModel(false); if (p.id === 'official') { setAuthMode('coexist'); setMode('gateway'); } clearSelectionFeedback(); }}><span className="vendor-avatar" style={{ color: p.color || 'var(--accent)' }}>{p.name.slice(0, 1)}</span><div><b>{p.name}</b><small>{p.id === 'official' ? '使用官方登录 · ' : ''}{p.models.length} 个模型 · {PROTOCOL_TEXT[p.format]}{!p.enabled ? p.id === 'official' ? ' · 请先在官方客户端加载模型' : ' · 已停用' : ''}</small></div><span className="choice-radio">{providerId === p.id ? '●' : '○'}</span></button>)}</div>}
       </>}
       {step === 1 && <>
+        {returning && <div className="notice"><div><b>上次中转 · {provider?.name}</b>
+          <p>已带入上次选择，请核对模型和接入方式。预览并保存后才会切换，使用供应商当前的密钥。</p>
+          {resume.mode !== connectionMode && <p role="alert">上次使用直连，当前条件只允许通过网关连接。{directIssue}</p>}
+          {!chosenModel && !manualModel && <p role="alert">上次模型已不在列表中，请重新选择。</p>}
+        </div></div>}
         {codingDesktop && <DesktopSetupRecovery agent={agent} detected={detected} platform={state.platform} busy={busy} operation={recoveryOperation} canPreview={!!chosenModel} onDetect={() => { void run(() => recoverDesktop('detect')); }} onSelect={() => { void run(() => recoverDesktop('select')); }} />}
         <div className="review-summary"><b>{provider?.name}</b><span className="chip">{PROTOCOL_TEXT[provider?.format || '']}</span><span className="grow" /><Btn size="sm" disabled={busy || providerId === 'official'} onClick={() => run(async () => { const r = await call('provider.models', { providerId }); if (!r.ok) throw new Error(r.message); await reload(); toast.push(`模型已同步，新增 ${r.added || 0} 个`, 'ok'); })}><Ico name="refresh" size={12} />同步模型</Btn></div>
         <Field label={agent.id === 'claude-desktop' ? '选择默认模型' : '选择模型'} hint={agent.id === 'claude-desktop' ? desktopModelHint : undefined}><select aria-label="选择模型" className="select" disabled={manualModel} value={chosenModel} onChange={e => { setModel(e.target.value); clearSelectionFeedback(); }}><option value="" disabled>请选择模型</option>{availableModels.map(m => <option key={m.id} value={m.id}>{m.displayName || m.id}{agent.id === 'claude-desktop' && m.displayName && m.displayName !== m.id ? ` (${m.id})` : ''}{m.contextWindow ? ` · ${fmtCtx(m.contextWindow)} 上下文` : ''}</option>)}</select></Field>
@@ -313,6 +343,18 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
         {canSetPermissions && <Field label="客户端执行权限" hint={permissionMode === 'full-access' ? '开启后可执行命令并修改沙箱外的文件，不再逐项请求批准。仅对信任的工作内容使用；预览后应用。' : '保留客户端现有的审批与文件访问设置；不会关闭此前开启的高级权限。'}><select className="select" aria-label="客户端执行权限" value={permissionMode} onChange={e => { setPermissionMode(e.target.value as 'preserve' | 'full-access'); clearSelectionFeedback(); }}><option value="preserve">保留现有权限（推荐）</option><option value="full-access">高级权限 · 免逐次批准</option></select></Field>}
         {canSetPermissions && previous?.connected && <ClientPermissions agent={agent} onActiveChange={setClientActionActive} onRestored={async () => { setPermissionMode('preserve'); setPreview(null); await reload(); }} />}
         {selectedAuthMode === 'api' && (codex || agent.id === 'claude-code') && <p className="hint">使用有效 API Key 接入，无需登录官方账号；上游服务仍需有效密钥和可用额度。</p>}
+        {agent.id === 'claude-code' && <details open={!!missingRole || undefined}>
+          <summary>分别设置 Opus、Sonnet 和 Haiku 模型{Object.keys(modelMap).length ? '（已自定义）' : ''}</summary>
+          <p className="hint">默认跟随上方选择的模型。可为每个角色指定当前供应商的其他模型。</p>
+          {claudeRoles.map(role => <Field key={role} label={role}>
+            <select className="select" aria-label={role + ' 模型'} value={roleModels[role] || ''}
+              onChange={event => { setRoleModels({ ...roleModels, [role]: event.target.value }); clearSelectionFeedback(); }}>
+              <option value="">跟随默认模型</option>
+              {roleModels[role] && !providerModels.some(m => m.id === roleModels[role]) && <option disabled value={roleModels[role]}>{roleModels[role]}（请重新选择）</option>}
+              {providerModels.map(m => <option key={m.id} value={m.id}>{m.id}</option>)}
+            </select>
+          </Field>)}
+        </details>}
         {agent.id === 'claude-code' && <div><label className="checkbox-label"><input type="checkbox" checked={skipOnboarding} onChange={e => { setSkipOnboarding(e.target.checked); clearSelectionFeedback(); }} />跳过首次登录引导（API 接入）</label><p className="hint">适用于首次启动仍进入登录引导的 Claude Code 版本；应用时备份引导设置。受组织管理的登录要求以客户端策略为准。</p></div>}
       </>}
       {step === 2 && preview && <>

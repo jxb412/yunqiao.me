@@ -212,6 +212,8 @@ export interface AgentCatalogItem {
 
 export interface AgentState {
   id: string;
+  lastRelay?: import('../../../src/core/store/types').AgentState['lastRelay'];
+  officialSwitchBackup?: string;
   permissionMode?: 'preserve' | 'full-access';
   skipOnboarding?: boolean;
   authMode?: 'api' | 'coexist';

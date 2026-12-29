@@ -152,6 +152,24 @@ function codexExpiry(value: string): number | undefined {
   return undefined;
 }
 
+/** Only an access credential can be present or expired. ID/refresh records alone never prove access. */
+function credentialHint(token: unknown, metadata: Record<string, unknown>, codex = false): Pick<LocalAccount, 'credentialStatus' | 'expiresAt'> {
+  if (typeof token !== 'string' || !token.trim() || /[\r\n]/.test(token)) return { credentialStatus: 'record-only' };
+  const expiry = (codex ? codexExpiry(token) : undefined) ?? metadataExpiry(metadata);
+  return { credentialStatus: expiry !== undefined && expiry <= Date.now() ? 'expired' : 'present',
+    ...(expiry !== undefined ? { expiresAt: new Date(expiry).toISOString() } : {}) };
+}
+
+function hasCodexOAuthFields(auth: Record<string, any> | undefined): boolean {
+  const tokens = auth?.tokens;
+  return !!(auth?.auth_mode === 'chatgpt' || textValue(tokens?.access_token) || textValue(tokens?.refresh_token) || textValue(tokens?.id_token));
+}
+
+function codexLoginRecord(auth: Record<string, any> | undefined): Record<string, unknown> | undefined {
+  if (!auth || (auth.auth_mode && auth.auth_mode !== 'chatgpt') || !hasCodexOAuthFields(auth)) return;
+  return object(auth.tokens) ? auth.tokens : {};
+}
+
 function loginRecord(file: string): Record<string, unknown> {
   const parent = path.dirname(file);
   // Only ordinary, local files under the selected native configuration directory.
@@ -179,10 +197,9 @@ export function inspectLocalLogin(_store: AuroraStore, payload: unknown): LocalL
   const missing = () => result('missing', '未检测到对应的本地登录记录。凭据可能由系统或客户端单独保管，请在官方客户端确认。');
   const record = () => result('record-only', '仅发现本地账号记录，无法确认当前登录状态，请在官方客户端确认。');
   const status = (token: unknown, metadata: Record<string, unknown>, codex = false) => {
-    const value = textValue(token);
-    if (!value || /[\r\n]/.test(value)) return record();
-    const expiry = (codex ? codexExpiry(value) : undefined) ?? metadataExpiry(metadata);
-    if (expiry !== undefined && expiry <= Date.now()) return result('expired', '本地访问凭据已过期，请在官方客户端刷新或重新登录。');
+    const { credentialStatus } = credentialHint(token, metadata, codex);
+    if (credentialStatus === 'record-only') return record();
+    if (credentialStatus === 'expired') return result('expired', '本地访问凭据已过期，请在官方客户端刷新或重新登录。');
     return result('present', '已检测到本地登录凭据，未联网验证账号或订阅。');
   };
   try {
@@ -203,11 +220,8 @@ export function inspectLocalLogin(_store: AuroraStore, payload: unknown): LocalL
       return textValue(oauth.access_token) || textValue(oauth.refresh_token) ? status(oauth.access_token, oauth) : missing();
     }
     const dir = environmentValue(ctx, 'CODEX_HOME') || path.join(home, '.codex');
-    const auth = loginRecord(path.join(dir, 'auth.json'));
-    if (auth.auth_mode && auth.auth_mode !== 'chatgpt') return missing();
-    const tokens = object(auth.tokens) ? auth.tokens : {};
-    if (!textValue(tokens.access_token)) return auth.auth_mode === 'chatgpt' || textValue(tokens.refresh_token) || textValue(tokens.id_token) ? record() : missing();
-    return status(tokens.access_token, tokens, true);
+    const tokens = codexLoginRecord(loginRecord(path.join(dir, 'auth.json')));
+    return tokens ? status(tokens.access_token, tokens, true) : missing();
   } catch {
     return result('unknown', '暂时无法安全读取本地登录记录，请稍后重新检测或在官方客户端确认。');
   }
@@ -240,10 +254,7 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
     candidates.push({ source: s, name, format, baseUrl, key, models: uniqueModels, ...(context && uniqueModels.includes(context.modelId) && isValidContextWindow(context.value) ? { context } : {}) });
   };
   const account = (kind: LocalAccount['kind'], label: string, file: string, format: ProtocolName, credential: unknown, metadata: Record<string, any> = {}): void => {
-    const time = metadataExpiry(metadata);
-    const expiresAt = time === undefined ? undefined : new Date(time).toISOString();
-    const present = typeof credential === 'string' && credential.length > 0;
-    const credentialStatus = present ? (time !== undefined && time <= Date.now() ? 'expired' : 'present') : 'record-only';
+    const { credentialStatus, expiresAt } = credentialHint(credential, metadata, kind === 'chatgpt');
     const email = textValue(metadata.email ?? metadata.emailAddress);
     accounts.push({ id: `local-${kind}-${hash(file).slice(0, 12)}`, kind, label, source: file, format, authKind: 'oauth', importable: false, found: true,
       credentialStatus, expiresAt, ...(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? { email } : {}),
@@ -251,11 +262,11 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
       note: '仅识别本机登录记录，未验证在线有效性。登录和续期由官方客户端管理，OAuth 不会导入为通用 API Key。' });
   };
 
-  const codexDir = ctx.environment.CODEX_HOME || path.join(ctx.home, '.codex');
+  const codexDir = environmentValue(ctx, 'CODEX_HOME') || path.join(ctx.home, '.codex');
   const codexFile = path.join(codexDir, 'config.toml'), authFile = path.join(codexDir, 'auth.json');
   const auth = json(authFile, 'Codex 登录记录');
-  const hasCodexOauth = !!(auth?.auth_mode === 'chatgpt' || textValue(auth?.tokens?.access_token) || textValue(auth?.tokens?.id_token) || textValue(auth?.tokens?.refresh_token));
-  if (hasCodexOauth) account('chatgpt', 'ChatGPT 官方账号（Codex 登录记录）', authFile, 'openai-responses', auth?.tokens?.access_token ?? auth?.tokens?.id_token ?? auth?.access_token, auth?.tokens ?? auth);
+  const codexRecord = codexLoginRecord(auth);
+  if (codexRecord) account('chatgpt', 'ChatGPT 官方账号（Codex 登录记录）', authFile, 'openai-responses', codexRecord.access_token, codexRecord);
   const codexText = read(codexFile, 'Codex / ChatGPT 配置');
   let codex: Record<string, any> = {};
   let codexValid = true;
@@ -275,7 +286,8 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
       if (object(override)) providers[id] = { ...(object(providers[id]) ? providers[id] : {}), ...override };
     }
     const openaiBase = selectedProfile.openai_base_url ?? codex.openai_base_url ?? ctx.environment.OPENAI_BASE_URL;
-    const authKey = auth?.auth_mode === 'chatgpt' || (hasCodexOauth && auth?.auth_mode !== 'apikey') ? undefined : auth?.OPENAI_API_KEY;
+    // Keep explicit API mode usable even when the native file still contains old OAuth fields.
+    const authKey = hasCodexOAuthFields(auth) && auth?.auth_mode !== 'apikey' ? undefined : auth?.OPENAI_API_KEY;
     for (const [id, p] of Object.entries(providers)) {
       if (!object(p)) continue;
       const s = source('codex-cli', `Codex / ChatGPT · ${textValue(p.name) || id}`, codexFile, id);
@@ -303,7 +315,7 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
     }
   }
 
-  const claudeDir = ctx.environment.CLAUDE_CONFIG_DIR || path.join(ctx.home, '.claude');
+  const claudeDir = environmentValue(ctx, 'CLAUDE_CONFIG_DIR') || path.join(ctx.home, '.claude');
   const claudeFile = path.join(claudeDir, 'settings.json'), claude = json(claudeFile, 'Claude Code');
   if (claude) {
     const s = source('claude-code', 'Claude Code · 用户配置', claudeFile);
@@ -321,7 +333,7 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
   const claudeOAuth = object(claudeCredentials?.claudeAiOauth) ? claudeCredentials.claudeAiOauth : undefined;
   if (claudeOAuth) account('claude', 'Claude 官方账号', claudeCredentialsFile, 'anthropic', claudeOAuth.accessToken ?? claudeOAuth.access_token, claudeOAuth);
   else {
-    const accountFile = path.join(ctx.home, '.claude.json');
+    const accountFile = path.join(sameConfigPath(claudeDir, path.join(ctx.home, '.claude')) ? ctx.home : claudeDir, '.claude.json');
     const record = json(accountFile, 'Claude 本地账号记录');
     if (object(record?.oauthAccount)) account('claude', 'Claude 官方账号', accountFile, 'anthropic', undefined, record.oauthAccount);
   }
@@ -370,7 +382,7 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
   const geminiSettings = json(path.join(geminiDir, 'settings.json'), 'Gemini CLI 设置', readGeminiSettings);
   if (geminiEnv) add(source('gemini-cli', 'Gemini CLI · 本机环境配置', geminiEnvFile), 'Gemini CLI · 本机配置', 'gemini', geminiEnv.GOOGLE_GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com', geminiEnv.GEMINI_API_KEY, [geminiEnv.GEMINI_MODEL ?? geminiSettings?.model?.name]);
   const geminiOauthFile = path.join(geminiDir, 'oauth_creds.json'), geminiOauth = json(geminiOauthFile, 'Gemini 官方登录记录');
-  if (geminiOauth && (geminiOauth.access_token || geminiOauth.refresh_token)) account('gemini', 'Google 官方账号（Gemini CLI）', geminiOauthFile, 'gemini', geminiOauth.access_token ?? geminiOauth.refresh_token, geminiOauth);
+  if (geminiOauth && (textValue(geminiOauth.access_token) || textValue(geminiOauth.refresh_token))) account('gemini', 'Google 官方账号（Gemini CLI）', geminiOauthFile, 'gemini', geminiOauth.access_token, geminiOauth);
 
   const qwenFile = path.join(ctx.home, '.qwen', '.env'), qwenEnv = envFile(qwenFile, 'Qwen Code');
   if (qwenEnv) add(source('qwen-code', 'Qwen Code · 本机环境配置', qwenFile), 'Qwen Code · 本机配置', 'openai-chat', qwenEnv.OPENAI_BASE_URL, qwenEnv.OPENAI_API_KEY, [qwenEnv.OPENAI_MODEL]);
@@ -392,9 +404,20 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
   return { candidates, sources, accounts, warnings };
 }
 
+/** A deadline can pass between scans. Only age the returned copy, never touch login files or the ledger. */
+function cachedSnapshot(snapshot: LocalClientsSnapshot): LocalClientsSnapshot {
+  const result = structuredClone(snapshot);
+  for (const account of result.accounts) {
+    if (account?.credentialStatus === 'present' && account.expiresAt && Date.parse(account.expiresAt) <= Date.now()) {
+      account.credentialStatus = 'expired';
+    }
+  }
+  return result;
+}
+
 /** Safe for state.get: snapshot only, never the import candidates or API credentials. */
 export function getLocalClientsSnapshot(store: AuroraStore): LocalClientsSnapshot {
-  try { return JSON.parse(JSON.stringify(loadLedger(store).snapshot)); }
+  try { return cachedSnapshot(loadLedger(store).snapshot); }
   catch { return { ...emptySnapshot(), ok: false, warnings: ['本地客户端来源记录损坏，自动导入已暂停；现有供应商保持不变。'] }; }
 }
 
@@ -403,7 +426,7 @@ export function syncLocalClients(store: AuroraStore, options: LocalClientOptions
   const ledger = loadLedger(store);
   const previousScan = lastSuccessfulScan.get(store);
   if (!options.force && previousScan !== undefined && Date.now() - previousScan < 5000) {
-    return JSON.parse(JSON.stringify({ ...ledger.snapshot, added: 0, updated: 0 }));
+    return cachedSnapshot({ ...ledger.snapshot, added: 0, updated: 0 });
   }
   const ctx = context(store, options), scanned = discover(ctx);
   const snapshot: LocalClientsSnapshot = { ...emptySnapshot(), checkedAt: new Date().toISOString(), accounts: scanned.accounts, sources: scanned.sources, warnings: scanned.warnings };

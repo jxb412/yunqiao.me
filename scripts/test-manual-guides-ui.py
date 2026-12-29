@@ -129,6 +129,31 @@ window.render=()=>flushSync(()=>root.render(window.visible?<ManualClientGuide {.
         page.evaluate("document.documentElement.dataset.theme='dark'")
         page.set_viewport_size({'width': 390, 'height': 844})
         page.locator('.manual-client-guide').screenshot(path=str(SCREENSHOTS / 'opencode-dark-narrow.png'))
+        for version, provider, settings, model_id in [('v1', 'provider', 'options', 'id'), ('v2', 'providers', 'settings', 'modelID')]:
+            calls_before = page.evaluate('window.calls.length')
+            page.get_by_label('手动指南版本').select_option('opencode-desktop-' + version)
+            expect(page.get_by_role('heading', level=3)).to_contain_text('OpenCode 桌面版 ' + version.upper())
+            steps = page.locator('.manual-guide-steps')
+            expect(steps).to_contain_text('无需另装 CLI')
+            expect(steps).not_to_contain_text('--version')
+            expect(steps).not_to_contain_text('/models')
+            expect(page.locator('.manual-guide-command')).to_have_count(0)
+            expect(page.locator('.manual-guide-notices')).to_contain_text('共用用户配置')
+            expect(page.locator('.manual-guide-path')).to_contain_text('~/.config/opencode/opencode.json')
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
+            page.get_by_role('button', name='复制占位示例').click()
+            example = json.loads(page.evaluate('window.copies.at(-1)'))
+            assert example[provider]['yunqiao'][settings]['apiKey'] == 'YOUR_YUNQIAO_GATEWAY_TOKEN'
+            assert example[provider]['yunqiao']['models']['current'][model_id] == 'fixture-provider/qwen'
+            assert page.evaluate('window.calls.length') == calls_before
+            page.get_by_role('button', name='复制可用配置（含令牌）').click()
+            expect(page.get_by_role('status')).to_contain_text('含访问令牌')
+            example[provider]['yunqiao'][settings]['apiKey'] = 'FIXTURE-PRIVATE-TOKEN'
+            assert json.loads(page.evaluate('window.copies.at(-1)')) == example
+            assert page.evaluate('window.calls.length') == calls_before + 1
+        page.get_by_label('手动指南版本').select_option('opencode-v2')
+        expect(page.get_by_role('button', name='复制命令')).to_be_enabled()
+        checks.append('OpenCode Desktop V1/V2 omit CLI commands and copy only the selected format with explicit credential access')
         page.evaluate("window.switchAgent('qwen-code')")
         expect(page.locator('.manual-guide-document')).to_contain_text('"selectedType": "openai"')
         expect(page.locator('.manual-guide-document')).to_contain_text('"wireApi": "chat-completions"')

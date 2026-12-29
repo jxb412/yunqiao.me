@@ -26,7 +26,7 @@ try {
     "export * from './src/core/store/index.ts';", "export { parse as jsonc } from 'jsonc-parser/lib/esm/main.js';",
   ].join('\n') }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const { AuroraStore, getAdapter, officialSwitch, jsonc } = createRequire(import.meta.url)(bundle);
-  function fixture(id, mode = 'gateway') {
+  function fixture(id, mode = 'gateway', { modelMap, authMode } = {}) {
     const home = fs.mkdtempSync(path.join(scratch, id + '-'));
     process.env.AURORA_CLIENT_HOME = home;
     const store = new AuroraStore(path.join(home, 'app'));
@@ -34,18 +34,21 @@ try {
     const adapter = getAdapter(id), files = adapter.configPaths();
     const model = 'claude-sonnet-4-6';
     const provider = store.saveProvider({ name: 'fixture', format: adapter.protocol, baseUrl: 'https://fixture.invalid/v1', enabled: true,
-      apiKeys: [{ id: 'test', label: 'test', key: 'fixture-secret', enabled: true, weight: 1 }], models: [{ id: model }] });
+      apiKeys: [{ id: 'test', label: 'test', key: 'fixture-secret', enabled: true, weight: 1 }],
+      models: [model, ...Object.values(modelMap ?? {})].map(id => ({ id })) });
     const request = (revision, agentId = id) => {
       const result = officialSwitch(store, { agentId, revision });
       clean(result);
       return result;
     };
     const connect = () => {
-      const result = adapter.connect({ provider, model, mode, gatewayUrl: 'http://127.0.0.1:3425', token: 'fixture-gateway-token',
+      const result = adapter.connect({ provider, model, modelMap, mode, authMode,
+        ...(authMode === 'coexist' ? { modelCatalogPath: path.join(store.dir, 'codex-model-catalog.json') } : {}),
+        gatewayUrl: 'http://127.0.0.1:3425', token: 'fixture-gateway-token',
         historyProviderIds: ['previous'], ...(id === 'claude-code' ? { skipOnboarding: true } : {}) });
       assert(result.ok, result.message);
       store.saveAgents((id === 'codex-cli' ? aliases : [id]).map(agent => ({ id: agent, connected: true, providerId: provider.id, model,
-        configPath: files[0], mode, backupPath: result.backup })));
+        configPath: files[0], modelMap, mode, authMode, backupPath: result.backup })));
       return result.backup;
     };
     return { id, home, files, provider, store, connect, request };
@@ -69,6 +72,40 @@ try {
     const again = f.request();
     assert(again.ok && !again.needsSwitch, again.message);
   }
+  check('A relay shortcut survives restart without login, elevated privileges, API credentials or an active reference', () => {
+    for (const id of ['codex-cli', 'claude-code']) {
+      const roles = id === 'claude-code' ? { haiku: 'small' } : undefined;
+      const f = fixture(id, 'direct', { modelMap: roles });
+      f.connect();
+      f.store.saveAgent({ id, connected: true, permissionMode: 'full-access', skipOnboarding: true });
+      apply(f);
+      const disk = new AuroraStore(f.store.dir);
+      for (const target of id === 'codex-cli' ? aliases : [id]) {
+        const record = disk.listAgents()[target];
+        assert(!record.providerId && !record.backupPath && !record.permissionMode && !record.skipOnboarding);
+        assert(fs.existsSync(record.officialSwitchBackup));
+        assert.deepEqual(record.lastRelay, { providerId: f.provider.id, model: 'claude-sonnet-4-6', mode: 'direct', authMode: 'api',
+          ...(roles ? { modelMap: roles } : {}) });
+        clean(record.lastRelay);
+      }
+      const portable = disk.exportAll().agents[id];
+      assert(!portable.lastRelay && !portable.officialSwitchBackup);
+      const text = read(f.files[0]);
+      disk.deleteProvider(f.provider.id);
+      for (const agent of Object.values(new AuroraStore(f.store.dir).listAgents())) {
+        assert(!agent.lastRelay && fs.existsSync(agent.officialSwitchBackup));
+      }
+      assert.equal(read(f.files[0]), text);
+    }
+  });
+  check('Stale connections are cleared without offering a shortcut to an unverified relay', () => {
+    const f = fixture('codex-cli');
+    f.connect();
+    write(f.files[0], 'model_provider="openai"\n');
+    const preview = f.request(); assert(preview.ok && preview.needsSwitch && !preview.files.length);
+    assert(f.request(preview.revision).ok);
+    assert(Object.values(f.store.listAgents()).every(state => !state.lastRelay));
+  });
   check('First-use login asks for no key, writes no client files and does not create a connection', () => {
     for (const id of targets) {
       const f = fixture(id);
@@ -78,6 +115,56 @@ try {
     }
   });
   for (const mode of ['gateway', 'direct']) {
+    const modelMap = { opus: 'opus-upstream', sonnet: 'sonnet-upstream', haiku: 'haiku-upstream' };
+    check('Claude Code ' + mode + ' removes verified role mappings and keeps a newer manual override', () => {
+      const f = fixture('claude-code', mode, { modelMap }), [file] = f.files;
+      fs.unlinkSync(f.connect());
+      const env = json(file).env;
+      assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, (mode === 'direct' ? '' : f.provider.id + '/') + modelMap.opus);
+      env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'chosen-by-user';
+      env.OTHER = 'keep';
+      write(file, JSON.stringify({ env }));
+      apply(f);
+      assert.deepEqual(json(file).env, { ANTHROPIC_DEFAULT_SONNET_MODEL: 'chosen-by-user', OTHER: 'keep' });
+    });
+    check('Claude Code ' + mode + ' removes managed models when endpoint and token were already removed', () => {
+      const f = fixture('claude-code', mode, { modelMap }), [file] = f.files;
+      f.connect();
+      const env = json(file).env;
+      delete env.ANTHROPIC_BASE_URL; delete env.ANTHROPIC_AUTH_TOKEN;
+      env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'personal-opus';
+      write(file, JSON.stringify({ env }));
+      apply(f);
+      assert.deepEqual(json(file).env, { ANTHROPIC_DEFAULT_OPUS_MODEL: 'personal-opus' });
+    });
+    check('Claude Code ' + mode + ' allows switching after a manual model change without deleting that choice', () => {
+      const f = fixture('claude-code', mode, { modelMap }), [file] = f.files;
+      f.connect();
+      write(file, JSON.stringify({ env: { ...json(file).env, ANTHROPIC_MODEL: 'personal-claude' } }));
+      apply(f);
+      assert.deepEqual(json(file).env, { ANTHROPIC_MODEL: 'personal-claude' });
+    });
+    check('Gemini ' + mode + ' can finish a partial OAuth switch while preserving edits between attempts', () => {
+      const f = fixture('gemini-cli', mode), [settings, env] = f.files;
+      f.connect(); const preview = f.request(), previous = fs.renameSync, before = read(env);
+      try {
+        fs.renameSync = function(src, dest) {
+          if (dest === env) throw Object.assign(new Error('fixture-private'), { code: 'EROFS' });
+          return previous.call(this, src, dest);
+        };
+        const result = f.request(preview.revision);
+        assert(!result.ok && result.partialConfig && fs.existsSync(result.backup), result.message);
+        assert.deepEqual(result.appliedFiles, [settings]); assert.equal(result.failedFile, env);
+        assert.equal(jsonc(read(settings)).security.auth.selectedType, 'oauth-personal');
+        assert.equal(read(env), before);
+      } finally { fs.renameSync = previous; }
+      write(settings, JSON.stringify({ ...jsonc(read(settings)), theme: 'personal' }));
+      fs.appendFileSync(env, '\nCUSTOM=keep\n');
+      assert.deepEqual(f.request().files, [env]);
+      apply(f);
+      assert.deepEqual(parseEnv(read(env)), { CUSTOM: 'keep' });
+      assert.equal(jsonc(read(settings)).theme, 'personal');
+    });
     check('Codex ' + mode + ' clears shared routing and active profile without replaying an older relay', () => {
       const f = fixture('codex-cli', mode), [file] = f.files;
       write(file, 'profile="account"\nmodel_provider="old-relay"\nmodel="old"\napproval_policy="on-request"\n[profiles.account]\nmodel_provider="old-relay"\n[profiles.other]\nmodel="untouched"\n[mcp_servers.keep]\ncommand="fixture"\n');
@@ -138,6 +225,57 @@ try {
     const preview = f.request(); assert(preview.ok && preview.needsSwitch);
     assert(f.request(preview.revision).ok);
     assert.deepEqual(Object.keys(parseToml(read(file))), []); assert.equal(read(catalog), 'fixture-private');
+  });
+  for (const mode of ['direct', 'coexist']) {
+    check('Codex ' + mode + ' detaches routing after selecting a personal profile, preserving native and inactive choices', () => {
+      const f = mode === 'direct' ? fixture('codex-cli', mode) : fixture('codex-cli', 'gateway', { authMode: 'coexist' });
+      const [file] = f.files, auth = path.join(f.home, '.codex', 'auth.json');
+      write(auth, JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'fixture-token' } }));
+      const originalAuth = read(auth);
+      write(file, 'profile="work"\n[profiles.work]\nmodel="old"\n[profiles.personal]\nmodel_provider="openai"\nmodel="gpt-personal"\n');
+      f.connect();
+      const installed = parseToml(read(file));
+      write(file, read(file).replace('profile="work"', 'profile="personal"'));
+      apply(f);
+      const cfg = parseToml(read(file));
+      assert.equal(cfg.profile, 'personal');
+      assert(!cfg.model && !cfg.model_provider && !cfg.openai_base_url && !cfg.model_catalog_json);
+      assert.deepEqual(cfg.profiles.personal, installed.profiles.personal);
+      assert.deepEqual(cfg.profiles.work, installed.profiles.work);
+      assert.equal(read(auth), originalAuth);
+    });
+  }
+  check('Codex direct removes a proven relay model when only model_provider was changed back to openai', () => {
+    const f = fixture('codex-cli', 'direct'), [file] = f.files;
+    f.connect();
+    write(file, read(file).replace(/model_provider\s*=\s*"yunqiao"/, 'model_provider="openai"'));
+    assert.equal(parseToml(read(file)).model_provider, 'openai');
+    apply(f);
+    const cfg = parseToml(read(file));
+    assert(!cfg.model); assert.equal(cfg.model_provider, 'openai');
+  });
+  check('A shared bare model name alone cannot identify an old direct connection', () => {
+    for (const id of ['codex-cli', 'claude-code']) {
+      const f = fixture(id, 'direct'), [file] = f.files;
+      f.connect();
+      const personal = id === 'codex-cli' ? 'model_provider="openai"\nmodel="claude-sonnet-4-6"\n'
+        : '{"env":{"ANTHROPIC_MODEL":"claude-sonnet-4-6"}}';
+      write(file, personal);
+      const preview = f.request();
+      assert(preview.ok && preview.needsSwitch && !preview.files.length, preview.message);
+      assert(f.request(preview.revision).ok);
+      assert.equal(read(file), personal);
+    }
+  });
+  check('Coexistence preserves an unrelated private model name that contains a slash', () => {
+    const f = fixture('codex-cli'), [file] = f.files;
+    f.connect();
+    write(file, 'profile="personal"\nmodel="official/gpt-5"\nopenai_base_url="http://127.0.0.1:3425/codex-coexist/v1"\n' +
+      '[profiles.personal]\nmodel_provider="openai"\nmodel="custom/gpt-personal"\n');
+    apply(f);
+    const cfg = parseToml(read(file));
+    assert(!cfg.openai_base_url && !cfg.model);
+    assert.equal(cfg.profiles.personal.model, 'custom/gpt-personal');
   });
   check('Stale previews, arbitrary client IDs, caller paths and unowned overrides are rejected', () => {
     const f = fixture('codex-cli'), [file] = f.files;

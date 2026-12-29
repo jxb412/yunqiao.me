@@ -76,6 +76,8 @@ jobs:
           python scripts/test-desktop-setup-ui.py
           python scripts/test-client-diagnostics-ui.py
           python scripts/test-client-connections-ui.py
+          python scripts/test-client-catalog-ui.py
+          python scripts/test-local-client-ui.py
           python scripts/test-permission-restore-ui.py
           python scripts/test-manual-guides-ui.py
           python scripts/test-extension-connection-ui.py

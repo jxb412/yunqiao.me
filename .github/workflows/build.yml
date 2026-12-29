@@ -123,6 +123,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test-client-catalog-ui.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/test-local-client-ui.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test-provider-sync-ui.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test-provider-balance-ui.py
@@ -140,6 +142,8 @@ jobs:
           python scripts/test-ui.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: node scripts/smoke.mjs
+      - name: Verify patched Windows portable launcher template
+        run: node scripts/check-portable-template.mjs
       - run: npx electron-builder --win --x64 --publish never
       - run: python scripts/test-packaged.py --exe release/win-unpacked/YunQiaoAI.exe
       - run: python scripts/test-coexist-ui.py --exe release/win-unpacked/YunQiaoAI.exe

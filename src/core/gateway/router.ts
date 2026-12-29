@@ -2,6 +2,7 @@ import type { AuroraStore, ApiKey, Provider, ProviderModel, RouteMode, RoutingGr
 import { SessionAffinity } from './sessionAffinity.js';
 import { nowIso } from '../util.js';
 import { configuredProviderKeys } from '../providerCredentials.js';
+import { createHash } from 'node:crypto';
 
 export interface Candidate {
   provider: Provider;
@@ -19,28 +20,42 @@ export interface ResolveResult {
   rememberMember?: (candidate: Candidate) => void;
   reason: string;
   retries?: number;
+  /** Earliest retry if this route is waiting on a model or key rate limit. */
+  modelRetryAt?: number;
 }
 
 const COOLDOWN_MS = 60_000;
+type ModelWait = Pick<ResolveResult, 'modelRetryAt'>;
+const modelSlot = (p: Provider, k: ApiKey, model: string) =>
+  createHash('sha256').update(JSON.stringify([p.id, p.baseUrl, k.id, k.key, model])).digest('hex');
 
 export class Router {
   /** 轮询游标：group/provider 维度的调用计数，用于 rotate / usage / pace */
   private counters = new Map<string, number>();
   private failCounts = new Map<string, number>();
   private usageCounts = new Map<string, number>();
-  private volatileCooldowns = new Map<string, { key: string; until: number }>();
+  private volatileCooldowns = new Map<string, { key: string; until: number; rateLimited: boolean }>();
+  // Exact upstream model and key. Never persist key material or unbounded user-provided model names.
+  private modelCooldowns = new Map<string, number>();
   persistenceWarning?: string;
 
   readonly affinity: SessionAffinity;
   constructor(private store: AuroraStore) { this.affinity = new SessionAffinity(store); }
 
-  private keysOf(p: Provider): ApiKey[] {
+  private keysOf(p: Provider, wait: ModelWait): ApiKey[] {
     const now = Date.now();
     return configuredProviderKeys(p).filter((k) => {
       const slot = JSON.stringify([p.id, k.id]), cooldown = this.volatileCooldowns.get(slot);
-      if (cooldown && cooldown.key === k.key && cooldown.until > now) return false;
+      if (cooldown && cooldown.key === k.key && cooldown.until > now) {
+        if (cooldown.rateLimited) wait.modelRetryAt = Math.min(cooldown.until, wait.modelRetryAt ?? Infinity);
+        return false;
+      }
       if (cooldown) this.volatileCooldowns.delete(slot);
-      if (k.cooldownUntil && new Date(k.cooldownUntil).getTime() > now) return false;
+      const until = k.cooldownUntil ? Date.parse(k.cooldownUntil) : 0;
+      if (until > now) {
+        if (k.lastError === 'HTTP 429') wait.modelRetryAt = Math.min(until, wait.modelRetryAt ?? Infinity);
+        return false;
+      }
       return true;
     });
   }
@@ -54,8 +69,34 @@ export class Router {
     return member[0];
   }
 
-  private candidatesFor(p: Provider, pm: ProviderModel, model: string): Candidate[] {
-    return this.keysOf(p).map((key) => ({ provider: p, providerModel: pm, key, model }));
+  private candidatesFor(p: Provider, pm: ProviderModel, model: string, wait: ModelWait): Candidate[] {
+    return this.keysOf(p, wait).filter(key => {
+      if (!this.modelCooldowns.size) return true;
+      const slot = modelSlot(p, key, model), until = this.modelCooldowns.get(slot);
+      if (until === undefined) return true;
+      if (until <= Date.now()) { this.modelCooldowns.delete(slot); return true; }
+      wait.modelRetryAt = Math.min(until, wait.modelRetryAt ?? Infinity);
+      return false;
+    }).map((key) => ({ provider: p, providerModel: pm, key, model }));
+  }
+
+  markModelRateLimit(candidate: Candidate, cooldownMs: number): void {
+    const { provider, key, model } = candidate;
+    const current = this.store.getProvider(provider.id);
+    if (cooldownMs <= 0 || current?.baseUrl !== provider.baseUrl ||
+        !current.apiKeys.some(entry => entry.id === key.id && entry.key === key.key)) return;
+    const slot = modelSlot(provider, key, model);
+    const until = Math.max(this.modelCooldowns.get(slot) ?? 0, Date.now() + cooldownMs);
+    this.modelCooldowns.delete(slot);
+    if (this.modelCooldowns.size >= 4096) this.modelCooldowns.delete(this.modelCooldowns.keys().next().value!);
+    this.modelCooldowns.set(slot, until);
+  }
+
+  private coolingSinceResolution(candidate: Candidate): boolean {
+    const { provider, key, model } = candidate;
+    const whole = this.volatileCooldowns.get(JSON.stringify([provider.id, key.id]));
+    if (whole?.key === key.key && whole.until > Date.now()) return true;
+    return this.modelCooldowns.size > 0 && (this.modelCooldowns.get(modelSlot(provider, key, model)) ?? 0) > Date.now();
   }
 
   /** Pick the leading key when the gateway reaches each member, including after an awaited failover. */
@@ -66,8 +107,9 @@ export class Router {
       while (end < candidates.length && candidates[end].provider.id === provider.id && candidates[end].model === model) end++;
       const member = candidates.slice(start, end);
       const leading = this.firstCandidate(member);
-      yield leading;
-      for (const candidate of member) if (candidate !== leading) yield candidate;
+      // An earlier group member or a concurrent request may just have cooled the same key.
+      if (!this.coolingSinceResolution(leading)) yield leading;
+      for (const candidate of member) if (candidate !== leading && !this.coolingSinceResolution(candidate)) yield candidate;
       start = end;
     }
   }
@@ -84,12 +126,14 @@ export class Router {
     if (!provider) return { requested, candidates: [], reason: '历史兼容连接指定的供应商已删除' };
     if (!provider.enabled) return { requested, candidates: [], reason: '历史兼容连接指定的供应商已停用' };
     const metadata = provider.models.find(entry => entry.id === model) ?? { id: model, capabilities: { tools: true } };
-    const candidates = this.candidatesFor(provider, metadata, model);
-    return { requested, candidates, reason: candidates.length ? `历史会话使用指定供应商「${provider.name}」`
+    const wait: ModelWait = {};
+    const candidates = this.candidatesFor(provider, metadata, model, wait);
+    return { requested, candidates, ...wait, reason: candidates.length ? `历史会话使用指定供应商「${provider.name}」`
       : '历史兼容连接指定的供应商没有可用密钥，或密钥正在冷却' };
   }
 
   resolveModel(requested: string, session?: string): ResolveResult {
+    const wait: ModelWait = {};
     const providers = this.store.listProviders().filter((p) => p.enabled);
     const groups = this.store.listGroups().filter((g) => g.enabled);
 
@@ -101,8 +145,9 @@ export class Router {
       : groups.find((g) => g.name === requested || g.id === requested);
     if (group) {
       const affinity = this.affinity.forSession(group, session);
-      const candidates = this.expandGroup(group, providers, affinity?.matches);
+      const candidates = this.expandGroup(group, providers, wait, affinity?.matches);
       return {
+          ...wait,
           requested,
           candidates,
           rememberMember: affinity?.remember,
@@ -132,7 +177,8 @@ export class Router {
           };
           return {
             requested,
-            candidates: this.candidatesFor(p, pm, rest),
+            candidates: this.candidatesFor(p, pm, rest, wait),
+            ...wait,
             reason: `指定供应商「${p.name}」`,
           };
       }
@@ -142,10 +188,12 @@ export class Router {
 
     // 3) 裸模型名：所有声明了该模型的供应商
     const direct: Candidate[] = [];
+    let declaredButCooling = false;
     for (const p of providers) {
       const pm = p.models.find((mm) => mm.id.toLowerCase() === requested.toLowerCase());
       if (!pm) continue;
-      direct.push(...this.candidatesFor(p, pm, pm.id));
+      direct.push(...this.candidatesFor(p, pm, pm.id, wait));
+      if (!direct.length && configuredProviderKeys(p).length) declaredButCooling = true;
     }
     if (direct.length) {
       direct.sort((a, b) => (b.provider.priority ?? 0) - (a.provider.priority ?? 0));
@@ -159,6 +207,8 @@ export class Router {
       };
     }
 
+    // A temporary key failure must not reclassify a known model as an unknown one.
+    if (declaredButCooling) return { requested, candidates: [], ...wait, reason: '该模型的可用密钥正在冷却' };
     // Only providers without a declared catalog accept unknown models. An explicit binding never falls through.
     const fallback: Candidate[] = [];
     for (const p of [...providers].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0))) {
@@ -166,16 +216,17 @@ export class Router {
       const pm =
         p.models.find((mm) => mm.id.toLowerCase() === requested.toLowerCase()) ??
         ({ id: requested, capabilities: { tools: true } } as ProviderModel);
-      fallback.push(...this.candidatesFor(p, pm, requested));
+      fallback.push(...this.candidatesFor(p, pm, requested, wait));
     }
     return {
       requested,
       candidates: fallback,
+      ...wait,
       reason: fallback.length ? '未精确匹配，按优先级兜底转发' : '没有任何可用的供应商',
     };
   }
 
-  private expandGroup(group: RoutingGroup, providers: Provider[], matches?: (candidate: Candidate) => boolean): Candidate[] {
+  private expandGroup(group: RoutingGroup, providers: Provider[], wait: ModelWait, matches?: (candidate: Candidate) => boolean): Candidate[] {
     const members: Array<{ candidates: Candidate[]; weight: number }> = [];
     for (const member of group.members) {
       // Zero explicitly removes a member from weighted traffic, including failover.
@@ -187,7 +238,7 @@ export class Router {
       const declared = p.models.find((mm) => mm.id === model);
       if (p.models.length && !declared) continue;
       const pm = declared ?? ({ id: model, capabilities: { tools: true } } as ProviderModel);
-      const candidates = this.candidatesFor(p, pm, model);
+      const candidates = this.candidatesFor(p, pm, model, wait);
       const weight = group.mode === 'weight' ? Math.min(1000, Math.max(1, Math.floor(Number(member.weight) || 1))) : 1;
       if (candidates.length) members.push({ candidates, weight });
     }
@@ -254,7 +305,7 @@ export class Router {
   markKeyFailure(providerId: string, keyId: string, reason: string, cooldownMs = COOLDOWN_MS, expectedKey?: string): void {
     const key = this.store.getProvider(providerId)?.apiKeys.find(item => item.id === keyId);
     if (!key || (expectedKey !== undefined && key.key !== expectedKey)) return;
-    if (key) this.volatileCooldowns.set(JSON.stringify([providerId, keyId]), { key: key.key, until: Date.now() + cooldownMs });
+    this.volatileCooldowns.set(JSON.stringify([providerId, keyId]), { key: key.key, until: Date.now() + cooldownMs, rateLimited: reason === 'HTTP 429' });
     this.persistKeyStatus(() => this.store.providers.update((list) =>
       list.map((p) => {
         if (p.id !== providerId) return p;
@@ -277,7 +328,11 @@ export class Router {
   markKeySuccess(providerId: string, keyId: string, expectedKey?: string): void {
     const key = this.store.getProvider(providerId)?.apiKeys.find(item => item.id === keyId);
     if (!key || (expectedKey !== undefined && key.key !== expectedKey)) return;
-    this.volatileCooldowns.delete(JSON.stringify([providerId, keyId]));
+    this.usageCounts.set(providerId, (this.usageCounts.get(providerId) ?? 0) + 1);
+    const slot = JSON.stringify([providerId, keyId]), cooldown = this.volatileCooldowns.get(slot);
+    // An already in-flight success must not erase an active shared cooldown.
+    if (cooldown?.key === key.key && cooldown.until > Date.now()) return;
+    this.volatileCooldowns.delete(slot);
     this.persistKeyStatus(() => this.store.providers.update((list) =>
       list.map((p) =>
         p.id !== providerId
@@ -293,7 +348,6 @@ export class Router {
       ),
     ));
     this.failCounts.set(providerId, 0);
-    this.usageCounts.set(providerId, (this.usageCounts.get(providerId) ?? 0) + 1);
   }
 
   private persistKeyStatus(write: () => unknown): void {
@@ -334,6 +388,7 @@ export class Router {
     );
     this.failCounts.clear();
     this.volatileCooldowns.clear();
+    this.modelCooldowns.clear();
     this.persistenceWarning = undefined;
   }
 }
