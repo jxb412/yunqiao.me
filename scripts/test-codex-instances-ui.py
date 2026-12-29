@@ -178,8 +178,9 @@ def main():
             expect(button('管理供应商')).to_be_visible()
             button('资源库').click()
             reads = len(payloads('codexInstances.list'))
-            page.evaluate('delete window.aurora')
-            tab.click()
+            # Switch the fixture and dispatch the click in the same browser task.
+            # A pending asset refresh can otherwise hide the button between calls.
+            tab.evaluate('button => { delete window.aurora; button.click(); }')
             expect(page.get_by_text('在电脑客户端管理本地资源')).to_be_visible()
             expect(tab).to_have_count(0)
             assert len(payloads('codexInstances.list')) == reads
