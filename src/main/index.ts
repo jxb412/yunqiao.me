@@ -6,12 +6,13 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { AuroraStore, DEFAULT_SETTINGS, getStore, setDataDir } from '../core/store/index.js';
 import { memberAction, startMemberSessionMaintenance } from './member.js';
-import { describeClientLifecycle, restartClient } from './clientLifecycle.js';
+import { describeClientLifecycle, openClientLogin, restartClient } from './clientLifecycle.js';
+import { officialSwitch } from '../core/agents/officialSwitch.js';
 import { selectClientDesktop } from './clientDesktopSelection.js';
 import { codexInstanceIdentity, listCodexInstances, prepareCodexInstance, saveCodexInstance } from '../core/codexInstances.js';
 import { launchCodexInstance } from './codexInstanceLauncher.js';
 import { runtimeFor } from '../core/extensions/runtime.js';
-import { syncLocalClients } from '../core/localClients.js';
+import { inspectLocalLogin, syncLocalClients } from '../core/localClients.js';
 import { getCoexistCatalog, isCodexCoexistConfigured } from '../core/gateway/coexist.js';
 import { refreshGatewayModelCatalog } from '../core/agents/modelCatalog.js';
 import { GatewayServer, resetGateway } from '../core/gateway/server.js';
@@ -189,6 +190,21 @@ async function handleAction(action: string, payload: any) {
       choose: options => win && !win.isDestroyed() ? dialog.showOpenDialog(win, options) : dialog.showOpenDialog(options), disconnect: () => runtimeFor(store).disconnect(),
     });
     case 'agent.lifecycle': return describeClientLifecycle(payload);
+    case 'account.inspect': return inspectLocalLogin(store, payload);
+    case 'account.switch': {
+      const result = officialSwitch(store, payload);
+      if (payload.revision && (result.ok || result.configApplied)) {
+        try { refreshTray(); } catch { /* The file result remains authoritative. */ }
+      }
+      return result;
+    }
+    case 'account.login': {
+      // Login never silently changes the active route. A switch must be reviewed first.
+      const current = officialSwitch(store, { agentId: payload?.agentId });
+      if (!current.ok || current.needsSwitch) return { ok: false, message: current.ok
+        ? '当前仍有中转配置，请重新检查并确认切换后再登录。' : current.message };
+      return openClientLogin(payload);
+    }
     case 'agent.restart': {
       const reconnect = ['chatgpt-desktop', 'codex-desktop'].includes(payload?.agentId) && !!runtimeFor(store).cdp?.connected;
       const result = await restartClient(payload);

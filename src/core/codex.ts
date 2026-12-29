@@ -7,6 +7,8 @@ import { applyPlan, patchToml, planned, readText, tomlLineScanner } from './agen
 import { runningCodingClientsSync } from './clientProcesses.js';
 import { defaultAutoCompactTokenLimit } from './modelContext.js';
 
+export const CODEX_STATE_IDS = ['codex-cli', 'chatgpt-desktop', 'codex-desktop'] as const;
+
 /**
  * Codex 增强：会话诊断/修复 + 插件·技能·提示词管理。
  *

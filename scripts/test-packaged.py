@@ -568,6 +568,39 @@ def main():
             assert all(restored_states[client]['connected'] is False for client in ['codex-cli', 'chatgpt-desktop'])
             assert not errors, errors
             checks.append('Native configuration-first wizard and IPC successfully apply, reapply and restore isolated client configuration without launching or stopping a client; history outcome remains independent and all skipped or deferred original history stays intact')
+            # Exercise the dedicated account flow on the same disposable profile.
+            # Reapply the relay, then switch via the UI without launching a real login.
+            selection.pop('revision', None)
+            reviewed = page.evaluate("p => window.aurora.invoke('agent.preview', p)", selection)
+            assert reviewed['ok']
+            selection['revision'] = reviewed['revision']
+            assert page.evaluate("p => window.aurora.invoke('agent.connect', p)", selection)['ok']
+            routed = (clients / '.codex/config.toml').read_bytes()
+            before_switch = history_fixture['snapshot']()
+            status = page.evaluate("() => window.aurora.invoke('account.inspect',{agentId:'codex-cli'})")
+            assert status['status'] == 'record-only' and 'fixture-not-a-real-login' not in json.dumps(status)
+            page.locator('nav').get_by_role('button', name='本地账号', exact=True).click()
+            accounts = page.locator('.local-identity-card').filter(has_text='ChatGPT / Codex')
+            await_refresh = page.get_by_role('button', name='重新扫描本机', exact=True)
+            await_refresh.click()
+            accounts.get_by_role('button', name='切回官方账号', exact=True).click()
+            dialog = page.get_by_role('dialog', name='ChatGPT / Codex 官方账号', exact=True)
+            expect(dialog.get_by_role('button', name='仅切回官方账号', exact=True)).to_be_enabled()
+            assert (clients / '.codex/config.toml').read_bytes() == routed
+            dialog.get_by_role('button', name='仅切回官方账号', exact=True).click()
+            expect(dialog).to_contain_text('已解除云桥中转')
+            dialog.get_by_text('查看切换前的备份', exact=True).click()
+            assert Path(dialog.locator('details code').inner_text()).is_file()
+            dialog.get_by_role('button', name='关闭', exact=True).click()
+            cleared = tomllib.loads((clients / '.codex/config.toml').read_text(encoding='utf-8'))
+            assert cleared.get('model_provider', 'openai') == 'openai' and not cleared.get('openai_base_url')
+            assert (clients / '.codex/auth.json').read_bytes() == original[clients / '.codex/auth.json']
+            assert history_fixture['snapshot']() == before_switch
+            after_switch = page.evaluate("async () => { const s=await window.aurora.invoke('state.get');return {ids:s.providers.map(x=>x.id),agents:s.agents}; }")
+            assert supplier['id'] in after_switch['ids']
+            assert all(not after_switch['agents'][name]['connected'] for name in ('codex-cli','chatgpt-desktop','codex-desktop'))
+            assert not errors, errors
+            checks.append('Relay to official account from Local Accounts backs up shared settings and preserves the supplier, official auth and all history')
             report = {
                 'version': args.version, 'platform': sys.platform, 'passed': True, 'count': len(checks), 'checks': checks,
                 'configurationAcceptance': 'native-apply-restore',

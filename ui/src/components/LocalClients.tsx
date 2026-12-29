@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Btn, Ico, useToast } from './ui';
 import { call, type LocalAccount, type LocalClientSource, type LocalClientsSnapshot } from '../lib/api';
+import type { PageProps } from '../App';
+import { OfficialAccountDialog, officialKind } from './OfficialAccount';
 
 export const LOCAL_ACCOUNT_META: Record<LocalAccount['kind'], { name: string; mark: string; hint: string; url: string }> = {
   claude: { name: 'Claude', mark: '✳', hint: '登录与凭据续期由 Claude 官方客户端管理。', url: 'https://claude.ai/download' },
   chatgpt: { name: 'ChatGPT / Codex', mark: '◎', hint: '在 ChatGPT 桌面版或 Codex CLI 中管理官方登录。', url: 'https://chatgpt.com/codex' },
-  copilot: { name: 'GitHub Copilot', mark: '⌘', hint: '在编辑器中管理 GitHub Copilot 登录。', url: 'https://github.com/features/copilot' },
+  copilot: { name: 'GitHub Copilot', mark: '⌘', hint: '可以在这里启动 Copilot CLI 授权。编辑器账号由编辑器单独管理。', url: 'https://github.com/features/copilot' },
   gemini: { name: 'Gemini', mark: '✦', hint: '在 Gemini CLI 中管理 Google 官方登录。', url: 'https://geminicli.com/docs/get-started/authentication/' },
 };
 
@@ -22,10 +25,12 @@ export function localTime(value?: string): string {
   return Number.isNaN(date.valueOf()) ? '时间未知' : date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
-export function LocalIdentityCard({ kind, account, scanned = true, compact = false, onManage }: {
+export function LocalIdentityCard({ kind, account, scanned = true, compact = false, onManage, state, reload }: Pick<PageProps, 'state' | 'reload'> & {
   kind: LocalAccount['kind']; account?: LocalAccount; scanned?: boolean; compact?: boolean; onManage: () => void;
 }) {
   const meta = LOCAL_ACCOUNT_META[kind];
+  const [login, setLogin] = useState(false);
+  const connected = Object.values(state.agents ?? {}).some(a => officialKind(a.id) === kind && (a.connected || a.pendingReapply));
   const status = CREDENTIAL_STATUS[account?.credentialStatus || (account?.found ? 'record-only' : 'unknown')];
   return <article className={`card local-identity-card ${compact ? 'compact' : ''}`}>
     <div className="row"><span className="client-mark">{meta.mark}</span><div className="grow"><b>{meta.name}</b><div className="tag-list"><span className="chip">官方账号</span><span className={`chip ${account ? status.tone : ''}`}>{account ? status.label : scanned ? '未发现登录记录' : '尚未扫描'}</span></div></div></div>
@@ -35,7 +40,12 @@ export function LocalIdentityCard({ kind, account, scanned = true, compact = fal
     {account?.plan && <p className="hint">本地方案记录：{account.plan} · 未在线验证</p>}
     {account?.expiresAt && <p className="hint">凭据到期时间：{localTime(account.expiresAt)}</p>}
     {account?.source && <div className="identity-source"><span>本地来源</span><code title={account.source}>{account.source}</code></div>}
-    <div className="row wrap identity-actions"><Btn size="sm" onClick={onManage}>管理客户端连接 <Ico name="ext" size={12} /></Btn>{!compact && <button className="text-button" onClick={() => call('app.openExternal', { url: meta.url })}>官方登录入口 ↗</button>}</div>
+    <div className="row wrap identity-actions">
+      {window.aurora && <Btn size="sm" variant="primary" onClick={() => setLogin(true)}><Ico name="user" size={13} />{connected ? '切回官方账号' : '登录授权'}</Btn>}
+      <Btn size="sm" onClick={onManage}>管理客户端连接 <Ico name="ext" size={12} /></Btn>
+      {!compact && <button className="text-button" onClick={() => call('app.openExternal', { url: meta.url })}>官方说明 ↗</button>}
+    </div>
+    {login && createPortal(<OfficialAccountDialog kind={kind} state={state} reload={reload} onClose={() => setLogin(false)} />, document.body)}
   </article>;
 }
 

@@ -14,6 +14,8 @@ export interface ClientLifecycleInfo { ok: true; agentId: string; kind: ClientKi
 export interface ClientLifecycleResult { ok: boolean; agentId: string; kind: ClientKind; operation: 'restarted' | 'started' | 'opened-terminal' | 'unsupported' | 'failed'; message: string }
 export interface ClientTarget { agentId: string; kind: ClientKind; executable: string; identity: string; aumid?: string; bundlePath?: string; bundleId?: string }
 export interface ClientProcess { pid: number; executable: string; started: string; ownerSid: string; sessionId: number; hasWindow: boolean; protected?: boolean }
+/** Trusted launch plan, constructed only in the main process. */
+export interface ClientLoginLaunch { args: readonly string[]; unset: readonly string[] }
 export interface ClientLifecycleRuntime {
   platform: NodeJS.Platform;
   home(): string;
@@ -22,8 +24,8 @@ export interface ClientLifecycleRuntime {
   validateTarget(target: ClientTarget): boolean;
   listProcesses(target: ClientTarget): Promise<{ processes: ClientProcess[]; uncertain: boolean }>;
   closeProcess(target: ClientTarget, process: ClientProcess): Promise<'requested' | 'gone' | 'blocked' | 'changed'>;
-  startDesktop(target: ClientTarget): Promise<void>;
-  openTerminal(target: ClientTarget, workingDirectory: string): Promise<void>;
+  startDesktop(target: ClientTarget, login?: ClientLoginLaunch): Promise<void>;
+  openTerminal(target: ClientTarget, workingDirectory: string, login?: ClientLoginLaunch): Promise<void>;
   now(): number;
   delay(milliseconds: number): Promise<void>;
 }
@@ -50,7 +52,7 @@ const clients: Record<string, { kind: ClientKind; name: string; binaries: string
 };
 class LifecycleError extends Error {}
 function selected(payload: unknown): string {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).some(key => key !== 'agentId')) throw new Error('客户端操作参数无效');
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !Object.hasOwn(payload, 'agentId') || Reflect.ownKeys(payload).length !== 1) throw new Error('客户端操作参数无效');
   const id = (payload as { agentId?: unknown }).agentId;
   if (typeof id !== 'string' || !Object.hasOwn(clients, id === 'codex-desktop' ? 'chatgpt-desktop' : id)) throw new Error('不支持的客户端标识');
   return id === 'codex-desktop' ? 'chatgpt-desktop' : id;
@@ -72,19 +74,26 @@ function powershell(): string {
 function encoded(source: string): string { return Buffer.from(source, 'utf16le').toString('base64'); }
 function input(value: unknown): string { return `$inputData = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(JSON.stringify(value), 'utf8').toString('base64')}')) | ConvertFrom-Json\n`; }
 const windowsPowerShellTimeoutMs = 45000;
-function script(source: string, data: unknown): Promise<any> {
+function childEnvironment(login?: ClientLoginLaunch): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    // Windows environment variable names are case insensitive.
+    if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE' || login?.unset.includes(key.toUpperCase())) delete env[key];
+  }
+  return env;
+}
+function script(source: string, data: unknown, login?: ClientLoginLaunch): Promise<any> {
   return new Promise((resolve, reject) => {
     execFile(powershell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded("$ErrorActionPreference='Stop'\n[Console]::OutputEncoding = [Text.Encoding]::UTF8\n" + input(data) + source)],
-      { windowsHide: true, timeout: windowsPowerShellTimeoutMs, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
+      { windowsHide: true, timeout: windowsPowerShellTimeoutMs, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8', env: login && childEnvironment(login) }, (error, stdout) => {
         if (error) { reject(new LifecycleError('无法安全读取或操作客户端进程，请手动退出后重试')); return; }
         try { resolve(JSON.parse(stdout.replace(/^\uFEFF/, '').trim())); } catch { reject(new LifecycleError('系统返回的客户端信息不完整，请手动退出后重试')); }
       });
   });
 }
-function detached(executable: string, args: string[], cwd?: string): Promise<void> {
+function detached(executable: string, args: string[], cwd?: string, login?: ClientLoginLaunch): Promise<void> {
   return new Promise((resolve, reject) => {
-    const env = { ...process.env };
-    delete env.ELECTRON_RUN_AS_NODE;
+    const env = childEnvironment(login);
     const child = spawn(executable, args, { shell: false, detached: true, stdio: 'ignore', windowsHide: false, cwd, env });
     child.once('error', () => reject(new LifecycleError('客户端启动失败，请检查安装是否完整或手动打开')));
     child.once('spawn', () => { child.unref(); resolve(); });
@@ -104,6 +113,8 @@ $ErrorActionPreference = 'Stop'
 try {
   if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { throw 'Terminal handles are redirected' }
   Set-Location -LiteralPath $inputData.workingDirectory
+  if ($inputData.codexHome) { $env:CODEX_HOME = $inputData.codexHome }
+  if ($inputData.claudeHome) { $env:CLAUDE_CONFIG_DIR = $inputData.claudeHome }
   if ($inputData.copilotHome) { $env:COPILOT_HOME = $inputData.copilotHome; $env:COPILOT_PROVIDERS_CONFIG = $inputData.copilotProviders }
   if ($inputData.geminiHome) { $env:GEMINI_CLI_HOME = $inputData.geminiHome }
   if (!(Test-Path -LiteralPath $inputData.executable -PathType Leaf)) { throw 'Client executable is unavailable' }
@@ -114,10 +125,15 @@ try {
   Write-Host 'The client was not started. Please open a new terminal and try again.' -ForegroundColor Red
   return
 }
-& $inputData.executable
+if ($inputData.loginArgs) {
+  $clientArgs = @($inputData.loginArgs)
+  & $inputData.executable @clientArgs
+} else {
+  & $inputData.executable
+}
 `;
 
-async function openWindowsTerminal(target: ClientTarget, workingDirectory: string): Promise<void> {
+async function openWindowsTerminal(target: ClientTarget, workingDirectory: string, login?: ClientLoginLaunch): Promise<void> {
   if (!path.win32.isAbsolute(workingDirectory) || /[\x00-\x1f\x7f]/.test(workingDirectory)) throw new LifecycleError('终端工作目录无效，请重新检查客户端配置');
   try { if (!fs.statSync(workingDirectory).isDirectory()) throw new Error(); }
   catch { throw new LifecycleError('终端工作目录不存在，请重新检查客户端配置'); }
@@ -127,9 +143,11 @@ async function openWindowsTerminal(target: ClientTarget, workingDirectory: strin
     const isolated = process.env.AURORA_CLIENT_HOME;
     const paths = target.agentId === 'copilot-cli' ? copilotCliPaths(isolated || os.homedir(), isolated ? {} : process.env) : undefined;
     const geminiHome = target.agentId === 'gemini-cli' ? geminiCliHome(isolated || os.homedir(), isolated ? undefined : process.env.GEMINI_CLI_HOME) : undefined;
-    const source = input({ executable: target.executable, workingDirectory, reply, nonce, geminiHome, ...(paths ? { copilotHome: path.dirname(paths[1]), copilotProviders: paths[0] } : {}) }) + terminalReadyScript;
+    const codexHome = isolated && target.agentId === 'codex-cli' ? path.join(isolated, '.codex') : undefined;
+    const claudeHome = isolated && target.agentId === 'claude-code' ? path.join(isolated, '.claude') : undefined;
+    const source = input({ executable: target.executable, workingDirectory, reply, nonce, loginArgs: login?.args, codexHome, claudeHome, geminiHome, ...(paths ? { copilotHome: path.dirname(paths[1]), copilotProviders: paths[0] } : {}) }) + terminalReadyScript;
     let started: { pid?: number };
-    try { started = await script(openTerminalScript, { shell: powershell(), command: encoded(source), workingDirectory }); }
+    try { started = await script(openTerminalScript, { shell: powershell(), command: encoded(source), workingDirectory }, login); }
     catch { throw new LifecycleError('Windows 未能打开交互终端，请从开始菜单打开终端后重试'); }
     if (!Number.isInteger(started?.pid) || started.pid! <= 0) throw new LifecycleError('Windows 未确认新终端进程，请检查终端窗口后重试');
     // A new interactive PowerShell can take as long to initialize as the launcher.
@@ -374,19 +392,57 @@ export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
     if (!['requested', 'gone', 'blocked', 'changed'].includes(result.result)) throw new LifecycleError('客户端强制结束请求未被系统确认');
     return result.result;
   },
-  async startDesktop(target) {
-    if (process.platform === 'darwin') return macLifecycle.startDesktop(target);
-    if (target.aumid) await detached(path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe'), ['shell:AppsFolder\\' + target.aumid]);
-    else await detached(target.executable, [], path.dirname(target.executable));
+  async startDesktop(target, login) {
+    if (process.platform === 'darwin') return macLifecycle.startDesktop(target, login);
+    if (target.aumid) await detached(path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'explorer.exe'), ['shell:AppsFolder\\' + target.aumid], undefined, login);
+    else await detached(target.executable, [], path.dirname(target.executable), login);
   },
-  async openTerminal(target, workingDirectory) {
-    if (process.platform === 'darwin') return macLifecycle.openTerminal(target, workingDirectory);
+  async openTerminal(target, workingDirectory, login) {
+    if (process.platform === 'darwin') return macLifecycle.openTerminal(target, workingDirectory, login);
     if (target.kind !== 'cli' || !this.validateTarget(target)) throw new LifecycleError('命令行客户端程序已变化，请重新检测后再打开');
-    await openWindowsTerminal(target, workingDirectory);
+    await openWindowsTerminal(target, workingDirectory, login);
   },
   now: () => Date.now(),
   delay: milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
 };
+
+const openaiOverrides = ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'OPENAI_MODEL', 'CODEX_API_KEY', 'OPENAI_API_BASE'];
+const claudeOverrides = [
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+];
+const loginPlans: Record<string, ClientLoginLaunch & { hint: string }> = {
+  'codex-cli': { args: ['login'], unset: openaiOverrides, hint: '请在新终端按 codex login 提示使用 ChatGPT 账号登录。' },
+  'claude-code': { args: ['auth', 'login', '--claudeai'], unset: claudeOverrides, hint: '请按终端提示登录 Claude。若版本不支持 --claudeai，可运行 claude auth login 并选择 Claude 账号。' },
+  'copilot-cli': { args: ['login'], unset: ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'COPILOT_PROVIDER_BASE_URL', 'COPILOT_PROVIDER_API_KEY'], hint: '请按 copilot login 提示完成 GitHub 授权。旧版可在 Copilot CLI 内输入 /login。' },
+  'gemini-cli': { args: [], unset: ['GEMINI_API_KEY', 'GEMINI_MODEL', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'GOOGLE_GENAI_API_VERSION', 'GOOGLE_GENAI_USE_VERTEXAI', 'GOOGLE_APPLICATION_CREDENTIALS'], hint: '请在 Gemini CLI 内输入 /auth，选择使用 Google 账号登录。' },
+  'chatgpt-desktop': { args: [], unset: openaiOverrides, hint: '请在 ChatGPT / Codex 桌面版中完成登录。' },
+  'claude-desktop': { args: [], unset: claudeOverrides, hint: '请在 Claude 桌面版中完成登录。桌面版与 Claude Code 的登录相互独立。' },
+};
+
+/** Launch the official client only. Never restart an app or treat launch as proof of sign-in. */
+export async function openClientLogin(payload: unknown, runtime: ClientLifecycleRuntime = nativeClientLifecycleRuntime): Promise<ClientLifecycleResult> {
+  const agentId = selected(payload), { kind, name } = clients[agentId];
+  const result = (ok: boolean, operation: ClientLifecycleResult['operation'], message: string) => ({ ok, agentId, kind, operation, message });
+  if (!Object.hasOwn(loginPlans, agentId) || !['win32', 'darwin'].includes(runtime.platform)) {
+    return result(false, 'unsupported', '暂不支持在此环境打开该客户端的登录，请在官方客户端中登录。');
+  }
+  const { args, unset, hint } = loginPlans[agentId];
+  try {
+    const target = await runtime.resolveTarget(agentId, runtime.detect(agentId));
+    if (!target) return result(false, 'failed', `未检测到 ${name}，请先安装，或在官方客户端中手动登录。`);
+    if (target.agentId !== agentId || target.kind !== kind || !runtime.validateTarget(target)) return result(false, 'failed', '客户端程序已变化，请重新检测后再操作。');
+    if (kind === 'cli') {
+      await runtime.openTerminal(target, runtime.home(), { args, unset });
+      return result(true, 'opened-terminal', '已提交启动命令。' + hint);
+    }
+    await runtime.startDesktop(target, { args, unset });
+    return result(true, 'started', '已请求打开客户端。' + hint);
+  } catch (error) {
+    return result(false, 'failed', error instanceof LifecycleError || error instanceof MacLifecycleError ? error.message : '无法打开登录窗口，请检查安装或在官方客户端中手动登录。');
+  }
+}
 
 /** Runtime injection is for trusted main-process code and isolated tests, never IPC payloads. */
 export function createClientLifecycle(runtime: ClientLifecycleRuntime) {

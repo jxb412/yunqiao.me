@@ -312,6 +312,23 @@ button:disabled { cursor: not-allowed; }
 .identity-source > span { flex: none; }
 .identity-source code { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .identity-actions { margin-top: auto; padding-top: 4px; }
+.official-shortcut { display: flex; align-items: center; gap: 7px; width: 100%; margin: 10px 0; padding: 9px 11px; border: 1px solid var(--stroke); border-radius: 8px; background: var(--bg); color: var(--accent); font-size: 12px; font-weight: 600; cursor: pointer; }
+.official-shortcut:hover, .official-brands button:hover { border-color: var(--accent); }
+.official-tabs { margin-bottom: 16px; }
+.official-tabs button { flex: 1; min-width: 0; }
+.official-access { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.official-access p { margin: 5px 0 0; line-height: 1.65; }
+.official-access .notice { margin: 0; }
+.official-brands { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr)); gap: 8px; }
+.official-brands button { min-height: 44px; padding: 10px; border-radius: 9px; color: var(--text); border: 1px solid var(--stroke); background: var(--panel-solid); font-size: 13px; cursor: pointer; }
+.official-brands button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--bg); font-weight: 650; }
+.official-summary { padding: 15px; border: 1px solid var(--stroke); border-radius: 10px; background: var(--bg); font-size: 13px; }
+.official-summary details { margin-top: 8px; font-size: 12px; color: var(--muted); }
+.official-summary summary { cursor: pointer; color: var(--accent); }
+.official-summary code { margin-top: 6px; display: block; white-space: pre-wrap; }
+.official-summary [role="alert"] { color: var(--warn); }
+.official-tabs, .official-targets { flex-wrap: wrap; }
+.official-actions { gap: 8px; }
 .provider-origin { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; }
 .provider-origin .chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .provider-balance { padding: 12px; border: 1px solid var(--stroke); border-radius: 10px; background: var(--bg); min-width: 0; }

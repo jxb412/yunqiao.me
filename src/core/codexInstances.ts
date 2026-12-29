@@ -95,7 +95,8 @@ function resolveSelection(store: InstanceStore, profile: CodexInstance) {
   return { name: provider.name, baseUrl, key, model: applyContextDefaults(model) };
 }
 
-export function listCodexInstances(store: InstanceStore): CodexInstanceList {
+/** Read only saved profile selections, without resolving credentials or opening an instance's home. */
+export function listCodexInstanceProfiles(store: Pick<InstanceStore, 'dir'>): Pick<CodexInstanceList, 'instances' | 'warnings'> {
   const root = checkedDirectory(store.dir, 'codex-instances', false);
   const instances: CodexInstance[] = [], warnings: string[] = [];
   if (root) {
@@ -107,6 +108,11 @@ export function listCodexInstances(store: InstanceStore): CodexInstanceList {
     }
     instances.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   }
+  return { instances, warnings };
+}
+
+export function listCodexInstances(store: InstanceStore): CodexInstanceList {
+  const { instances, warnings } = listCodexInstanceProfiles(store);
   const globalProxy = store.getSettings().proxy;
   const providers = store.listProviders().filter(p => supportsDirect(p, globalProxy)).flatMap(provider => {
     const keys = configuredProviderKeys(provider).map(({ id, label }) => ({ id, label }));

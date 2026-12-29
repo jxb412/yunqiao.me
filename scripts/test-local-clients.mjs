@@ -8,6 +8,28 @@ import { build } from 'esbuild';
 const workspace = path.resolve(import.meta.dirname, '..');
 const temporaryRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-local-clients-')));
 const require = createRequire(import.meta.url);
+function withLocalLogin(f, run, overrides = {}) {
+  const changes = { AURORA_CLIENT_HOME: f.home, ...overrides };
+  const before = Object.fromEntries(Object.keys(changes).map(key => [key, process.env[key]]));
+  try {
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    run((agentId, expected) => {
+      const result = api.inspectLocalLogin(f.store, { agentId });
+      assert.deepEqual(Object.keys(result).sort(), ['checkedAt', 'message', 'ok', 'status']);
+      assert.equal(result.status, expected); assert.equal(result.ok, expected !== 'unknown');
+      assert.equal(new Date(result.checkedAt).toISOString(), result.checkedAt);
+      assert(!JSON.stringify(result).includes('fixture-private'));
+      assert(!JSON.stringify(result).includes(JSON.stringify(f.home).slice(1, -1)));
+      return result;
+    });
+  } finally {
+    for (const [key, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+}
 const bundle = path.join(temporaryRoot, 'local-clients.cjs');
 await build({ stdin: { contents: `export * from './src/core/localClients.ts'; export { AuroraStore } from './src/core/store/index.ts';`, resolveDir: workspace, loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
 const api = require(bundle);
@@ -22,6 +44,96 @@ const relayConfig = (key, name = 'Relay') => `model_provider = "relay"\nmodel = 
 const sub2apiConfig = (headers = 'http_headers = { "x-openai-actor-authorization" = "local-image-extension" }') => `model_provider = "sub2api"\nmodel = "gpt-5.4"\n[model_providers.sub2api]\nname = "Sub2API"\nbase_url = "https://sub2api.test/v1"\nwire_api = "responses"\nrequires_openai_auth = false\nexperimental_bearer_token = "sk-sub2api-static-bearer"\n${headers}\n`;
 
 try {
+  test('Login status allows only an explicit known client without paths or command arguments', () => {
+    const f = fixture('login-payload');
+    withLocalLogin(f, () => {
+      for (const bad of [null, [], {}, Object.create({ agentId: 'claude-code' }), { agentId: 'constructor' }, { agentId: 'codex-desktop' },
+        { agentId: 'codex-cli', home: f.home }, { agentId: 'claude-code', args: [] }, { agentId: 'gemini-cli', env: {} }]) {
+        assert.throws(() => api.inspectLocalLogin(f.store, bad), /检测/);
+      }
+    });
+  });
+  test('Codex and desktop share one read-only login record, independent of API keys and the import ledger', () => {
+    const f = fixture('login-codex');
+    const file = path.join(f.home, '.codex', 'auth.json');
+    const ledger = path.join(f.store.dir, 'local-client-imports.json');
+    write(ledger, 'malformed-ledger-fixture-private');
+    codex(f, relayConfig('sk-fixture-private-relay'), { auth_mode: 'apikey', OPENAI_API_KEY: 'fixture-private-key' });
+    write(path.join(f.home, '.claude', '.credentials.json'), { claudeAiOauth: { accessToken: 'fixture-private-claude' } });
+    withLocalLogin(f, inspect => {
+      inspect('codex-cli', 'missing');
+      write(file, { auth_mode: 'apikey', tokens: { access_token: 'fixture-private-stale' } });
+      inspect('chatgpt-desktop', 'missing');
+      write(file, { auth_mode: 'chatgpt', tokens: { id_token: 'fixture-private-id' } });
+      inspect('codex-cli', 'record-only');
+      const claims = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 60 })).toString('base64url');
+      write(file, { tokens: { access_token: 'fixture-private.' + claims + '.expired' } });
+      inspect('chatgpt-desktop', 'expired');
+      write(file, { tokens: { access_token: 'fixture-private-access', account_id: 'fixture-private-account' } });
+      const original = fs.readFileSync(file), reads = [], read = fs.readFileSync;
+      try {
+        fs.readFileSync = (name, ...args) => { reads.push(name); return read(name, ...args); };
+        inspect('chatgpt-desktop', 'present'); inspect('codex-cli', 'present');
+      } finally { fs.readFileSync = read; }
+      assert.deepEqual(reads, [file, file]);
+      assert.deepEqual(fs.readFileSync(file), original);
+      assert.equal(fs.readFileSync(ledger, 'utf8'), 'malformed-ledger-fixture-private');
+      assert.deepEqual(f.store.listProviders(), []);
+    });
+  });
+  test('Claude Code and Gemini recognize records and expiry without inferring desktop or Copilot CLI sessions', () => {
+    const f = fixture('login-identity');
+    const claude = path.join(f.home, '.claude', '.credentials.json');
+    const gemini = path.join(f.home, '.gemini', 'oauth_creds.json');
+    for (const root of [path.join(f.home, '.config'), path.join(f.home, 'AppData', 'Roaming')]) {
+      write(path.join(root, 'github-copilot', 'hosts.json'), { 'github.com': { oauth_token: 'fixture-private-editor' } });
+    }
+    withLocalLogin(f, inspect => {
+      inspect('claude-code', 'missing'); inspect('gemini-cli', 'missing');
+      write(path.join(f.home, '.claude.json'), { oauthAccount: { emailAddress: 'fixture-private@example.org' } });
+      inspect('claude-code', 'record-only');
+      write(claude, { claudeAiOauth: { accessToken: 'fixture-private-access', expiresAt: Date.now() - 2000 } });
+      inspect('claude-code', 'expired');
+      write(claude, { claudeAiOauth: { accessToken: 'fixture-private-access', expiresAt: Date.now() + 60000 } });
+      inspect('claude-code', 'present');
+      write(gemini, { refresh_token: 'fixture-private-refresh' }); inspect('gemini-cli', 'record-only');
+      write(gemini, { access_token: 'fixture-private-access', expiry_date: String(Date.now() - 2000) }); inspect('gemini-cli', 'expired');
+      write(gemini, { access_token: 'fixture-private-access' }); inspect('gemini-cli', 'present');
+      const read = fs.readFileSync, reads = [];
+      try {
+        fs.readFileSync = (name, ...args) => { reads.push(name); return read(name, ...args); };
+        inspect('claude-desktop', 'unobservable'); inspect('copilot-cli', 'unobservable');
+      } finally { fs.readFileSync = read; }
+      assert.deepEqual(reads, []);
+      assert(!fs.existsSync(path.join(f.store.dir, 'local-client-imports.json')));
+    });
+  });
+  test('Native home overrides are respected and isolated mode never falls back to them', () => {
+    const f = fixture('login-custom');
+    const custom = path.join(f.home, 'profile with spaces');
+    write(path.join(custom, '.claude.json'), { oauthAccount: { emailAddress: 'fixture-private@example.org' } });
+    write(path.join(custom, 'auth.json'), { tokens: { access_token: 'fixture-private-custom' } });
+    write(path.join(custom, '.gemini', 'oauth_creds.json'), { access_token: 'fixture-private-custom' });
+    const env = { CODEX_HOME: custom, CLAUDE_CONFIG_DIR: custom, GEMINI_CLI_HOME: custom, HOME: f.home, USERPROFILE: f.home };
+    withLocalLogin(f, inspect => {
+      inspect('codex-cli', 'missing'); inspect('claude-code', 'missing'); inspect('gemini-cli', 'missing');
+    }, env);
+    withLocalLogin(f, inspect => {
+      inspect('codex-cli', 'present'); inspect('claude-code', 'record-only'); inspect('gemini-cli', 'present');
+    }, { ...env, AURORA_CLIENT_HOME: undefined });
+  });
+  test('Malformed, non-file and redirected login records fail without exposing paths or raw errors', () => {
+    const f = fixture('login-invalid');
+    const claude = path.join(f.home, '.claude', '.credentials.json');
+    write(claude, 'not json fixture-private');
+    fs.mkdirSync(path.join(f.home, '.gemini', 'oauth_creds.json'), { recursive: true });
+    const other = path.join(f.home, 'other');
+    write(path.join(other, 'auth.json'), { tokens: { access_token: 'fixture-private-unrelated' } });
+    fs.symlinkSync(other, path.join(f.home, '.codex'), process.platform === 'win32' ? 'junction' : 'dir');
+    withLocalLogin(f, inspect => {
+      inspect('claude-code', 'unknown'); inspect('gemini-cli', 'unknown'); inspect('codex-cli', 'unknown');
+    });
+  });
   test('Gemini source discovery follows dotenv duplicate, comment and multiline value semantics without executing values', () => {
     const f = fixture('gemini-dotenv');
     const src = 'GEMINI_MODEL=early\r\nGEMINI_API_KEY=old-fixture\r\n'

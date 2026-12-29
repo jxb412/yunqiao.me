@@ -526,8 +526,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
     case 'model.batch.apply':
       return manageModels(store, payload, true);
     case 'provider.delete':
-      store.deleteProvider(payload.id);
-      return { ok: true };
+      return { ok: true, ...store.deleteProvider(payload.id) };
     case 'provider.test':
       return testProvider(deps, payload);
     case 'provider.models':

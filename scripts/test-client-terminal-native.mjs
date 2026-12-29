@@ -55,12 +55,14 @@ try {
 class TerminalFixture {
   [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
-  static void Main() {
+  static void Main(string[] args) {
     string root=AppDomain.CurrentDomain.BaseDirectory;
     IntPtr window=GetConsoleWindow();
     File.WriteAllText(Path.Combine(root,"ready.json"), "{\\"pid\\":"+Process.GetCurrentProcess().Id+",\\"window\\":"+window.ToInt64()+",\\"visible\\":"+IsWindowVisible(window).ToString().ToLowerInvariant()+",\\"inputRedirected\\":"+Console.IsInputRedirected.ToString().ToLowerInvariant()+",\\"outputRedirected\\":"+Console.IsOutputRedirected.ToString().ToLowerInvariant()+"}");
     File.WriteAllText(Path.Combine(root,"cwd.txt"),Environment.CurrentDirectory);
     File.WriteAllText(Path.Combine(root,"gemini-home.txt"),Environment.GetEnvironmentVariable("GEMINI_CLI_HOME") ?? "");
+    File.WriteAllText(Path.Combine(root,"args.txt"),String.Join(" ",args));
+    File.WriteAllText(Path.Combine(root,"overrides.txt"),Environment.GetEnvironmentVariable("ANTHROPIC_BASE_URL")==null && Environment.GetEnvironmentVariable("ANTHROPIC_AUTH_TOKEN")==null ? "clear":"present");
     DateTime deadline=DateTime.UtcNow.AddSeconds(90);
     while(DateTime.UtcNow<deadline && !File.Exists(Path.Combine(root,"stop"))) { File.WriteAllText(Path.Combine(root,"heartbeat"),"alive"); Thread.Sleep(100); }
   }
@@ -74,7 +76,7 @@ class TerminalFixture {
     const dir = path.join(temporary, name); fs.mkdirSync(dir);
     const exe = path.join(dir, client + '.exe'); fs.copyFileSync(binary, exe);
     const command = shim ? path.join(dir, client + '.cmd') : exe;
-    if (shim) fs.writeFileSync(command, '@echo off\r\n"%~dp0claude.exe"\r\n');
+    if (shim) fs.writeFileSync(command, '@echo off\r\n"%~dp0claude.exe" %*\r\n');
     const value = { dir, command }; fixtures.push(value); return value;
   }
   const native = fixture('native client with spaces');
@@ -109,6 +111,29 @@ class TerminalFixture {
     assert(result.ok, result.message);
     const homeFile = path.join(gemini.dir, 'gemini-home.txt');
     await waitFor(() => fs.existsSync(homeFile) && fs.readFileSync(homeFile, 'utf8') === temporary, 'Gemini did not receive the configured home');
+  });
+  await check('The isolated Claude login shim receives fixed arguments and no inherited API override', async () => {
+    const login = fixture("login 'quoted' & 中文", true);
+    const prior = { ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN: process.env.ANTHROPIC_AUTH_TOKEN };
+    try {
+      process.env.ANTHROPIC_BASE_URL = 'https://example.invalid';
+      process.env.ANTHROPIC_AUTH_TOKEN = 'fixture-only';
+      const result = await api.openClientLogin({ agentId: 'claude-code' }, {
+        ...api.nativeClientLifecycleRuntime, home: () => login.dir,
+        detect: () => ({ installed: true, configured: false, command: login.command }),
+      });
+      assert(result.ok, result.message);
+      const output = path.join(login.dir, 'overrides.txt');
+      await waitFor(() => fs.existsSync(output) && fs.statSync(output).size, 'Login fixture was not launched');
+      assert.equal(fs.readFileSync(output, 'utf8'), 'clear');
+      assert.equal(fs.readFileSync(path.join(login.dir, 'args.txt'), 'utf8'), 'auth login --claudeai');
+      assert.equal(process.env.ANTHROPIC_BASE_URL, 'https://example.invalid');
+      assert.equal(process.env.ANTHROPIC_AUTH_TOKEN, 'fixture-only');
+    } finally {
+      for (const [key, value] of Object.entries(prior)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
   });
   await check('Opening another CLI leaves the original interactive session running', async () => {
     assert(report(native)?.pid); process.kill(report(native).pid, 0);

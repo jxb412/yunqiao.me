@@ -319,6 +319,12 @@ export function backupPlanFiles(agentId: string, backup: string, allowed: string
   return loadManifest(backup, agentId, allowed).files.map(({ path, ownedJson }) => ({ path, ownedJson }));
 }
 
+/** Match one installed file without reading other credentials or the original backup contents. */
+export function matchesInstalledFile(agentId: string, backup: string, allowed: string[], file: ConfigSnapshot): boolean {
+  const entry = loadManifest(backup, agentId, allowed).files.find(item => sameConfigPath(item.path, file.path));
+  return file.existed && !!entry && entry.installedHash === digest(file.before);
+}
+
 /** The action layer uses the same validated manifest and merged restore bytes as the adapter. */
 export function expectedPlanFiles(agentId: string, backup: string | undefined, files: { path: string; existed: boolean; content: string }[], restoring = false): Map<string, { existed: boolean; hash: string }> {
   if (!backup || !files.length) throw new Error('缺少可核验的客户端备份');

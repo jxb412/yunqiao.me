@@ -11,8 +11,8 @@ const root = path.resolve(import.meta.dirname, '..');
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'yunqiao-engineering-')));
 process.env.AURORA_CLIENT_HOME = path.join(scratch, 'clients');
 const bundle = path.join(scratch, 'core.cjs');
-await build({ stdin: { contents: ['store/index', 'gateway/router', 'gateway/server', 'actions', 'util'].map(file => `export * from './src/core/${file}.ts';`).join('\n'), resolveDir: root, loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent' });
-const { AuroraStore, JsonFile, JsonLines, Router, GatewayServer, summarizeUsage, dayKey, runAction } = createRequire(import.meta.url)(bundle);
+await build({ stdin: { contents: ['store/index', 'gateway/router', 'gateway/server', 'actions', 'util', 'codexInstances', 'gateway/historyRoute', 'gateway/compactionPolicy'].map(file => `export * from './src/core/${file}.ts';`).join('\n'), resolveDir: root, loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent' });
+const { AuroraStore, JsonFile, JsonLines, Router, GatewayServer, summarizeUsage, dayKey, runAction, saveCodexInstance, codexHistoryBasePath, saveCompactionSettings } = createRequire(import.meta.url)(bundle);
 const backupBundle = path.join(scratch, 'desktop-backup.cjs');
 await build({ entryPoints: [path.join(root, 'src/main/configBackup.ts')], bundle: true, platform: 'node', format: 'cjs', outfile: backupBundle, logLevel: 'silent' });
 const { readConfigBackup, writeConfigBackup, writeManualConfigBackup } = createRequire(import.meta.url)(backupBundle);
@@ -72,6 +72,115 @@ try {
       store.saveAgent({ id: 'claude-code', ...state });
       assert.throws(() => store.deleteProvider(a.id), /请先更换或恢复客户端配置/); assert(store.getProvider(a.id));
     }
+  });
+  const codexIds = ['codex-cli', 'chatgpt-desktop', 'codex-desktop'];
+  function staleCodex() {
+    const store = fresh(), active = provider(store, 'Relay');
+    const old = store.saveProvider({ name: 'OpenAI', presetId: 'openai', enabled: false, apiKeys: [], models: [] });
+    process.env.AURORA_CLIENT_HOME = path.join(store.dir, 'isolated');
+    const home = path.join(process.env.AURORA_CLIENT_HOME, '.codex'), file = path.join(home, 'config.toml');
+    fs.mkdirSync(home, { recursive: true });
+    const backup = path.join(home, 'previous.json'), history = path.join(home, 'history.jsonl');
+    fs.writeFileSync(backup, 'original'); fs.writeFileSync(history, 'history');
+    store.saveAgents(codexIds.map(id => ({ id, connected: true, providerId: old.id, mode: 'gateway', model: 'old', configPath: file, backupPath: backup })));
+    return { store, active, old, file, history, backup };
+  }
+  await check('Deleting a retired Codex binding detaches only stale aliases, retaining files, backups, history and other routes', async () => {
+    const { store, active, old, file, backup, history } = staleCodex();
+    const config = `model_provider = "yunqiao"\nmodel = "${active.id}/openai/gpt"\n`;
+    fs.writeFileSync(file, config);
+    const kept = store.saveAgent({ id: 'claude-code', connected: true, providerId: active.id, model: 'model-a' });
+    const member = { providerId: active.id, model: 'model-a', weight: 2 };
+    store.saveGroup({ name: 'retained', members: [{ providerId: old.id, model: null, weight: 1 }, member] });
+    const result = await runAction({ store }, 'provider.delete', { id: old.id });
+    assert.equal(result.ok, true); assert.deepEqual(result.detachedAgentIds.sort(), [...codexIds].sort());
+    const disk = new AuroraStore(store.dir);
+    assert.equal(disk.getProvider(old.id), undefined); assert(disk.getProvider(active.id));
+    assert.deepEqual(disk.listGroups()[0].members, [member]); assert.deepEqual(disk.listAgents()[kept.id], kept);
+    for (const id of codexIds) {
+      const state = disk.listAgents()[id];
+      assert(!state.connected && !state.pendingReapply && !state.providerId && !state.model);
+      assert.equal(state.backupPath, backup); assert.equal(state.configPath, file);
+    }
+    for (const [name, text] of [[file, config], [backup, 'original'], [history, 'history']]) assert.equal(fs.readFileSync(name, 'utf8'), text);
+  });
+  await check('Missing config, stale imported records and slash-containing upstream Codex models do not trap a disabled empty preset', () => {
+    const { store, active, old } = staleCodex();
+    const live = store.saveAgent({ id: 'chatgpt-desktop', connected: true, providerId: active.id, model: 'OpenAI/gpt' });
+    store.saveAgent({ id: 'codex-desktop', connected: false, pendingReapply: true });
+    store.deleteProvider(old.id); assert.deepEqual(store.listAgents()[live.id], live);
+    assert(!store.listAgents()['codex-desktop'].pendingReapply);
+  });
+  await check('A direct or external upstream model named openai/... is not an OpenAI gateway binding', () => {
+    for (const transport of ['yunqiao', 'other']) {
+      const { store, active, old, file } = staleCodex();
+      const config = `model_provider="${transport}"\nmodel="openai/gpt"\n`;
+      fs.writeFileSync(file, config);
+      const current = store.saveAgent({ id: 'chatgpt-desktop', connected: true, providerId: active.id, mode: 'direct', model: 'openai/gpt' });
+      store.deleteProvider(old.id); assert.deepEqual(store.listAgents()[current.id], current);
+      assert.equal(fs.readFileSync(file, 'utf8'), config);
+    }
+  });
+  await check('Renamed upstream models and stale role mappings do not attach an empty disabled preset by name alone', () => {
+    const { store, active, old, file } = staleCodex();
+    const text = 'model_provider="yunqiao"\nmodel="openai/gpt"\n';
+    fs.writeFileSync(file, text);
+    const desktop = store.saveAgent({ id: 'chatgpt-desktop', connected: true, providerId: active.id, mode: 'direct', model: 'previous' });
+    store.saveProvider({ id: active.id, models: [] });
+    store.saveAgent({ id: 'claude-code', connected: true, providerId: active.id, mode: 'gateway', modelMap: { opus: old.id + '/gpt' } });
+    assert.throws(() => store.deleteProvider(old.id), /claude-code/);
+    const claude = store.saveAgent({ id: 'claude-code', modelMap: { opus: 'openai/gpt' } });
+    store.deleteProvider(old.id);
+    assert.equal(fs.readFileSync(file, 'utf8'), text);
+    assert.deepEqual(store.listAgents()['chatgpt-desktop'], desktop);
+    assert.deepEqual(store.listAgents()['claude-code'], claude);
+  });
+  await check('A bare gateway model cannot select an empty disabled supplier via stale Codex metadata', () => {
+    const { store, active, old, file } = staleCodex();
+    fs.writeFileSync(file, 'model_provider="yunqiao"\nmodel="model-a"\n');
+    store.deleteProvider(old.id);
+    assert.equal(new Router(store).resolveModel('model-a').candidates[0].provider.id, active.id);
+  });
+  await check('Live Codex profile, current history aliases, direct bindings and invalid TOML stay protected with one shared remedy', () => {
+    const { store, active, old, file } = staleCodex();
+    const settings = [
+      `model_provider="yunqiao"\nmodel="${old.id}/model-a"`,
+      `model_provider="yunqiao"\nmodel="${active.id}/model-a"\nprofile="chosen"\n[profiles.chosen]\nmodel="${old.id}/model-a"`,
+      `model_provider="yunqiao"\nmodel="${active.id}/model-a"\n[model_providers.history]\nbase_url="http://127.0.0.1:3425${codexHistoryBasePath(old.id + '/model-a')}"`,
+      'model_provider="openai"\nopenai_base_url="http://127.0.0.1:3425/codex-coexist/v1"\nmodel="official/o3"',
+      'model = "invalid TOML fixture-private',
+      'model_provider="yunqiao"\nmodel="old"',
+    ];
+    for (const text of settings) {
+      fs.writeFileSync(file, text);
+      if (text.includes('codex-coexist')) store.saveAgents(codexIds.map(id => ({ id, connected: true, authMode: 'coexist' })));
+      if (text.endsWith('"old"')) store.saveAgents(codexIds.map(id => ({ id, connected: true, mode: 'direct' })));
+      assert.throws(() => store.deleteProvider(old.id), e => /Codex/.test(e.message) && /请/.test(e.message) && !/fixture-private|codex-desktop/.test(e.message));
+      assert(store.getProvider(old.id)); assert(store.listAgents()['codex-cli'].connected);
+      assert.equal(fs.readFileSync(file, 'utf8'), text);
+    }
+  });
+  await check('Independent instance selections and enabled compaction rules must be changed explicitly before deletion', () => {
+    const store = fresh(), first = provider(store, 'First'), second = provider(store, 'Second');
+    for (const p of [first, second]) store.saveProvider({ id: p.id, format: 'openai-responses' });
+    const instance = saveCodexInstance(store, { name: 'Work', providerId: first.id, keyId: first.apiKeys[0].id, model: 'model-a' });
+    assert.throws(() => store.deleteProvider(first.id), /实例.*Work.*请/);
+    saveCodexInstance(store, { ...instance, providerId: second.id });
+    saveCompactionSettings(store, { enabled: true, confirmed: true, sourceId: second.id, sourceModel: 'model-a', targetId: first.id, targetModel: 'model-a' });
+    assert.throws(() => store.deleteProvider(first.id), /压缩.*请/);
+    saveCompactionSettings(store, { enabled: false });
+    store.deleteProvider(first.id); assert(store.getProvider(second.id));
+  });
+  await check('Stale agent cleanup fails atomically if connection records change during deletion', () => {
+    const { store, old } = staleCodex();
+    const write = store.providers.write.bind(store.providers);
+    store.providers.write = value => {
+      write(value);
+      if (!value.some(p => p.id === old.id)) new AuroraStore(store.dir).saveAgent({ id: 'claude-code', connected: true, providerId: old.id });
+    };
+    assert.throws(() => store.deleteProvider(old.id), /外部配置修改/);
+    const disk = new AuroraStore(store.dir);
+    assert(disk.getProvider(old.id)); assert(disk.listAgents()['codex-cli'].connected); assert(disk.listAgents()['claude-code'].connected);
   });
   await check('Deleting an unused supplier rolls back if removing its group references fails', () => {
     const store = fresh(), p = provider(store), group = store.saveGroup({ name: 'Group', members: [{ providerId: p.id, model: 'model-a', weight: 1 }] });

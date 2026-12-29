@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import PresetPicker from '../components/PresetPicker';
 import ClientRestart from '../components/ClientRestart';
+import { OfficialAccountDialog, officialKind } from '../components/OfficialAccount';
 import ClientPermissions from '../components/ClientPermissions';
 import ManualClientGuide from '../components/ManualClientGuide';
 import ClientDiagnostics from '../components/ClientDiagnostics';
@@ -31,6 +32,7 @@ export default function Agents({ state, reload, go }: PageProps) {
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<AgentCatalogItem | null>(null);
+  const [signIn, setSignIn] = useState('');
   const [restoring, setRestoring] = useState<AgentCatalogItem | null>(null);
   const [restoreFailure, setRestoreFailure] = useState<any>(null);
   const [busy, setBusy] = useState(false);
@@ -49,7 +51,7 @@ export default function Agents({ state, reload, go }: PageProps) {
     finally { setBusy(false); }
   }
   return <>
-    <div className="page-head"><div><div className="eyebrow">YOUR AI, CONNECTED</div><h1>连接你的 AI 客户端<span className="heading-dot">.</span></h1><p>中转站一键配置：选择客户端、填入 API 地址与密钥，应用后重启即可开始。</p></div><div className="actions"><Btn disabled={busy} onClick={detect}><Ico name="refresh" size={14} />{busy ? '正在检测…' : '检测本地客户端'}</Btn></div></div>
+    <div className="page-head"><div><div className="eyebrow">YOUR AI, CONNECTED</div><h1>连接你的 AI 客户端<span className="heading-dot">.</span></h1><p>选择客户端，使用自己的官方账号，或通过 API 密钥接入中转。</p></div><div className="actions"><Btn disabled={busy} onClick={detect}><Ico name="refresh" size={14} />{busy ? '正在检测…' : '检测本地客户端'}</Btn></div></div>
     {detectError && <div className="notice warning" role="alert">{detectError}<Btn size="sm" onClick={() => go('providers')}>查看本机扫描详情</Btn></div>}
     {!state.providers.length && !!window.aurora && <div className="notice"><Ico name="bolt" /><span className="grow">第一次使用云桥？绑定平台会员，查看新客活动与可领取额度。</span><Btn size="sm" onClick={() => go('membership')}>查看会员活动 →</Btn></div>}
     {Object.values(state.detected).some(item => item.detecting) && <p className="hint" role="status">正在后台检测已安装的客户端，你可以先选择客户端并预览配置。</p>}
@@ -69,17 +71,20 @@ export default function Agents({ state, reload, go }: PageProps) {
         <p className="client-description">{a.description}</p>
         <div className="tag-list"><span className={`chip ${a.support === 'automatic' ? 'accent' : ''}`}>{a.support === 'automatic' ? '自动配置' : a.support === 'unsupported' ? '官方账号登录' : '手动接入'}</span>{st?.connected && <span className="chip ok ellipsis" title={st.model}>{st.model}</span>}{a.protocol && a.support !== 'unsupported' && <span className="chip">{PROTOCOL_TEXT[a.protocol] || a.protocol}</span>}</div>
         <div className="client-card-actions"><button className="text-button" onClick={() => a.docsUrl ? call('app.openExternal', { url: a.docsUrl }) : setSelected(a)}>接入说明 <span>↗</span></button><div className="grow" />{st?.connected && <Btn variant="ghost" size="sm" onClick={() => { setRestoreFailure(null); setRestoring(a); }}>恢复</Btn>}<Btn variant={a.support === 'unsupported' ? 'default' : 'primary'} size="sm" onClick={() => setSelected(a)}>{a.support === 'unsupported' ? '查看说明' : st?.connected ? '更换配置' : '开始配置'} <span>→</span></Btn></div>
+        {window.aurora && officialKind(a.id) && <button className="official-shortcut" onClick={() => setSignIn(a.id)}><Ico name="user" size={14} />{st?.connected || st?.pendingReapply ? '切回官方账号' : '官方账号登录'}<span className="grow" />→</button>}
         <div className="client-tools"><ClientRestart agent={a} /><ClientDiagnostics agent={a} />{st?.connected && <ClientPermissions agent={a} onRestored={reload} />}</div>
       </article>;
     })}</div>
     {!clients.length && <Empty icon="⌕" title="没有匹配的客户端" hint="调整筛选条件，或搜索 Claude、Codex、WorkBuddy。" />}
     <div className="page-footnote"><Ico name="cloud" size={15} /><span>还没有模型服务？从厂商目录发现国内外供应商。</span><button className="text-button" onClick={() => go('catalog')}>浏览厂商目录 →</button></div>
     {selected && <ConnectWizard agent={state.agentCatalog.find(agent => agent.id === selected.id) || selected} state={state} reload={reload} onClose={() => setSelected(null)} />}
+    {signIn && <OfficialAccountDialog kind={officialKind(signIn)!} agentId={signIn} state={state} reload={reload} onClose={() => setSignIn('')} />}
     {restoring && <Modal title={`恢复 ${restoring.name} 的原配置`} sub="恢复接入前保存的配置备份。此操作会退出云桥的网关配置。" onClose={() => { if (!busy) setRestoring(null); }} foot={<><Btn disabled={busy} onClick={() => setRestoring(null)}>取消</Btn><Btn variant="primary" disabled={busy} onClick={async () => { setBusy(true); setRestoreFailure(null); try { const r = await call('agent.disconnect', { agentId: restoring.id }); if (!r.ok) { if (r.configApplied === true) setRestoreFailure(r); throw new Error(r.message); } await reload(); setRestoring(null); toast.push(r.message || '原配置已恢复，重启客户端后生效', 'ok'); } catch (e: any) { toast.push(e.message, 'bad'); } finally { setBusy(false); } }}>{busy ? '正在恢复配置…' : '恢复原配置'}</Btn></>}><div className="notice">{['codex-cli', 'chatgpt-desktop', 'codex-desktop'].includes(restoring.id) ? '先恢复原配置，再尝试整理对应历史。客户端运行中或历史处理暂未完成，都不影响配置恢复；保存工作并重启客户端后生效。' : '恢复后，请重启对应客户端。你的历史会话不受此操作影响。'}</div>{restoreFailure?.configApplied === true && <div className="notice warning" role="alert"><b>{restoreFailure.partialConfig ? '原配置只完成了部分恢复。' : restoreFailure.pendingReapply ? '原配置已恢复，但云桥连接记录未保存。' : '客户端配置已有更改，操作未完成。'}</b>{restoreFailure.partialConfig ? '已恢复的文件保持原样，没有自动改回当前网关配置。请退出客户端，核对以下路径，并按备份清单手动完成或调整恢复。' : restoreFailure.pendingReapply ? '已完成的配置恢复保持原样，不会自动改回网关设置。请退出客户端，检查实际配置，再按备份清单手动处理连接状态。' : '配置不会自动撤回。请退出客户端，按备份清单手动检查。'}{Array.isArray(restoreFailure.appliedFiles) && restoreFailure.appliedFiles.map((file: string, index: number) => <p className="mono muted" key={`${file}-${index}`}>{file}</p>)}{typeof restoreFailure.failedFile === 'string' && <p>发生问题的路径 <span className="mono muted">{restoreFailure.failedFile}</span></p>}{typeof restoreFailure.backup === 'string' && <p className="mono muted">备份清单 {restoreFailure.backup}</p>}</div>}</Modal>}
   </>;
 }
 
 function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogItem; state: PageProps['state']; reload: PageProps['reload']; onClose: () => void }) {
+  const [signIn, setSignIn] = useState(false);
   const previous = state.agents[agent.id];
   const codingDesktop = ['chatgpt-desktop', 'codex-desktop'].includes(agent.id);
   const codex = agent.id === 'codex-cli' || codingDesktop;
@@ -249,6 +254,7 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
     finally { setStateRefreshBusy(false); }
   }
   if (support === 'unsupported' && !codingDesktop) return <Modal title={agent.name} sub="客户端兼容性说明" onClose={onClose} foot={<><Btn onClick={onClose}>关闭</Btn>{agent.docsUrl && <Btn variant="primary" onClick={() => call('app.openExternal', { url: agent.docsUrl })}>打开官方说明 ↗</Btn>}</>}><div className="compatibility-info"><ClientMark id={agent.id} name={agent.name} /><h2>通过官方账号使用此客户端</h2><p>{agent.supportNote || agent.description}</p><p>如需自定义供应商，可选择支持自定义 API 的编程客户端或 API 工具。</p></div></Modal>;
+  if (signIn) return <OfficialAccountDialog kind={officialKind(agent.id)!} agentId={agent.id} state={state} reload={reload} onClose={onClose} />;
   return <Modal title={`配置 ${agent.name}`} sub="选择供应商和模型，预览后再应用到客户端。" onClose={() => { if (!busy && !clientActionActive) onClose(); }} width={800} foot={<div style={{ width: '100%', minWidth: 0 }}>
     <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 }}><Btn variant="ghost" disabled={busy || clientActionActive} onClick={onClose}>{result ? '完成' : '取消'}</Btn>{!result && step > 0 && <Btn disabled={busy} onClick={() => { setStep(step - 1); clearSelectionFeedback(); setError(''); }}>上一步</Btn>}{!result && step === 0 && <Btn variant="primary" disabled={busy || (!creating && !provider?.enabled)} onClick={() => run(async () => { if (creating) await saveNew(); else setStep(1); })}>{busy ? '保存中…' : creating ? '保存并选模型 →' : '下一步：选择模型 →'}</Btn>}{!result && step === 1 && <Btn variant="primary" disabled={busy || connectionTestActive || !chosenModel || !!modelIssue} onClick={() => run(prepare)}>{busy ? '生成预览…' : '预览配置 →'}</Btn>}{!result && step === 2 && preview && support === 'automatic' && <Btn variant="primary" disabled={busy} onClick={() => run(apply)}>{busy ? '正在保存配置…' : '保存配置'}</Btn>}</div></div>}>
     <div className="wizard-steps">{['连接供应商', '选择模型', '预览并应用'].map((name, i) => <div key={name} className={step === i ? 'active' : step > i ? 'done' : ''}><span>{step > i ? '✓' : i + 1}</span>{name}</div>)}</div>
@@ -278,6 +284,7 @@ function ConnectWizard({ agent, state, reload, onClose }: { agent: AgentCatalogI
       {result.history.backupPath && <details><summary>{result.history.status === 'completed' ? '查看历史备份位置' : '查看历史处理记录位置'}</summary><p className="mono muted">{result.history.backupPath}</p></details>}
     </div></details>}{payload.authMode === 'coexist' && <p>重启客户端后，在模型菜单选择“官方”或对应供应商。切换服务建议新建会话，避免不同供应商的加密上下文不兼容。</p>}<div className="review-summary"><b>{provider?.name}</b><span>→</span><code>{chosenModel}</code></div>{result.path && <p className="mono muted">{result.path}</p>}</div> : <>
       {step === 0 && <>
+        {window.aurora && officialKind(agent.id) && <button className="official-shortcut" disabled={busy} onClick={() => setSignIn(true)}><Ico name="user" size={15} />{previouslyManaged ? '切回官方账号' : '官方账号登录'}<span className="grow" />无需 API 密钥 →</button>}
         {codex && <div className="notice"><Ico name="user" size={18} /><div className="grow"><b>官方账号与第三方模型</b><p>{officialAvailable ? '已检测到官方登录。共存模式保留账号身份，并在同一模型菜单中显示官方与第三方模型。' : state.codexCoexist?.identity.message || '登录官方客户端后，可在这里开启账号与第三方模型共存。'}</p>{officialAvailable && <label className="checkbox-label"><input type="checkbox" aria-label="保留官方账号并与第三方模型共存" checked={authMode === 'coexist' || providerId === 'official'} disabled={providerId === 'official'} onChange={e => { setAuthMode(e.target.checked ? 'coexist' : 'api'); if (e.target.checked) setMode('gateway'); clearSelectionFeedback(); }} />保留官方账号并与第三方模型共存</label>}<p className="hint">{authMode === 'coexist' || providerId === 'official' ? '共存模式保留官方账号身份；第三方服务仅使用你配置的供应商密钥。' : 'API 模式保留官方登录文件，但桌面账号显示可能变化，官方聊天及云功能可能暂不可用；需要这些功能时，请使用共存模式。'}</p></div></div>}
         {codex && authMode === 'coexist' && state.codexCoexist?.warnings.map((message, i) => <div className="notice warning" key={i}>{message}</div>)}
         {!window.aurora && !state.providers.some(p => p.enabled) && <div className="notice">请先在电脑桌面端添加并启用供应商，再从这里选择客户端连接。</div>}

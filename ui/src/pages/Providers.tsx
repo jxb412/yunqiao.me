@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import PresetPicker from '../components/PresetPicker';
+import { OfficialAccountDialog, OfficialAccountPanel, officialKind, presetAccount } from '../components/OfficialAccount';
 import ProviderBalance from '../components/ProviderBalance';
 import ProviderCompactBalance from '../components/ProviderCompactBalance';
 import BalanceQueryEditor from '../components/BalanceQueryEditor';
@@ -51,6 +52,8 @@ export default function Providers({ state, reload, go }: PageProps) {
   const [testResult, setTestResult] = useState<Record<string, any>>({});
   const [modelSyncErrors, setModelSyncErrors] = useState<Record<string, string>>({});
   const [operationError, setOperationError] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState('');
+  const [switchClient, setSwitchClient] = useState('');
   const [mutating, setMutating] = useState<string | null>(null);
   const mutation = useRef(false);
   const [presetQuery, setPresetQuery] = useState('');
@@ -175,7 +178,7 @@ export default function Providers({ state, reload, go }: PageProps) {
 
   async function mutate(id: string, task: () => Promise<void>) {
     if (mutation.current) return;
-    mutation.current = true; setMutating(id); setOperationError('');
+    mutation.current = true; setMutating(id); setOperationError(''); setDeleteTarget('');
     try { await task(); } catch (e: any) { setOperationError(e.message || '操作未完成，请重试'); }
     finally { mutation.current = false; setMutating(null); }
   }
@@ -196,7 +199,16 @@ export default function Providers({ state, reload, go }: PageProps) {
 
   return (
     <>
-      {operationError && <div className="notice warning" role="alert">{operationError}</div>}
+      {operationError && <div className="notice warning"><div className="grow"><div role="alert">{operationError}</div>
+        {deleteTarget && <div className="row wrap" style={{ marginTop: 8 }}>
+          {Object.values(state.agents ?? {}).filter(a => a.providerId === deleteTarget && (a.connected || a.pendingReapply) && officialKind(a.id)
+            && !(a.id === 'codex-cli' && state.agents?.['chatgpt-desktop']?.providerId === deleteTarget))
+            .map(a => <Btn key={a.id} size="sm" onClick={() => setSwitchClient(a.id)}>{state.agentCatalog?.find(c => c.id === a.id)?.name || a.id} · 切回官方账号</Btn>)}
+          <Btn size="sm" onClick={() => go('agents')}>更换客户端配置</Btn>
+        </div>}
+      </div></div>}
+      {switchClient && <OfficialAccountDialog state={state} reload={reload} kind={officialKind(switchClient)!} agentId={switchClient}
+        onClose={() => { setSwitchClient(''); setOperationError(''); setDeleteTarget(''); }} />}
       <div className="page-head provider-page-head">
         <div>
           <h1>我的供应商</h1>
@@ -223,7 +235,7 @@ export default function Providers({ state, reload, go }: PageProps) {
       </div>
 
       {scan.error && <div className="notice warning" role="alert">{scan.error}</div>}
-      {identities.length > 0 && <section className="local-identities"><div className="section-heading"><h2>本机官方账号</h2><span>由对应客户端保管登录凭据</span></div><div className="grid cols-3">{identities.map(account => <LocalIdentityCard key={account.id} kind={account.kind} account={account} compact onManage={() => go('agents')} />)}</div></section>}
+      {identities.length > 0 && <section className="local-identities"><div className="section-heading"><h2>本机官方账号</h2><span>由对应客户端保管登录凭据</span></div><div className="grid cols-3">{identities.map(account => <LocalIdentityCard key={account.id} state={state} reload={reload} kind={account.kind} account={account} compact onManage={() => go('agents')} />)}</div></section>}
       <div className="section-heading"><h2>API 供应商 <span className="chip">{hasFilters ? `${list.length} / ${state.providers.length}` : list.length}</span></h2><span>最近扫描：{localTime(snapshot?.checkedAt)}</span></div>
       <div className="provider-toolbar">
         <div className="provider-filters" role="group" aria-label="筛选 API 供应商">
@@ -353,7 +365,14 @@ export default function Providers({ state, reload, go }: PageProps) {
                   title={`删除供应商 ${p.name}`}
                   onClick={() => {
                     if (!confirm(`删除供应商「${p.name}」？`)) return;
-                    void mutate(p.id, async () => { const result = await call('provider.delete', { id: p.id }); if (result?.ok === false) throw new Error(result.message || '删除失败'); await reload(); });
+                    void mutate(p.id, async () => {
+                      try {
+                        const result = await call('provider.delete', { id: p.id });
+                        if (result?.ok === false) throw new Error(result.message || '删除失败');
+                        toast.push(result?.message || '已删除供应商', 'ok');
+                      } catch (error) { setDeleteTarget(p.id); throw error; }
+                      await reload();
+                    });
                   }}
                 >
                   <Ico name="trash" size={12} />
@@ -367,6 +386,8 @@ export default function Providers({ state, reload, go }: PageProps) {
       <LocalScanDetails snapshot={snapshot} busy={scan.busy} onRestore={scan.restore} />
       {editing && (
         <ProviderEditor
+          state={state}
+          reload={reload}
           value={editing}
           presets={presets}
           presetQuery={presetQuery}
@@ -476,6 +497,7 @@ function parseContextDraft(raw: string): { value?: number; error?: string } {
 }
 
 function ProviderEditor({
+  state, reload,
   value,
   presets,
   presetQuery,
@@ -484,7 +506,7 @@ function ProviderEditor({
   onClose,
   onSave,
   onFetchModels,
-}: {
+}: Pick<PageProps, 'state' | 'reload'> & {
   value: Partial<Provider>;
   presets: Preset[];
   presetQuery: string;
@@ -515,7 +537,9 @@ function ProviderEditor({
   const [batchError, setBatchError] = useState('');
   const [batchResult, setBatchResult] = useState('');
   const running = useRef(false);
-  const busy = fetching || saving;
+  const [loginTab, setLoginTab] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const busy = fetching || saving || loginBusy;
   const onToast = useToast().push;
   const keys = value.apiKeys ?? [];
   const models = value.models ?? [];
@@ -589,10 +613,10 @@ function ProviderEditor({
   return (
     <Modal
       title={value.id ? '编辑供应商' : '添加供应商'}
-      sub="先选预设（自动填好协议、地址、模型与价格），再填 Key。"
-      onClose={() => !running.current && onClose()}
+      sub={loginTab ? '用自己的账号或订阅，在官方客户端完成授权。无需填写 API 密钥，也不会创建空供应商。' : '使用中转或厂商 API 时填写密钥。已有个人订阅可选择官方账号登录。'}
+      onClose={() => !running.current && !loginBusy && onClose()}
       width={860}
-      foot={
+      foot={loginTab ? <Btn disabled={loginBusy} onClick={onClose}>关闭</Btn> :
         <>
           <Btn variant="ghost" disabled={busy} onClick={onClose}>
             取消
@@ -610,6 +634,11 @@ function ProviderEditor({
         </>
       }
     >
+      <div className="segments official-tabs" role="group" aria-label="接入方式">
+        <button type="button" className={loginTab ? '' : 'selected'} disabled={busy} aria-pressed={!loginTab} onClick={() => setLoginTab(false)}>API 密钥 / 中转</button>
+        <button type="button" className={loginTab ? 'selected' : ''} disabled={busy} aria-pressed={loginTab} onClick={() => setLoginTab(true)}>官方账号登录</button>
+      </div>
+      {loginTab ? <OfficialAccountPanel state={state} reload={reload} kind={presetAccount(value.presetId)} showAll onBusy={setLoginBusy} /> : <>
       {error && <div className="notice warning" role="alert">{error}</div>}
       <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
       <Field label="官方厂商目录" hint="启动时自动同步并缓存，与客户端接入共用同一份目录。"><PresetPicker presets={presets} value={value.presetId} onChange={p => { if (p) applyPreset(p); else { resetContextDrafts([]); onChange({ ...EMPTY_PROVIDER(), id: value.id }); } }} /></Field>
@@ -875,6 +904,7 @@ function ProviderEditor({
 
       </fieldset>
       {value.notes && <div className="chip warn" style={{ height: 'auto', padding: '6px 10px' }}>{value.notes}</div>}
+      </>}
     </Modal>
   );
 }

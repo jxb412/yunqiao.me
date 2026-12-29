@@ -27,7 +27,7 @@ try {
       listProcesses: async () => ({ processes: [...state.processes], uncertain: state.uncertain }),
       closeProcess: async (_target, process) => { state.closes.push({ ...process }); state.processes = state.processes.filter(entry => entry.pid !== process.pid); return 'requested'; },
       startDesktop: async target => { state.starts.push({ ...target }); state.processes = [processEntry()]; },
-      openTerminal: async (target, cwd) => { state.terminals.push({ target, cwd }); },
+      openTerminal: async (target, cwd, login) => { state.terminals.push({ target, cwd, login }); },
       now: () => now,
       delay: async ms => { now += ms; state.delayCount++; },
       ...overrides,
@@ -39,8 +39,60 @@ try {
     const f = fixture();
     for (const payload of [null, [], {}, { agentId: 'unknown' }, { agentId: '__proto__' }, { agentId: 'claude-desktop', path: 'C:\\evil.exe' }, { agentId: 'claude-desktop', command: 'calc' }, { agentId: 'claude-desktop', pid: 1 }, { agentId: 'claude-desktop', args: [] }, { agentId: 'claude-desktop', confirmed: true }]) {
       await assert.rejects(() => f.describeClientLifecycle(payload)); await assert.rejects(() => f.restartClient(payload));
+      await assert.rejects(() => api.openClientLogin(payload, f.runtime));
     }
     assert.equal(f.state.detected, 0); assert.equal(f.state.starts.length, 0);
+  });
+  await check('Official login is limited to known desktop and CLI identities', async () => {
+    const f = fixture();
+    for (const agentId of ['qwen-code', 'deepseek', 'vscode-copilot', 'antigravity']) {
+      assert.equal((await api.openClientLogin({ agentId }, f.runtime)).operation, 'unsupported');
+    }
+    for (const payload of [Object.create({ agentId: 'claude-code' }), { agentId: 'codex-cli', env: {} }, { agentId: 'copilot-cli', login: true }]) {
+      await assert.rejects(() => api.openClientLogin(payload, f.runtime));
+    }
+    f.runtime.platform = 'linux';
+    assert.equal((await api.openClientLogin({ agentId: 'codex-cli' }, f.runtime)).operation, 'unsupported');
+    assert.equal(f.state.detected, 0);
+  });
+  await check('Login opens one new terminal with fixed arguments and removes matching API overrides', async () => {
+    const cases = [
+      ['codex-cli', ['login'], ['OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY'], /codex login/],
+      ['claude-code', ['auth', 'login', '--claudeai'], ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY'], /claude auth login/],
+      ['gemini-cli', [], ['GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL'], /\/auth/],
+      ['copilot-cli', ['login'], ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'], /copilot login/],
+    ];
+    for (const platform of ['win32', 'darwin']) for (const [agentId, args, unset, hint] of cases) {
+      const f = fixture({ platform, listProcesses: async () => assert.fail('login must leave running clients alone') });
+      const result = await api.openClientLogin({ agentId }, f.runtime);
+      assert(result.ok, result.message); assert.equal(result.operation, 'opened-terminal'); assert.match(result.message, hint);
+      assert.doesNotMatch(result.message, /已登录|登录成功|授权成功/);
+      assert.equal(f.state.starts.length + f.state.closes.length, 0); assert.equal(f.state.terminals.length, 1);
+      const call = f.state.terminals[0];
+      assert.equal(call.cwd, f.runtime.home()); assert.deepEqual(call.login.args, args);
+      assert(unset.every(key => call.login.unset.includes(key)));
+      assert.equal((await f.restartClient({ agentId })).ok, true); assert.equal(f.state.terminals[1].login, undefined);
+    }
+  });
+  await check('Official desktop login only opens or activates the app, preserving existing processes', async () => {
+    for (const platform of ['win32', 'darwin']) for (const agentId of ['chatgpt-desktop', 'codex-desktop', 'claude-desktop']) {
+      const f = fixture({ platform, listProcesses: async () => assert.fail('login must not enumerate processes') });
+      f.state.processes = [processEntry()];
+      const result = await api.openClientLogin({ agentId }, f.runtime);
+      assert(result.ok, result.message); assert.equal(result.operation, 'started'); assert.equal(f.state.starts.length, 1);
+      assert.equal(f.state.starts[0].agentId, agentId === 'codex-desktop' ? 'chatgpt-desktop' : agentId);
+      assert.equal(f.state.terminals.length + f.state.closes.length, 0); assert.doesNotMatch(result.message, /已登录|登录成功|授权成功/);
+    }
+  });
+  await check('Missing, changed, mismatched and failed client logins never signal success or leak native errors', async () => {
+    for (const overrides of [{ resolveTarget: async () => null }, { validateTarget: () => false },
+      { resolveTarget: async () => ({ agentId: 'gemini-cli', kind: 'cli' }) },
+      { openTerminal: async () => { throw new Error('fixture-private-error'); } }]) {
+      const f = fixture(overrides);
+      const result = await api.openClientLogin({ agentId: 'codex-cli' }, f.runtime);
+      assert.equal(result.ok, false); assert.equal(result.operation, 'failed'); assert(!JSON.stringify(result).includes('fixture-private-error'));
+      assert.equal(f.state.starts.length + f.state.closes.length + f.state.terminals.length, 0);
+    }
   });
   await check('Services and unsupported platforms never invoke native lifecycle operations', async () => {
     const f = fixture(); const service = await f.describeClientLifecycle({ agentId: 'deepseek' });

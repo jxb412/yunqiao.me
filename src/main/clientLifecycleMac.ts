@@ -6,7 +6,7 @@ import { resolveMacApplication, type MacApplication } from '../core/desktopDetec
 import { copilotCliPaths } from '../core/agents/copilotCli.js';
 import { geminiCliHome } from '../core/clientPaths.js';
 import type { AgentDetection } from '../core/agents/adapters.js';
-import type { ClientKind, ClientProcess, ClientTarget } from './clientLifecycle.js';
+import type { ClientKind, ClientLoginLaunch, ClientProcess, ClientTarget } from './clientLifecycle.js';
 
 export class MacLifecycleError extends Error {}
 export interface MacLifecycleHost {
@@ -18,7 +18,7 @@ export interface MacLifecycleHost {
   pid(): number;
   terminalPath(): string | undefined;
   resolveApplication(candidate: string): MacApplication | null;
-  run(executable: string, args: string[]): Promise<string>;
+  run(executable: string, args: string[], unset?: readonly string[]): Promise<string>;
 }
 export interface MacClientDefinition { kind: ClientKind; name: string; binaries: string[]; bundleId?: string }
 const inside = (root: string, candidate: string) => { const relative = path.relative(root, candidate); return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative)); };
@@ -37,7 +37,7 @@ export function quotePosixArgument(value: string): string {
   return "'" + value.replace(/'/g, "'\"'\"'") + "'";
 }
 const TERMINAL_CONFIG_VARIABLES = new Set(['CODEX_HOME', 'COPILOT_HOME', 'COPILOT_PROVIDERS_CONFIG', 'GEMINI_CLI_HOME', 'CLAUDE_CONFIG_DIR', 'HOME']);
-export function macTerminalCommand(executable: string, workingDirectory: string, configuration: Record<string, string | undefined> = {}): string {
+export function macTerminalCommand(executable: string, workingDirectory: string, configuration: Record<string, string | undefined> = {}, login?: ClientLoginLaunch): string {
   if (!safePath(executable) || !safePath(workingDirectory)) throw new MacLifecycleError('终端启动需要完整的客户端路径和工作目录');
   const variables: string[] = [], unset: string[] = [];
   for (const [key, value] of Object.entries(configuration)) {
@@ -45,8 +45,11 @@ export function macTerminalCommand(executable: string, workingDirectory: string,
     if (value === undefined) unset.push(`-u ${quotePosixArgument(key)}`);
     else variables.push(quotePosixArgument(`${key}=${value}`));
   }
+  // Terminal.app can inherit unrelated API settings from its own shell profile.
+  for (const key of login?.unset || []) unset.push(`-u ${quotePosixArgument(key)}`);
   const environment = [...unset, ...variables];
-  return `cd -- ${quotePosixArgument(workingDirectory)} && ${environment.length ? `/usr/bin/env ${environment.join(' ')} ` : ''}${quotePosixArgument(executable)}`;
+  const command = [executable, ...(login?.args || [])].map(quotePosixArgument).join(' ');
+  return `cd -- ${quotePosixArgument(workingDirectory)} && ${environment.length ? `/usr/bin/env ${environment.join(' ')} ` : ''}${command}`;
 }
 
 export const nativeMacLifecycleHost: MacLifecycleHost = {
@@ -55,9 +58,11 @@ export const nativeMacLifecycleHost: MacLifecycleHost = {
   ownExecutable: () => process.execPath, uid: () => process.getuid?.() ?? -1, pid: () => process.pid,
   terminalPath: () => ['/System/Applications/Utilities/Terminal.app', '/Applications/Utilities/Terminal.app'].find(file => fs.existsSync(file)),
   resolveApplication: candidate => resolveMacApplication(candidate),
-  run(executable, args) {
+  run(executable, args, unset) {
     return new Promise((resolve, reject) => {
-      execFile(executable, args, { encoding: 'utf8', timeout: 15000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+      const env = unset ? { ...process.env } : undefined;
+      if (env && unset) for (const key of unset) delete env[key];
+      execFile(executable, args, { encoding: 'utf8', env, timeout: 15000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
         if (!error) { resolve(stdout); return; }
         const failure = new Error('macOS native operation failed') as Error & { automationDenied?: boolean };
         failure.automationDenied = /(?:-1743|not authorized to send Apple events)/i.test(stderr || '');
@@ -231,12 +236,13 @@ export function createMacClientLifecycle(host: MacLifecycleHost = nativeMacLifec
     if (!['requested', 'gone', 'blocked', 'changed'].includes(result?.result)) throw new MacLifecycleError('macOS 未确认客户端强制结束请求');
     return result.result;
   }
-  async function startDesktop(target: ClientTarget): Promise<void> {
+  async function startDesktop(target: ClientTarget, login?: ClientLoginLaunch): Promise<void> {
     if (!target.bundlePath || !validateTarget(target)) throw new MacLifecycleError('客户端应用包已变化，请重新检测');
-    try { await host.run('/usr/bin/open', ['-n', '-a', target.bundlePath]); }
+    // Login should focus an existing instance. Only restart requests a fresh one.
+    try { await host.run('/usr/bin/open', login ? ['-a', target.bundlePath] : ['-n', '-a', target.bundlePath], login?.unset); }
     catch { throw new MacLifecycleError('macOS 未能启动客户端，请在 Finder 中检查应用包或系统安全提示'); }
   }
-  async function openTerminal(target: ClientTarget, workingDirectory: string): Promise<void> {
+  async function openTerminal(target: ClientTarget, workingDirectory: string, login?: ClientLoginLaunch): Promise<void> {
     if (!validateTarget(target)) throw new MacLifecycleError('命令行客户端程序已变化，请重新检测');
     const terminal = host.terminalPath();
     if (!terminal) throw new MacLifecycleError('未找到 macOS 系统 Terminal，请自行打开终端');
@@ -259,7 +265,7 @@ export function createMacClientLifecycle(host: MacLifecycleHost = nativeMacLifec
       configuration.HOME = nativeHome;
       configuration.CLAUDE_CONFIG_DIR = selected && path.resolve(selected) !== path.resolve(path.join(nativeHome, '.claude')) ? selected : undefined;
     }
-    const result = await jxa('terminal', undefined, undefined, terminal, macTerminalCommand(target.executable, workingDirectory, configuration));
+    const result = await jxa('terminal', undefined, undefined, terminal, macTerminalCommand(target.executable, workingDirectory, configuration, login));
     if (result?.submitted !== true) throw new MacLifecycleError('Terminal 未确认新的启动命令，请检查新终端窗口');
   }
   return { resolveTarget, validateTarget, listProcesses, closeProcess, startDesktop, openTerminal };

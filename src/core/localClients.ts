@@ -5,10 +5,10 @@ import { createHash } from 'node:crypto';
 import { parse as parseToml } from 'smol-toml';
 import type { AuroraStore, Provider } from './store/index.js';
 import type { ProtocolName } from './types.js';
-import { atomicWrite, readText } from './agents/configFiles.js';
+import { atomicWrite, jsonObject, readText } from './agents/configFiles.js';
 import { CLAUDE_DESKTOP_PROFILE, resolveClaudeDesktopConfig } from './claudeDesktopPaths.js';
 import { isValidContextWindow } from './modelContext.js';
-import { environmentValue, geminiCliHome } from './clientPaths.js';
+import { environmentValue, geminiCliHome, sameConfigPath } from './clientPaths.js';
 import { readGeminiSettings } from './agents/geminiSettings.js';
 import { parse as parseDotenv } from 'dotenv';
 
@@ -26,6 +26,9 @@ export interface LocalAccount {
 export interface LocalClientsSnapshot {
   ok: boolean; checkedAt: string; sources: LocalClientSource[]; accounts: LocalAccount[];
   added: number; updated: number; warnings: string[];
+}
+export interface LocalLoginInspection {
+  ok: boolean; status: LocalAccount['credentialStatus'] | 'missing' | 'unobservable'; message: string; checkedAt: string;
 }
 export interface LocalClientOptions {
   /** A refresh never overrides manual edits or deletion tombstones. */
@@ -131,6 +134,85 @@ function ownGateway(url: string, key: string, ctx: Context): boolean {
   });
 }
 
+function metadataExpiry(metadata: Record<string, unknown>): number | undefined {
+  const raw = metadata.expiresAt ?? metadata.expires_at ?? metadata.expiry_date;
+  const numeric = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+  const time = typeof numeric === 'number' ? numeric * (numeric < 1e12 ? 1000 : 1) : typeof raw === 'string' ? Date.parse(raw) : NaN;
+  return Number.isFinite(time) && time > 0 && time < 8.64e15 ? time : undefined;
+}
+
+/** A local expiry hint only. No claims or credentials are returned, verified or refreshed here. */
+function codexExpiry(value: string): number | undefined {
+  try {
+    const part = value.split('.', 3)[1];
+    if (!part || part.length > 48 * 1024) return undefined;
+    const exp = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'))?.exp;
+    if (typeof exp === 'number' && exp > 0 && exp < 8.64e12) return exp * 1000;
+  } catch { /* An opaque access token has no readable local expiry. */ }
+  return undefined;
+}
+
+function loginRecord(file: string): Record<string, unknown> {
+  const parent = path.dirname(file);
+  // Only ordinary, local files under the selected native configuration directory.
+  if (!path.isAbsolute(file) || /^[\\/]{2}/.test(file)) throw new Error('非本地登录目录');
+  try {
+    // realpathSync.native expands ordinary Windows 8.3 names even without a redirect.
+    if (!sameConfigPath(fs.realpathSync(parent), parent)) throw new Error('登录目录已重定向');
+    return jsonObject(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw error;
+  }
+}
+
+/** A login recheck must never run discovery, import a supplier, or update the scan ledger. */
+export function inspectLocalLogin(_store: AuroraStore, payload: unknown): LocalLoginInspection {
+  if (!object(payload) || !Object.hasOwn(payload, 'agentId') || Reflect.ownKeys(payload).length !== 1) throw new Error('登录检测参数无效');
+  const { agentId } = payload;
+  const checkedAt = new Date().toISOString();
+  const result = (status: LocalLoginInspection['status'], message: string): LocalLoginInspection => ({ ok: status !== 'unknown', status, message, checkedAt });
+  if (agentId === 'claude-desktop') return result('unobservable', '请在 Claude 桌面版内确认登录。Claude Code 的登录记录与桌面版相互独立。');
+  if (agentId === 'copilot-cli') return result('unobservable', '请在 GitHub Copilot CLI 内确认登录。编辑器的 GitHub 授权不能证明 CLI 已登录。');
+  if (!['codex-cli', 'chatgpt-desktop', 'claude-code', 'gemini-cli'].includes(agentId)) throw new Error('不支持此客户端的登录检测');
+
+  const missing = () => result('missing', '未检测到对应的本地登录记录。凭据可能由系统或客户端单独保管，请在官方客户端确认。');
+  const record = () => result('record-only', '仅发现本地账号记录，无法确认当前登录状态，请在官方客户端确认。');
+  const status = (token: unknown, metadata: Record<string, unknown>, codex = false) => {
+    const value = textValue(token);
+    if (!value || /[\r\n]/.test(value)) return record();
+    const expiry = (codex ? codexExpiry(value) : undefined) ?? metadataExpiry(metadata);
+    if (expiry !== undefined && expiry <= Date.now()) return result('expired', '本地访问凭据已过期，请在官方客户端刷新或重新登录。');
+    return result('present', '已检测到本地登录凭据，未联网验证账号或订阅。');
+  };
+  try {
+    const isolated = process.env.AURORA_CLIENT_HOME;
+    const home = path.resolve(isolated || os.homedir());
+    const ctx = { home, environment: isolated ? {} : process.env, platform: process.platform };
+    if (agentId === 'claude-code') {
+      const standard = path.join(home, '.claude');
+      const dir = environmentValue(ctx, 'CLAUDE_CONFIG_DIR') || standard;
+      const oauth = loginRecord(path.join(dir, '.credentials.json')).claudeAiOauth;
+      if (object(oauth)) return status(oauth.accessToken ?? oauth.access_token, oauth);
+      const accountDir = sameConfigPath(dir, standard) ? home : dir;
+      return object(loginRecord(path.join(accountDir, '.claude.json')).oauthAccount) ? record() : missing();
+    }
+    if (agentId === 'gemini-cli') {
+      const dir = geminiCliHome(home, environmentValue(ctx, 'GEMINI_CLI_HOME'));
+      const oauth = loginRecord(path.join(dir, '.gemini', 'oauth_creds.json'));
+      return textValue(oauth.access_token) || textValue(oauth.refresh_token) ? status(oauth.access_token, oauth) : missing();
+    }
+    const dir = environmentValue(ctx, 'CODEX_HOME') || path.join(home, '.codex');
+    const auth = loginRecord(path.join(dir, 'auth.json'));
+    if (auth.auth_mode && auth.auth_mode !== 'chatgpt') return missing();
+    const tokens = object(auth.tokens) ? auth.tokens : {};
+    if (!textValue(tokens.access_token)) return auth.auth_mode === 'chatgpt' || textValue(tokens.refresh_token) || textValue(tokens.id_token) ? record() : missing();
+    return status(tokens.access_token, tokens, true);
+  } catch {
+    return result('unknown', '暂时无法安全读取本地登录记录，请稍后重新检测或在官方客户端确认。');
+  }
+}
+
 /** Only known on-disk schemas are inspected. No keychain, command, helper, shell or network is invoked. */
 function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClientSource[]; accounts: LocalAccount[]; warnings: string[] } {
   const candidates: Candidate[] = [], sources: LocalClientSource[] = [], accounts: LocalAccount[] = [], warnings: string[] = [];
@@ -158,11 +240,10 @@ function discover(ctx: Context): { candidates: Candidate[]; sources: LocalClient
     candidates.push({ source: s, name, format, baseUrl, key, models: uniqueModels, ...(context && uniqueModels.includes(context.modelId) && isValidContextWindow(context.value) ? { context } : {}) });
   };
   const account = (kind: LocalAccount['kind'], label: string, file: string, format: ProtocolName, credential: unknown, metadata: Record<string, any> = {}): void => {
-    const rawExpiry = metadata.expiresAt ?? metadata.expires_at ?? metadata.expiry_date;
-    const time = typeof rawExpiry === 'number' ? rawExpiry * (rawExpiry < 1e12 ? 1000 : 1) : typeof rawExpiry === 'string' ? Date.parse(rawExpiry) : NaN;
-    const expiresAt = Number.isFinite(time) && time > 0 ? new Date(time).toISOString() : undefined;
+    const time = metadataExpiry(metadata);
+    const expiresAt = time === undefined ? undefined : new Date(time).toISOString();
     const present = typeof credential === 'string' && credential.length > 0;
-    const credentialStatus = present ? (expiresAt && time <= Date.now() ? 'expired' : 'present') : 'record-only';
+    const credentialStatus = present ? (time !== undefined && time <= Date.now() ? 'expired' : 'present') : 'record-only';
     const email = textValue(metadata.email ?? metadata.emailAddress);
     accounts.push({ id: `local-${kind}-${hash(file).slice(0, 12)}`, kind, label, source: file, format, authKind: 'oauth', importable: false, found: true,
       credentialStatus, expiresAt, ...(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? { email } : {}),

@@ -10,8 +10,9 @@ import { isGatewayCatalogPath } from './agents/catalogStorage.js';
 import { createHistoryRepairService } from './historyRepair.js';
 import { historyContext, historyLocation, normalizeHistoryContext, assertClientsStopped, type HistoryContext } from './historyRepairIO.js';
 import { recoverClientHistorySwitches, runClientHistorySwitch, type ClientHistorySwitchSnapshot, type ClientHistoryBackup } from './clientHistorySwitch.js';
+import { CODEX_STATE_IDS } from './codex.js';
 
-export const CODEX_STATE_IDS = ['codex-cli', 'chatgpt-desktop', 'codex-desktop'] as const;
+export { CODEX_STATE_IDS };
 interface Deps { store: AuroraStore; dataDir: string; historyContext?: HistoryContext }
 type StateSlice = Record<string, AgentState | null>;
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));

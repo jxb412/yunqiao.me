@@ -13,7 +13,7 @@ let checks = 0;
 const check = async (name, run) => { await run(); checks++; console.log(`PASS ${name}`); };
 try {
   const output = path.join(temporary, 'mac.cjs');
-  await build({ stdin: { contents: "export * from './src/main/clientLifecycleMac.ts'; export { resolveMacApplication } from './src/core/desktopDetection.ts'; export { getAdapter } from './src/core/agents/adapters.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: output, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  await build({ stdin: { contents: "export * from './src/main/clientLifecycleMac.ts'; export { openClientLogin } from './src/main/clientLifecycle.ts'; export { resolveMacApplication } from './src/core/desktopDetection.ts'; export { getAdapter } from './src/core/agents/adapters.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: output, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const api = createRequire(import.meta.url)(output);
   const definition = { kind: 'desktop', name: 'Claude', binaries: ['Claude'] };
   let sequence = 0;
@@ -138,6 +138,36 @@ try {
   await check('LaunchServices opens the absolute bundle without a shell or client arguments', async () => {
     const f = fixture(); const target = await f.driver.resolveTarget('claude-desktop', definition, { installed: true, configured: false, command: f.bundle });
     await f.driver.startDesktop(target); assert.deepEqual(f.state.calls, [{ file: '/usr/bin/open', args: ['-n', '-a', target.bundlePath] }]);
+  });
+  await check('Desktop login reactivates the verified bundle and does not ask for a new instance', async () => {
+    const f = fixture();
+    const result = await api.openClientLogin({ agentId: 'claude-desktop' }, {
+      ...f.driver, platform: 'darwin', detect: () => ({ installed: true, command: f.bundle }),
+      resolveTarget: (id, detected) => f.driver.resolveTarget(id, definition, detected),
+    });
+    assert(result.ok, result.message);
+    assert.deepEqual(f.state.calls, [{ file: '/usr/bin/open', args: ['-a', fs.realpathSync.native(f.bundle)] }]);
+  });
+  await check('Terminal login uses quoted CLI arguments and unsets overrides without exporting credential values', async () => {
+    for (const [agentId, binary, args, overridden] of [
+      ['codex-cli', 'codex', " 'login'", 'OPENAI_BASE_URL'],
+      ['claude-code', 'claude', " 'auth' 'login' '--claudeai'", 'ANTHROPIC_AUTH_TOKEN'],
+      ['gemini-cli', 'gemini', '', 'GEMINI_API_KEY'],
+      ['copilot-cli', 'copilot', " 'login'", 'GH_TOKEN'],
+    ]) {
+      const f = fixture({ configurationEnvironment: () => ({ [overridden]: 'fixture-private' }) });
+      const command = path.join(f.home, binary);
+      fs.writeFileSync(command, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      const result = await api.openClientLogin({ agentId }, {
+        ...f.driver, platform: 'darwin', home: f.host.home, detect: () => ({ installed: true, command }),
+        resolveTarget: (id, detected) => f.driver.resolveTarget(id, { kind: 'cli', name: binary, binaries: [binary] }, detected),
+      });
+      assert(result.ok, result.message); assert.equal(f.state.calls.length, 1);
+      const payload = JSON.parse(f.state.calls[0].args.at(-1));
+      assert.equal(payload.mode, 'terminal'); assert(payload.command.includes("-u '" + overridden + "'"));
+      assert(payload.command.endsWith(api.quotePosixArgument(fs.realpathSync.native(command)) + args));
+      assert(!payload.command.includes('fixture-private'));
+    }
   });
   await check('Terminal receives literal paths and the isolated native configuration directory', async () => {
     const f = fixture(); const command = path.join(f.home, 'codex'); fs.writeFileSync(command, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
