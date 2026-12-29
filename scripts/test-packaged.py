@@ -616,7 +616,8 @@ def main():
             wizard.get_by_role('button', name='保存配置', exact=True).click()
             expect(wizard.get_by_role('button', name='完成', exact=True)).to_be_enabled(timeout=30000)
             wizard.get_by_role('button', name='完成', exact=True).click()
-            rebound = tomllib.loads((clients / '.codex/config.toml').read_text(encoding='utf-8'))
+            rebound_bytes = (clients / '.codex/config.toml').read_bytes()
+            rebound = tomllib.loads(rebound_bytes.decode('utf-8'))
             assert rebound['model_provider'] == 'yunqiao' and rebound['model'] == supplier['id'] + '/' + selection['model']
             actual = page.evaluate("async () => (await window.aurora.invoke('state.get')).agents")
             assert all(actual[key]['connected'] and not actual[key].get('lastRelay') for key in ('codex-cli','chatgpt-desktop','codex-desktop'))
@@ -625,6 +626,43 @@ def main():
             assert (clients / '.codex/config.toml').read_bytes() == official
             assert (clients / '.codex/auth.json').read_bytes() == original[clients / '.codex/auth.json']
             checks.append('Official to last relay requires review, saves the chosen supplier and restores the fresh official baseline byte-for-byte')
+            # Reproduce an older installation with three stale connection records.
+            # Only touch the temporary application and client profiles verified above.
+            retired = page.evaluate("""() => window.aurora.invoke('provider.save', {
+                name:'OpenAI',presetId:'openai',format:'openai-responses',baseUrl:'https://api.openai.com/v1',
+                enabled:false,apiKeys:[],models:[]
+            })""")
+            stale = {key: dict(actual[key], mode='direct', providerId=retired['id'], model='previous')
+                     for key in ('codex-cli', 'chatgpt-desktop', 'codex-desktop')}
+            (data / 'agents.json').write_text(json.dumps(stale), encoding='utf-8')
+            (clients / '.codex/config.toml').write_bytes(rebound_bytes)
+            before_delete = history_fixture['snapshot']()
+            page.reload()
+            page.locator('nav').get_by_role('button', name='我的供应商', exact=True).click()
+            remove = page.get_by_title('删除供应商 OpenAI', exact=True)
+            expect(remove).to_be_visible()
+            page.evaluate("""() => {
+                window.originalConfirm = window.confirm;
+                window.confirm = message => message === '删除供应商「OpenAI」？';
+            }""")
+            try:
+                remove.click()
+                expect(remove).to_have_count(0)
+            finally:
+                page.evaluate("() => { window.confirm = window.originalConfirm; delete window.originalConfirm; }")
+            page.get_by_role('button', name='重新扫描本机', exact=True).click()
+            expect(page.get_by_role('button', name='重新扫描本机', exact=True)).to_be_enabled()
+            expect(remove).to_have_count(0)
+            retained = json.loads((data / 'providers.json').read_text(encoding='utf-8'))
+            assert [item['id'] for item in retained] == [supplier['id']]
+            cleared = json.loads((data / 'agents.json').read_text(encoding='utf-8'))
+            assert all(not cleared[k].get('providerId') and not cleared[k].get('connected') for k in stale)
+            assert (clients / '.codex/config.toml').read_bytes() == rebound_bytes
+            assert (clients / '.codex/auth.json').read_bytes() == original[clients / '.codex/auth.json']
+            assert history_fixture['snapshot']() == before_delete
+            (clients / '.codex/config.toml').write_bytes(official)
+            assert not errors, errors
+            checks.append('Delete disabled empty OpenAI from the supplier card with three stale aliases, rescan and preserve the live relay, config, auth and history')
             report = {
                 'version': args.version, 'platform': sys.platform, 'passed': True, 'count': len(checks), 'checks': checks,
                 'configurationAcceptance': 'native-apply-restore',

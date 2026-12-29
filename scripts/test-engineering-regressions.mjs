@@ -104,6 +104,25 @@ try {
     }
     for (const [name, text] of [[file, config], [backup, 'original'], [history, 'history']]) assert.equal(fs.readFileSync(name, 'utf8'), text);
   });
+  await check('A verified switch to a different gateway supersedes stale direct records for the disabled empty OpenAI preset', () => {
+    for (const pending of [false, true]) {
+      const { store, active, old, file } = staleCodex();
+      const model = active.id + '/model-a';
+      store.saveAgents(codexIds.map(id => ({ id, connected: !pending, pendingReapply: pending, mode: 'direct', model })));
+      const transport = token => `model_provider="yunqiao"\nmodel="${model}"\n[model_providers.yunqiao]\nbase_url="http://127.0.0.1:3425/v1"\nexperimental_bearer_token="${token}"\n`;
+      fs.writeFileSync(file, transport('fixture-direct'));
+      assert.throws(() => store.deleteProvider(old.id), /Codex/);
+      const current = transport(store.getSettings().gatewayToken);
+      fs.writeFileSync(file, current);
+      assert.throws(() => store.deleteProvider(active.id), /Codex/);
+      assert.deepEqual(store.deleteProvider(old.id).detachedAgentIds.sort(), [...codexIds].sort());
+      const disk = new AuroraStore(store.dir);
+      assert(!disk.getProvider(old.id));
+      assert.deepEqual(disk.getProvider(active.id), JSON.parse(JSON.stringify(active)));
+      assert.equal(fs.readFileSync(file, 'utf8'), current);
+      assert.throws(() => disk.deleteProvider(active.id), /Codex/);
+    }
+  });
   await check('Clearing stale Codex aliases cannot make the next deletion break the live relay', () => {
     const { store, active, old, file } = staleCodex();
     const routed = `model_provider="yunqiao"\nmodel="${active.id}/model-a"\n`;

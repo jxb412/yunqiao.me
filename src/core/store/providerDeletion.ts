@@ -69,9 +69,15 @@ function checkCodex(store: AuroraStore, provider: Provider, states: AgentState[]
   }
   // Gateway/coexist writes <provider ID>/<upstream ID>. The stored state keeps
   // only the upstream ID, which may itself start with a vendor name and slash.
-  const direct = typeof model === 'string' && clients.some(state => state.connected && state.mode === 'direct' && state.model === model);
-  const route = !direct && typeof model === 'string' ? routedProvider(store.listProviders(), model) : undefined;
   const gateway = transport === 'yunqiao';
+  const token = profile?.model_providers?.yunqiao?.experimental_bearer_token ?? root.model_providers?.yunqiao?.experimental_bearer_token;
+  const ownGateway = gateway && typeof token === 'string' && !!token && token === store.settings.read().gatewayToken;
+  // The CLI and both desktop aliases may still report an older direct
+  // connection, even with the same model string. Prefer a proven gateway ID.
+  const providers = store.listProviders();
+  const target = ownGateway && typeof model === 'string' && providers.find(p => model.startsWith(p.id + '/') && model.length > p.id.length + 1);
+  const direct = !target && typeof model === 'string' && clients.some(state => state.connected && state.mode === 'direct' && state.model === model);
+  const route = !direct && typeof model === 'string' ? routedProvider(providers, model) : undefined;
   // A coexist endpoint needs at least one connected coexist record even after
   // an external change to its selected model. Never silently turn it off.
   const endpoint = profile?.openai_base_url ?? root.openai_base_url;
@@ -84,11 +90,11 @@ function checkCodex(store: AuroraStore, provider: Provider, states: AgentState[]
     && typeof model === 'string' && model.startsWith(provider.id + '/');
   // Direct and gateway connections share the yunqiao transport name. With no
   // active record, a vendor prefix alone needs proof of the local gateway.
-  const token = profile?.model_providers?.yunqiao?.experimental_bearer_token ?? root.model_providers?.yunqiao?.experimental_bearer_token;
   const namedRoute = gateway && !explicit && route?.id === provider.id
-    && (clients.length > 0 || (!!token && token === store.settings.read().gatewayToken));
+    && (clients.length > 0 || ownGateway);
   const unresolved = !empty && bound.length > 0 && !direct && !route;
-  const gatewayBinding = gateway && (namedRoute || bound.some(state => state.mode === 'direct') || unresolved
+  const staleDirect = target && target.enabled && target.id !== provider.id;
+  const gatewayBinding = gateway && (namedRoute || (!staleDirect && bound.some(state => state.mode === 'direct')) || unresolved
     || readManagedGatewayModelCatalog(catalog, store.dir)?.catalog.yunqiao.providerId === provider.id);
   if (explicit || lastCoexist || gatewayBinding) {
     throw new Error('ChatGPT 桌面版与 Codex CLI 的共享配置仍引用此供应商。' + changeCodex);
