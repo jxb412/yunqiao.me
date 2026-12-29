@@ -104,6 +104,47 @@ try {
     }
     for (const [name, text] of [[file, config], [backup, 'original'], [history, 'history']]) assert.equal(fs.readFileSync(name, 'utf8'), text);
   });
+  await check('Clearing stale Codex aliases cannot make the next deletion break the live relay', () => {
+    const { store, active, old, file } = staleCodex();
+    const routed = `model_provider="yunqiao"\nmodel="${active.id}/model-a"\n`;
+    fs.writeFileSync(file, routed);
+    store.deleteProvider(old.id);
+    const disk = new AuroraStore(store.dir);
+    assert.equal(disk.getProvider(old.id), undefined);
+    assert(codexIds.every(id => !disk.listAgents()[id].connected && !disk.listAgents()[id].pendingReapply));
+    assert.throws(() => disk.deleteProvider(active.id), /Codex.*仍引用/);
+    assert(disk.getProvider(active.id));
+    assert.equal(fs.readFileSync(file, 'utf8'), routed);
+    const official = 'model_provider="openai"\nmodel="gpt-personal"\n';
+    fs.writeFileSync(file, official);
+    disk.deleteProvider(active.id);
+    assert.equal(new AuroraStore(store.dir).getProvider(active.id), undefined);
+    assert.equal(fs.readFileSync(file, 'utf8'), official);
+  });
+  await check('Without active records, a live Codex profile and coexist route still count, an unrelated transport does not', () => {
+    const { store, active, old, file } = staleCodex();
+    store.deleteProvider(old.id);
+    for (const config of [
+      `model_provider="yunqiao"\nprofile="work"\n[profiles.work]\nmodel="${active.id}/model-a"\n`,
+      `model_provider="openai"\nopenai_base_url="http://127.0.0.1:3425/codex-coexist/v1"\nmodel="${active.id}/model-a"\n`,
+    ]) {
+      fs.writeFileSync(file, config);
+      assert.throws(() => store.deleteProvider(active.id), /Codex.*仍引用/);
+    }
+    fs.writeFileSync(file, `model_provider="other"\nmodel="${active.id}/model-a"\n`);
+    store.deleteProvider(active.id);
+    assert.equal(store.getProvider(active.id), undefined);
+  });
+  await check('Without active records, a vendor-prefixed direct model cannot bind an unrelated supplier by name', () => {
+    const { store, active, old, file } = staleCodex();
+    store.deleteProvider(old.id);
+    const config = `model_provider="yunqiao"\nmodel="${active.name}/model-a"\n[model_providers.yunqiao]\n`;
+    fs.writeFileSync(file, config + `base_url="http://127.0.0.1:3425/v1"\nexperimental_bearer_token="${store.getSettings().gatewayToken}"\n`);
+    assert.throws(() => store.deleteProvider(active.id), /Codex.*仍引用/);
+    fs.writeFileSync(file, config + 'base_url="https://upstream.invalid/v1"\nexperimental_bearer_token="fixture-direct"\n');
+    store.deleteProvider(active.id);
+    assert.equal(store.getProvider(active.id), undefined);
+  });
   await check('Missing config, stale imported records and slash-containing upstream Codex models do not trap a disabled empty preset', () => {
     const { store, active, old } = staleCodex();
     const live = store.saveAgent({ id: 'chatgpt-desktop', connected: true, providerId: active.id, model: 'OpenAI/gpt' });

@@ -10,13 +10,13 @@ import { CODEX_COEXIST_BASE_PATH, CODEX_OFFICIAL_MODEL_PREFIX } from '../gateway
 import { CLAUDE_DESKTOP_PROFILE } from '../claudeDesktopPaths.js';
 import { sameConfigPath } from '../clientPaths.js';
 import { detectReset, getAdapter } from './adapters.js';
-import { applyPlan, digest, matchesInstalledFile, jsonObject, patchToml, plannedJson, snapshotConfigText, PartialConfigApplyError, type PlannedFile } from './configFiles.js';
+import { applyPlan, digest, managedPlanSnapshot, matchesInstalledFile, jsonObject, patchToml, plannedJson, snapshotConfigText, PartialConfigApplyError, type PlannedFile } from './configFiles.js';
 import { nativeDirectParameters } from './directConnection.js';
 import { detachManagedHistoryProviders } from './historyProviders.js';
 import { isGatewayCatalogPath } from './catalogStorage.js';
 
 type File = ReturnType<typeof snapshotConfigText>;
-type Context = { store: AuroraStore; state?: AgentState; unchanged: boolean };
+type Context = { store: AuroraStore; state?: AgentState; unchanged: boolean; contextNotice?: string };
 export interface OfficialSwitchResult {
   ok: boolean; message: string; needsSwitch?: boolean; revision?: string; files?: string[];
   backup?: string; configApplied?: boolean; partialConfig?: boolean; appliedFiles?: string[]; failedFile?: string;
@@ -49,6 +49,31 @@ function managedEndpoint(ctx: Context, protocol: string, base: unknown, token: u
       && base === nativeDirectParameters(provider.baseUrl, protocol).baseUrl;
   }
   return gateway && ctx.unchanged && model === state.providerId + '/' + state.model;
+}
+
+// An API model can pin the two root limits, while a catalog can remove them.
+// Only reconcile those fields against an intact backup and verified installation.
+function codexLimits(file: File, ctx: Context, current: Record<string, unknown>): Record<string, number | null> {
+  const keys = ['model_context_window', 'model_auto_compact_token_limit'];
+  try {
+    if (ctx.state?.backupPath) {
+      const plan = managedPlanSnapshot('codex-cli', ctx.state.backupPath, [file.path]);
+      if (plan.files.length === 1 && plan.files[0].before === file.before) {
+        const prior = parseToml((plan.files[0].original ?? '').replace(/^\uFEFF/, ''));
+        const changes: Record<string, number | null> = {};
+        for (const key of keys) {
+          const value = prior[key];
+          if (value === current[key]) continue;
+          if (value !== undefined && (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0)) continue;
+          changes[key] = value ?? null;
+        }
+        if (Object.keys(changes).length) ctx.contextNotice = '上下文窗口和压缩阈值将采用接入前的设置。';
+        return changes;
+      }
+    }
+  } catch { /* Missing backup or edited file: allow the account switch and keep the current limits. */ }
+  if (keys.some(key => current[key] !== undefined)) ctx.contextNotice = '未核实原始上下文设置，将保留现有窗口和压缩阈值，请手动核对。';
+  return {};
 }
 
 function codex(file: File, ctx: Context): PlannedFile[] {
@@ -87,7 +112,7 @@ function codex(file: File, ctx: Context): PlannedFile[] {
   const detached = detachManagedHistoryProviders(file.before);
   let after = detached.text;
   for (const { section, data } of layers) {
-    const remove: Record<string, null> = {};
+    const remove: Record<string, number | null> = {};
     const provider = data.model_provider ?? original.model_provider;
     // A newly selected native profile may share the root coexist endpoint but have its own model.
     const routedModel = provider === 'yunqiao' || routed(data.model);
@@ -95,6 +120,7 @@ function codex(file: File, ctx: Context): PlannedFile[] {
     if (data.model !== undefined && routedModel) remove.model = null;
     if (localEndpoint(data.openai_base_url, CODEX_COEXIST_BASE_PATH)) remove.openai_base_url = null;
     if (managedCatalog(data.model_catalog_json)) remove.model_catalog_json = null;
+    if (!section && Object.keys(remove).length) Object.assign(remove, codexLimits(file, ctx, data));
     if (Object.keys(remove).length) after = patchToml(after, section, remove);
   }
   if (after === file.before) return [];
@@ -262,7 +288,7 @@ export function officialSwitch(store: AuroraStore, payload: unknown): OfficialSw
     const sharedNotice = shared ? 'Codex CLI 和桌面版共用此配置。如需续聊旧中转会话，可在历史会话页手动修复。' : '';
     if (!files.length && !states.length) return { ok: true, needsSwitch: false, files, message: '未发现正在使用的云桥中转配置，可在官方客户端登录。' };
     if (!revision) return { ok: true, needsSwitch: true, revision: reviewed, files,
-      message: sharedNotice + (files.length ? '将先备份当前配置，再解除云桥中转。保留供应商、已有登录、执行权限和历史文件。'
+      message: sharedNotice + (ctx.contextNotice ?? '') + (files.length ? '将先备份当前配置，再解除云桥中转。保留供应商、已有登录、执行权限和历史文件。'
         : '当前配置已不再使用云桥中转，将清除旧连接记录，不会改写客户端文件。') };
     const backup = files.length ? applyPlan(canonical, changes) : undefined;
     detectReset();

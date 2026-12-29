@@ -26,7 +26,7 @@ try {
     "export * from './src/core/store/index.ts';", "export { parse as jsonc } from 'jsonc-parser/lib/esm/main.js';",
   ].join('\n') }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const { AuroraStore, getAdapter, officialSwitch, jsonc } = createRequire(import.meta.url)(bundle);
-  function fixture(id, mode = 'gateway', { modelMap, authMode } = {}) {
+  function fixture(id, mode = 'gateway', { modelMap, authMode, contextWindow } = {}) {
     const home = fs.mkdtempSync(path.join(scratch, id + '-'));
     process.env.AURORA_CLIENT_HOME = home;
     const store = new AuroraStore(path.join(home, 'app'));
@@ -35,7 +35,7 @@ try {
     const model = 'claude-sonnet-4-6';
     const provider = store.saveProvider({ name: 'fixture', format: adapter.protocol, baseUrl: 'https://fixture.invalid/v1', enabled: true,
       apiKeys: [{ id: 'test', label: 'test', key: 'fixture-secret', enabled: true, weight: 1 }],
-      models: [model, ...Object.values(modelMap ?? {})].map(id => ({ id })) });
+      models: [model, ...Object.values(modelMap ?? {})].map(id => ({ id, contextWindow })) });
     const request = (revision, agentId = id) => {
       const result = officialSwitch(store, { agentId, revision });
       clean(result);
@@ -114,7 +114,43 @@ try {
       assert.deepEqual(f.store.listAgents(), {});
     }
   });
+  check('Codex restores personal context limits after a verified coexistence catalog removed them', () => {
+    const f = fixture('codex-cli', 'gateway', { authMode: 'coexist', contextWindow: 272000 }), [file] = f.files;
+    write(path.join(f.home, '.codex', 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'fixture-token' } }));
+    write(file, 'model_context_window=125000\nmodel_auto_compact_token_limit=110000\n');
+    f.connect();
+    assert.equal(parseToml(read(file)).model_context_window, undefined);
+    apply(f);
+    const current = parseToml(read(file));
+    assert.equal(current.model_context_window, 125000);
+    assert.equal(current.model_auto_compact_token_limit, 110000);
+  });
   for (const mode of ['gateway', 'direct']) {
+    check('Codex ' + mode + ' releases verified relay context limits and respects pre-existing settings', () => {
+      for (const previous of ['', 'model_context_window=180000\n']) {
+        const f = fixture('codex-cli', mode, { contextWindow: 272000 }), [file] = f.files;
+        if (previous) write(file, previous);
+        f.connect();
+        assert.equal(parseToml(read(file)).model_auto_compact_token_limit, 244800);
+        assert.match(f.request().message, /接入前的设置/);
+        apply(f);
+        const current = parseToml(read(file));
+        assert.equal(current.model_context_window, previous ? 180000 : undefined);
+        assert.equal(current.model_auto_compact_token_limit, undefined);
+      }
+    });
+    check('Codex ' + mode + ' preserves newer limits and does not block switching if the backup is gone', () => {
+      for (const edited of [true, false]) {
+        const f = fixture('codex-cli', mode, { contextWindow: 272000 }), [file] = f.files;
+        const manifest = f.connect(), preview = f.request();
+        if (edited) write(file, read(file).replace('244800', '202000'));
+        else fs.unlinkSync(manifest);
+        assert(!f.request(preview.revision).ok);
+        assert.match(f.request().message, /手动核对/);
+        apply(f);
+        assert.equal(parseToml(read(file)).model_auto_compact_token_limit, edited ? 202000 : 244800);
+      }
+    });
     const modelMap = { opus: 'opus-upstream', sonnet: 'sonnet-upstream', haiku: 'haiku-upstream' };
     check('Claude Code ' + mode + ' removes verified role mappings and keeps a newer manual override', () => {
       const f = fixture('claude-code', mode, { modelMap }), [file] = f.files;

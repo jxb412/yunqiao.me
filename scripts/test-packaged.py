@@ -594,6 +594,7 @@ def main():
             dialog.get_by_role('button', name='关闭', exact=True).click()
             cleared = tomllib.loads((clients / '.codex/config.toml').read_text(encoding='utf-8'))
             assert cleared.get('model_provider', 'openai') == 'openai' and not cleared.get('openai_base_url')
+            assert 'model_context_window' not in cleared and 'model_auto_compact_token_limit' not in cleared
             assert (clients / '.codex/auth.json').read_bytes() == original[clients / '.codex/auth.json']
             assert history_fixture['snapshot']() == before_switch
             after_switch = page.evaluate("async () => { const s=await window.aurora.invoke('state.get');return {ids:s.providers.map(x=>x.id),agents:s.agents}; }")
