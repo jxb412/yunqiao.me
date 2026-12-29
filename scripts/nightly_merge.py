@@ -32,6 +32,12 @@ class Pending(RuntimeError):
     """The open PR needs more time or a repaired candidate."""
 
 
+class ChecksFailed(Pending):
+    def __init__(self, workflow):
+        self.workflow = workflow
+        super().__init__(f"PR checks finished with {workflow['conclusion']}; run {workflow['id']}")
+
+
 def run(args, *, data=None, check=True):
     env = {**os.environ, "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0"}
     result = subprocess.run(args, input=data, capture_output=True, text=True,
@@ -57,6 +63,9 @@ def api(path, *, payload=None, method=None):
     if payload is not None:
         args += ["--input", "-"]
     response = run(args, data=json.dumps(payload) if payload is not None else None)
+    # A successful request to re-run a workflow can have an empty response.
+    if method == "POST" and path.endswith("/rerun") and not response.stdout.strip():
+        return None
     return json.loads(response.stdout)
 
 
@@ -173,7 +182,7 @@ def workflow_status(pr, workflow_id):
     if latest["status"] != "completed":
         return None
     if latest["conclusion"] != "success":
-        raise Pending(f"PR checks finished with {latest['conclusion']}; run {latest['id']}")
+        raise ChecksFailed(latest)
     path = f"actions/runs/{latest['id']}/attempts/{latest['run_attempt']}/jobs?per_page=100"
     jobs = repo_api(path)
     verified = {j["name"] for j in jobs["jobs"] if j["status"] == "completed"
@@ -181,6 +190,34 @@ def workflow_status(pr, workflow_id):
     if jobs["total_count"] != len(jobs["jobs"]) or not JOBS.issubset(verified):
         raise Pending("The successful workflow is missing verified native jobs")
     return latest["id"]
+
+
+def hosted_runner_unavailable(workflow):
+    """Only a first attempt with explicit GitHub capacity evidence is retryable."""
+    if workflow["run_attempt"] != 1 or workflow["conclusion"] not in ("failure", "cancelled"):
+        return False
+    response = repo_api(f"actions/runs/{workflow['id']}/attempts/1/jobs?per_page=100")
+    jobs = response["jobs"]
+    if (response["total_count"] != len(jobs) or len(jobs) != len(JOBS)
+            or {job["name"] for job in jobs} != JOBS):
+        return False
+    cancelled = []
+    for job in jobs:
+        if job["head_sha"] != workflow["head_sha"] or job["status"] != "completed":
+            return False
+        if job["conclusion"] == "success":
+            continue
+        if (job["conclusion"] != "cancelled" or job.get("runner_name", "unknown")
+                or job.get("steps") != []):
+            return False
+        cancelled.append(job["id"])
+    reason = "The job was not acquired by Runner of type hosted even after multiple attempts"
+    for job_id in cancelled:
+        annotations = repo_api(f"check-runs/{job_id}/annotations?per_page=100")
+        if not any(item.get("annotation_level") == "failure" and item.get("message", "").strip() == reason
+                   for item in annotations):
+            return False
+    return bool(cancelled)
 
 
 def verify_fast_forward(branch, sha):
@@ -212,7 +249,24 @@ def finish(pr, sha, login, workflow_id, deadline):
             return dict(result, status="merged")
         while True:
             current = inspect_pr(number, branch, login, sha)
-            run_id = workflow_status(current, workflow_id)
+            try:
+                run_id = workflow_status(current, workflow_id)
+            except ChecksFailed as exc:
+                workflow = exc.workflow
+                if result.get("capacity_retry") == workflow["id"] and workflow["run_attempt"] == 1:
+                    # The list endpoint can briefly return attempt 1 after a successful POST.
+                    run_id = None
+                elif ("capacity_retry" not in result and time.monotonic() < deadline
+                      and hosted_runner_unavailable(workflow)):
+                    inspect_pr(number, branch, login, sha)
+                    if time.monotonic() >= deadline:
+                        raise Pending("Waiting for time to retry hosted runner allocation")
+                    # All three native jobs must pass on the same attempt.
+                    repo_api(f"actions/runs/{workflow['id']}/rerun", method="POST")
+                    result["capacity_retry"] = workflow["id"]
+                    run_id = None
+                else:
+                    raise
             if run_id:
                 state = current.get("mergeable_state")
                 if state in ("clean", "has_hooks"):

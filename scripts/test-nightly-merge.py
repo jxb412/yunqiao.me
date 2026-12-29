@@ -1,7 +1,7 @@
 """Exercise nightly CI selection and fast-forward behavior without network or writes."""
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import nightly_merge as nightly
 
@@ -33,6 +33,16 @@ def sample_run():
 
 def sample_jobs():
     return [{"name": n, "head_sha": SHA, "status": "completed", "conclusion": "success"} for n in nightly.JOBS]
+
+
+def unassigned_jobs():
+    jobs = sample_jobs()
+    jobs[0].update(id=7, conclusion="cancelled", runner_name="", steps=[])
+    return {"total_count": len(jobs), "jobs": jobs}
+
+
+CAPACITY = [{"annotation_level": "failure",
+             "message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
 
 
 class NightlyMergeTests(unittest.TestCase):
@@ -86,6 +96,73 @@ class NightlyMergeTests(unittest.TestCase):
                 result = nightly.finish(sample_pr(), SHA, LOGIN, 4, 0)
                 self.assertEqual(result["status"], "pending")
                 git.assert_not_called()
+
+    def test_capacity_reruns_all_jobs_once_even_if_first_attempt_is_still_visible(self):
+        failure = {"workflow_runs": [dict(sample_run(), conclusion="failure")]}
+        passed = {"workflow_runs": [dict(sample_run(), run_attempt=2)]}
+        jobs = {"total_count": 3, "jobs": sample_jobs()}
+        audit = dict(sample_pr(), state="closed", merged_at="2026-11-28T00:10:00Z")
+        with (patch.object(nightly, "inspect_pr", return_value=sample_pr()),
+              patch.object(nightly, "repo_api", side_effect=[
+                  failure, unassigned_jobs(), CAPACITY, None, failure, passed, jobs, passed, jobs, audit]) as api,
+              patch.object(nightly, "verify_fast_forward"), patch.object(nightly, "wait_once", return_value=True),
+              patch.object(nightly, "git", return_value=SimpleNamespace(returncode=0)) as git):
+            result = nightly.finish(sample_pr(), SHA, LOGIN, 4, float("inf"))
+        self.assertEqual(result["status"], "merged")
+        self.assertEqual(result["capacity_retry"], 5)
+        self.assertEqual([c for c in api.call_args_list if c.kwargs.get("method")],
+                         [call("actions/runs/5/rerun", method="POST")])
+        self.assertEqual(api.call_args_list.count(call("actions/runs/5/attempts/2/jobs?per_page=100")), 2)
+        git.assert_called_once()
+
+    def test_manual_cancel_failed_step_other_sha_or_incomplete_matrix_stays_for_review(self):
+        for change in ({"runner_name": "runner"}, {"steps": [{"name": "setup"}]}, {"head_sha": "b" * 40},
+                       {"conclusion": "failure"}, {"conclusion": "timed_out"}, {"status": "in_progress"},
+                       {"name": "unknown"}, {}):
+            jobs = unassigned_jobs()
+            jobs["jobs"][0].update(change)
+            with (self.subTest(change=change), patch.object(nightly, "inspect_pr", return_value=sample_pr()),
+                  patch.object(nightly, "repo_api", side_effect=[
+                      {"workflow_runs": [dict(sample_run(), conclusion="failure")]}, jobs,
+                      [{"annotation_level": "failure", "message": "The operation was canceled."}]]) as api,
+                  patch.object(nightly, "git") as git):
+                outcome = nightly.finish(sample_pr(), SHA, LOGIN, 4, float("inf"))
+                self.assertIn("checks finished with failure", outcome["detail"])
+                self.assertFalse(any(c.kwargs for c in api.call_args_list))
+                git.assert_not_called()
+        for jobs in (dict(unassigned_jobs(), total_count=4), unassigned_jobs()):
+            jobs["jobs"][1]["conclusion"] = "failure"
+            with patch.object(nightly, "repo_api", side_effect=[jobs]):
+                self.assertFalse(nightly.hosted_runner_unavailable(dict(sample_run(), conclusion="failure")))
+
+    def test_second_attempt_and_zero_timeout_never_trigger_reruns(self):
+        for attempt, deadline in [(1, 0), (2, float("inf"))]:
+            failure = dict(sample_run(), conclusion="cancelled", run_attempt=attempt)
+            with (patch.object(nightly, "inspect_pr", return_value=sample_pr()),
+                  patch.object(nightly, "repo_api", side_effect=[{"workflow_runs": [failure]}]) as api):
+                result = nightly.finish(sample_pr(), SHA, LOGIN, 4, deadline)
+                self.assertIn("checks finished with cancelled", result["detail"])
+                self.assertEqual(api.call_count, 1)
+
+    def test_capacity_retry_does_not_follow_changed_pr_or_retry_on_final_check(self):
+        failure = {"workflow_runs": [dict(sample_run(), conclusion="failure")]}
+        for final in [False, True]:
+            responses = ([{"workflow_runs": [sample_run()]}, {"total_count": 3, "jobs": sample_jobs()}, failure]
+                         if final else [failure, unassigned_jobs(), CAPACITY])
+            with (patch.object(nightly, "inspect_pr", side_effect=[
+                    sample_pr(), sample_pr() if final else nightly.Pending("PR changed")]),
+                  patch.object(nightly, "repo_api", side_effect=responses) as api,
+                  patch.object(nightly, "verify_fast_forward"), patch.object(nightly, "git") as git):
+                result = nightly.finish(sample_pr(), SHA, LOGIN, 4, float("inf"))
+                self.assertEqual(result["status"], "pending")
+                self.assertFalse(any(c.kwargs for c in api.call_args_list))
+                git.assert_not_called()
+
+    def test_successful_empty_rerun_response(self):
+        with patch.object(nightly, "run", return_value=SimpleNamespace(stdout="")):
+            self.assertIsNone(nightly.repo_api("actions/runs/5/rerun", method="POST"))
+            with self.assertRaises(ValueError):
+                nightly.repo_api("actions/runs/5")
 
     def test_divergent_main_or_changed_workflow_keeps_pr_open(self):
         for ancestor, workflow_diff in ((False, False), (True, True)):

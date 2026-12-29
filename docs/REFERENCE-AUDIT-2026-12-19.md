@@ -15,7 +15,7 @@
 | 中 | Codex 多开实例没有按实例唤回窗口的入口。 | 窗口最小化或隐藏后，用户难以找回指定实例。 | [CodexPlusPlus issue #3843](https://github.com/BigPizzaV3/CodexPlusPlus/issues/3843) |
 | 中 | 历史页只扫描当前 `CODEX_HOME`，不会把每个独立多开实例的会话库汇总到同一页。 | 多开后的会话需要切换资料目录后分别查看。 | [CodexPlusPlus v2.9.14-beta.1](https://github.com/BigPizzaV3/CodexPlusPlus/releases/tag/v2.9.14-beta.1) |
 | 中 | 桌面扩展的调试连接断开后需要手动重新连接。 | 客户端重启或调试目标更新后，插件功能可能暂时不可用。 | [CodexPlusPlus commit](https://github.com/BigPizzaV3/CodexPlusPlus/commit/dadfea61bd6167b5619968cd3487942e0972aa14) |
-| 中 | 同一供应商密钥下的 429 冷却是密钥级别。 | 一个模型被限流时，同一密钥的其他模型也会短暂避开。 | [Magpie commit](https://github.com/yetone/magpie/commit/7f2831cdbc948a012f4a80f91d25e843fcc0639) |
+| 中 | 同一供应商密钥下的 429 冷却是密钥级别。 | 一个模型被限流时，同一密钥的其他模型也会短暂避开。 | [Magpie commit](https://github.com/yetone/magpie/commit/7f2831cdbca948a012f4a80f91d25e843fcc0639) |
 | 低 | 没有实现 Pi 使用的 Google Interactions 路由。 | 只支持 Interactions 的调用方不能使用当前网关。 | [Magpie release v0.1.6771](https://github.com/yetone/magpie/releases/tag/v0.1.6771) |
 | 低 | 一个供应商当前只有一个协议和一个基础地址，不能把同一服务的多个协议模型目录合并。 | 多协议中转需要拆成多个供应商配置。 | [Magpie PR #1006](https://github.com/yetone/magpie/pull/1006) |
 

@@ -316,9 +316,11 @@ class MaintenanceTests(unittest.TestCase):
     def test_running_ci_keeps_candidate_and_cursor_for_next_poll(self):
         state = self.pending()
         self.command.return_value = json.dumps({'results': [
-            {'status': 'pending', 'sha': SHA, 'detail': 'Waiting on native platform CI'}]})
+            {'status': 'pending', 'sha': SHA, 'capacity_retry': 42,
+             'detail': "Waiting for the exact candidate's PR workflow"}]})
         self.assertEqual(runner.run(self.root, preview=False), 2)
         self.assertEqual(self.report()['status'], 'awaiting_merge')
+        self.assertEqual(self.report()['pull_request']['results'][0]['capacity_retry'], 42)
         self.assertEqual(runner.read_json(self.pending_path), state)
         self.assertEqual(runner.read_json(self.cursor_path), self.initial_cursor)
         self.env.assert_not_called()
