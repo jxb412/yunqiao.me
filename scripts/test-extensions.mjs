@@ -177,11 +177,21 @@ await atest('next-step suggestions use bounded snippets and explicit provider th
 if(process.argv.includes('--renderer'))await atest('actual CDP connects only verified app renderer, loads packages and removes scripts on disconnect',async()=>{
   const require=createRequire(import.meta.url),electron=require('electron'),port=29300+Math.floor(Math.random()*600);
   const preload=path.join(tmp,'preload.cjs'),main=path.join(tmp,'electron.cjs');
+  const rendererReady=path.join(tmp,'renderer-ready');
   fs.writeFileSync(preload,`window.electronBridge={};Object.defineProperty(document,'hidden',{get:()=>false});window.__fixtureSystemCursor=require('electron').ipcRenderer.sendSync('fixture-cursor');`);
-  fs.writeFileSync(main,`const {app,BrowserWindow,protocol,ipcMain,screen}=require('electron');app.setPath('userData',${JSON.stringify(path.join(tmp,'renderer-profile'))});protocol.registerSchemesAsPrivileged([{scheme:'app',privileges:{standard:true,secure:true,supportFetchAPI:true}}]);app.commandLine.appendSwitch('remote-debugging-port','${port}');app.commandLine.appendSwitch('remote-debugging-address','127.0.0.1');app.whenReady().then(async()=>{ipcMain.on('fixture-cursor',event=>{event.returnValue=screen.getCursorScreenPoint();});protocol.handle('app',()=>new Response('<html lang="zh-CN"><head><title>ChatGPT Fixture</title></head><body><main><div data-codex-composer-root data-composer-placement="thread"><span data-above-composer-conversation-id="12345678-1234-1234-1234-123456789012"></span><div data-composer-surface-variant="default"><div class="ProseMirror" contenteditable="true" role="textbox"></div></div></div></main></body></html>',{headers:{'Content-Type':'text/html'}}));const win=new BrowserWindow({show:false,width:1000,height:800,webPreferences:{preload:${JSON.stringify(preload)},contextIsolation:false,nodeIntegration:false,sandbox:false}});await win.loadURL('app://-/index.html');const avatar=new BrowserWindow({show:false,width:300,height:300,webPreferences:{preload:${JSON.stringify(preload)},contextIsolation:false,nodeIntegration:false,sandbox:false}});await avatar.loadURL('app://-/avatar-overlay-composition-surface.html');});setTimeout(()=>app.quit(),60000);`);
+  fs.writeFileSync(main,`const {app,BrowserWindow,protocol,ipcMain,screen}=require('electron');app.setPath('userData',${JSON.stringify(path.join(tmp,'renderer-profile'))});protocol.registerSchemesAsPrivileged([{scheme:'app',privileges:{standard:true,secure:true,supportFetchAPI:true}}]);app.commandLine.appendSwitch('remote-debugging-port','${port}');app.commandLine.appendSwitch('remote-debugging-address','127.0.0.1');app.whenReady().then(async()=>{ipcMain.on('fixture-cursor',event=>{event.returnValue=screen.getCursorScreenPoint();});protocol.handle('app',()=>new Response('<html lang="zh-CN"><head><title>ChatGPT Fixture</title></head><body><main><div data-codex-composer-root data-composer-placement="thread"><span data-above-composer-conversation-id="12345678-1234-1234-1234-123456789012"></span><div data-composer-surface-variant="default"><div class="ProseMirror" contenteditable="true" role="textbox"></div></div></div></main></body></html>',{headers:{'Content-Type':'text/html'}}));const win=new BrowserWindow({show:false,width:1000,height:800,webPreferences:{preload:${JSON.stringify(preload)},contextIsolation:false,nodeIntegration:false,sandbox:false}});await win.loadURL('app://-/index.html');const avatar=new BrowserWindow({show:false,width:300,height:300,webPreferences:{preload:${JSON.stringify(preload)},contextIsolation:false,nodeIntegration:false,sandbox:false}});await avatar.loadURL('app://-/avatar-overlay-composition-surface.html');
+    require('node:fs').writeFileSync(${JSON.stringify(rendererReady)},'ready');
+  }).catch(error=>{console.error(error);app.exit(1);});setTimeout(()=>app.quit(),60000);`);
   const childEnv={...process.env};delete childEnv.ELECTRON_RUN_AS_NODE;const child=spawn(electron,[main],{stdio:['ignore','pipe','pipe'],windowsHide:true,env:childEnv});let output='';child.stdout.on('data',x=>output+=x);child.stderr.on('data',x=>output+=x);
   try{
-    let open=false;for(let i=0;i<40;i++){if(await m.debugPortOpen(port)){open=true;break;}await new Promise(r=>setTimeout(r,250));}assert.ok(open,output);
+    // Electron can open its debug port before either fixture window has navigated.
+    let open=false;
+    for(let i=0;i<40;i++){
+      if(child.exitCode!==null||child.signalCode!==null)break;
+      if(fs.existsSync(rendererReady)&&await m.debugPortOpen(port)){open=true;break;}
+      await new Promise(r=>setTimeout(r,250));
+    }
+    assert.ok(open,'Renderer fixture did not finish startup. Electron: '+output.slice(-2000));
     const state=m.loadState(store);state.connection.port=port;for(const id of m.BUNDLED)state.entries[`bundled:${id}`]={installed:true,enabled:true};state.entries['bundled:typing-effects'].config={effect:'stars'};state.entries['bundled:image-overlay'].config={imagePath:path.join(process.cwd(),'third_party','codexplusplus','assets','inject','upstream','whale-widget','DSniang1.png')};state.entries['builtin:dream-skin']={installed:true,enabled:true,config:{theme:'dream'}};state.entries['builtin:answer-outline']={installed:true,enabled:true};m.saveState(store,state);
     const connected=await m.runExtensionAction({store},'extension.connect',{});assert.equal(connected.ok,true);
     const rt=m.runtimeFor(store),status=await rt.status();assert.equal(status.connected,true);assert.deepEqual(status.errors,[]);assert.equal(await rt.cdp.evaluate('!!window.__CODEX_DREAM_SKIN_STATE__'),true);for(const id of m.BUNDLED)assert.ok(status.applied.includes(`bundled:${id}`),JSON.stringify(status));
@@ -220,8 +230,15 @@ if(process.argv.includes('--renderer'))await atest('actual CDP connects only ver
     await m.runExtensionAction({store},'extension.toggle',{id:'bundled:typing-effects',enabled:false});assert.ok(!(await rt.status()).applied.includes('bundled:typing-effects'));
     await m.runExtensionAction({store},'extension.disconnect',{});assert.equal((await rt.status()).connected,false);
     const probe=await m.DesktopCdp.connect(port);assert.equal(await probe.evaluate('!!window.__auroraExtensionReady'),false);probe.close();
-  }finally{child.kill();}
+  }finally{
+    if(child.exitCode===null&&child.signalCode===null){
+      const exited=new Promise(resolve=>child.once('exit',resolve));
+      child.kill();
+      await Promise.race([exited,new Promise(resolve=>setTimeout(resolve,5000).unref())]);
+    }
+  }
 });
-console.log(`Extensions: ${passed} tests passed`);
 // The fixture root is unique and resolved beneath the system temp directory.
-if(path.resolve(tmp).startsWith(path.resolve(os.tmpdir())+path.sep)&&path.basename(tmp).startsWith('aurora-extension-test-'))fs.rmSync(tmp,{recursive:true,force:true});
+if(path.resolve(tmp).startsWith(path.resolve(os.tmpdir())+path.sep)&&path.basename(tmp).startsWith('aurora-extension-test-'))
+  fs.rmSync(tmp,{recursive:true,force:true,maxRetries:8,retryDelay:150});
+console.log(`Extensions: ${passed} tests passed`);

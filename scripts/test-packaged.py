@@ -621,6 +621,30 @@ def main():
             assert rebound['model_provider'] == 'yunqiao' and rebound['model'] == supplier['id'] + '/' + selection['model']
             actual = page.evaluate("async () => (await window.aurora.invoke('state.get')).agents")
             assert all(actual[key]['connected'] and not actual[key].get('lastRelay') for key in ('codex-cli','chatgpt-desktop','codex-desktop'))
+            # The three active aliases share one configuration. Deletion must
+            # identify the supplier and offer exactly one review-only shortcut.
+            page.locator('nav').get_by_role('button', name='我的供应商', exact=True).click()
+            page.evaluate("""name => {
+                window.originalConfirm = window.confirm;
+                window.confirm = message => message === '删除供应商「' + name + '」？';
+            }""", supplier['name'])
+            try:
+                page.get_by_title('删除供应商 ' + supplier['name'], exact=True).click()
+                warning = page.get_by_role('alert', name='无法删除供应商「' + supplier['name'] + '」')
+                expect(warning).to_contain_text('Codex')
+                expect(warning).not_to_contain_text('codex-cli')
+                preview_button = page.get_by_role('button', name='ChatGPT / Codex · 切回官方账号', exact=True)
+                expect(preview_button).to_have_count(1)
+                preview_button.click()
+                review = page.get_by_role('dialog', name='ChatGPT / Codex 官方账号', exact=True)
+                expect(review.get_by_role('button', name='仅切回官方账号', exact=True)).to_be_enabled()
+                review.get_by_role('button', name='关闭', exact=True).click()
+                expect(review).to_have_count(0)
+            finally:
+                page.evaluate("() => { window.confirm = window.originalConfirm; delete window.originalConfirm; }")
+            assert (clients / '.codex/config.toml').read_bytes() == rebound_bytes
+            assert json.loads((data / 'providers.json').read_text(encoding='utf-8'))[0]['id'] == supplier['id']
+            checks.append('A live relay is protected with one shared Codex action, and closing its official-account preview preserves the configuration')
             restored_again = page.evaluate("() => window.aurora.invoke('agent.disconnect',{agentId:'codex-cli'})")
             assert restored_again['ok'], restored_again.get('message')
             assert (clients / '.codex/config.toml').read_bytes() == official

@@ -290,7 +290,8 @@ window.usageRoot.render(<Usage state={{}}/>);"""
 
             page.get_by_role('button', name='昨天', exact=True).click()
             expect(stats).to_contain_text('调用次数23')
-            expect(page.get_by_text('昨天没有请求记录', exact=True)).to_be_visible()
+            expect(page.get_by_text('昨天没有网关请求记录', exact=True)).to_be_visible()
+            expect(page.get_by_text('仅包含经过网关的请求，不包含直连请求。')).to_be_visible()
             expect(page.get_by_role('button', name='请求日志 (0)', exact=True)).to_be_visible()
             expect(page.get_by_text('实时请求', exact=True)).to_have_count(0)
             print('PASS Yesterday shows its own totals and replaces the previous recent requests', flush=True)
