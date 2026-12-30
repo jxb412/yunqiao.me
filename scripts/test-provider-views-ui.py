@@ -52,7 +52,13 @@ FIXTURE = """() => {
       window.state.providers[index]={...window.state.providers[index],...structuredClone(payload)};
       return structuredClone(window.state.providers[index]);
     }
-    if(action==='provider.delete'){window.state.providers=window.state.providers.filter(provider=>provider.id!==payload.id);return {ok:true};}
+    if(action==='provider.delete'){
+      if(window.deleteError)throw Error(window.deleteError);
+      if(window.deleteResult)return window.deleteResult;
+      window.state.providers=window.state.providers.filter(provider=>provider.id!==payload.id);return {ok:true};
+    }
+    if(action==='account.switch'&&!payload.revision)return {ok:true,needsSwitch:true,revision:'review-only',message:'隔离配置预览'};
+    if(action==='account.inspect')return {status:'present',message:'隔离登录状态'};
     throw Error('Unexpected isolated RPC '+action);
   }};
 }"""
@@ -93,7 +99,7 @@ def main():
         source = """import React from 'react';import {createRoot} from 'react-dom/client';
 import Providers from './ui/src/pages/Providers.tsx';import {ToastHost} from './ui/src/components/ui.tsx';
 const root=createRoot(document.getElementById('root'));
-window.renderProviders=()=>root.render(<ToastHost key={window.generation}><Providers state={structuredClone(window.state)} reload={async()=>window.renderProviders()} go={()=>{}}/></ToastHost>);
+window.renderProviders=()=>root.render(<ToastHost key={window.generation}><Providers state={structuredClone(window.state)} reload={async()=>window.renderProviders()} go={target=>window.navigation=target}/></ToastHost>);
 window.renderProviders();"""
         options = {'stdin': {'contents': source, 'resolveDir': str(ROOT), 'loader': 'tsx'}, 'outfile': str(bundle),
                    'bundle': True, 'platform': 'browser', 'format': 'iife', 'define': {'process.env.NODE_ENV': '"production"'}}
@@ -232,6 +238,57 @@ window.renderProviders();"""
             if args.screenshots:
                 mixed.screenshot(path=str(args.screenshots / 'providers-list-narrow-dark.png'), animations='disabled')
             passed('Dark narrow viewport keeps expanded balances and every action within the viewport, including long provider names')
+
+            blocked = new_page("""()=>{
+              window.deleteError='客户端 codex-cli、codex-desktop、chatgpt-desktop 仍引用此供应商，请先更换或恢复客户端配置。';
+              window.state.agents=Object.fromEntries(['codex-cli','codex-desktop','chatgpt-desktop'].map(id=>[id,{id,providerId:'empty',connected:true}]));
+              window.state.agents['claude-code']={id:'claude-code',providerId:'mixed',connected:true};
+            }""")
+            blocked.set_viewport_size({'width': 390, 'height': 844})
+            blocked.get_by_role('button', name='紧凑列表', exact=True).click()
+            remove = card(blocked, 'empty').get_by_role('button', name='删除供应商 接口未返回数值', exact=True)
+            warning = blocked.get_by_role('alert', name='无法删除供应商「接口未返回数值」')
+            switch = blocked.get_by_role('button', name='ChatGPT / Codex · 切回官方账号', exact=True)
+            for setup, expected_id in [
+                ('', 'chatgpt-desktop'),
+                ("agents['chatgpt-desktop'].connected=false;agents['codex-desktop'].connected=false", 'codex-cli'),
+                ("delete agents['chatgpt-desktop'];delete agents['codex-cli'];agents['codex-desktop'].pendingReapply=true", 'chatgpt-desktop'),
+            ]:
+                blocked.evaluate("()=>{const agents=window.state.agents;"+setup+";window.calls=[];window.renderProviders()}")
+                remove.click()
+                expect(warning).to_be_in_viewport()
+                expect(warning).to_have_text('客户端 ChatGPT / Codex 仍引用此供应商，请先更换或恢复客户端配置。')
+                expect(blocked.get_by_role('button', name='切回官方账号')).to_have_count(1)
+                expect(switch).to_be_in_viewport()
+                switch.click()
+                dialog = blocked.get_by_role('dialog', name='ChatGPT / Codex 官方账号', exact=True)
+                expect(dialog.get_by_text('隔离配置预览')).to_be_visible()
+                dialog.get_by_role('button', name='关闭', exact=True).click()
+                expect(dialog).to_have_count(0)
+                assert blocked.evaluate("window.calls") == [
+                    {'action': 'provider.delete', 'payload': {'id': 'empty'}},
+                    {'action': 'account.switch', 'payload': {'agentId': expected_id}},
+                    {'action': 'account.inspect', 'payload': {'agentId': expected_id}},
+                ]
+                expect(remove).to_be_enabled()
+            passed('Failed deletion names the target and exposes one preview-only Codex action for shared, CLI-only and legacy pending bindings')
+
+            blocked.get_by_role('button', name='卡片', exact=True).click()
+            for reason, label, destination in [
+                ('ChatGPT 桌面版与 Codex CLI 的共享配置仍引用此供应商。', '更换客户端配置', 'agents'),
+                ('Codex 桌面实例「工作」仍引用此供应商。', '前往桌面工作台 · Codex 多开', 'codex'),
+                ('跨模型压缩正在使用此供应商。', '前往历史会话 · 自动压缩', 'sessions'),
+            ]:
+                blocked.evaluate("message=>{window.calls=[];window.deleteError='';window.deleteResult={ok:false,message}}", reason)
+                remove.click()
+                expect(warning).to_have_text(reason)
+                if destination != 'agents':
+                    expect(switch).to_have_count(0)
+                blocked.get_by_role('button', name=label, exact=True).click()
+                assert blocked.evaluate('window.navigation') == destination
+                assert blocked.evaluate('window.calls') == [{'action': 'provider.delete', 'payload': {'id': 'empty'}}]
+            blocked.close()
+            passed('Deletion errors route to client settings, desktop workspace or session compression without changing configuration')
 
             for setup in [
                 "()=>{Object.defineProperty(window,'localStorage',{configurable:true,get(){throw new DOMException('Denied','SecurityError')}})}",

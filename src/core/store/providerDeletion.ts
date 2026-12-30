@@ -1,5 +1,9 @@
 import { parse } from 'smol-toml';
-import { snapshotConfigText } from '../agents/configFiles.js';
+import { parse as parseEnv } from 'dotenv';
+import { getAdapter } from '../agents/adapters.js';
+import { jsonObject, snapshotConfigText } from '../agents/configFiles.js';
+import { readGeminiSettings } from '../agents/geminiSettings.js';
+import { nativeDirectParameters } from '../agents/directConnection.js';
 import { readManagedGatewayModelCatalog } from '../agents/catalogStorage.js';
 import { sameConfigPath } from '../clientPaths.js';
 import { CODEX_STATE_IDS, codexConfigPath } from '../codex.js';
@@ -13,7 +17,7 @@ import type { AgentState, Provider } from './types.js';
 const active = (state: AgentState) => state.connected || state.pendingReapply;
 const shared = (state: AgentState) => CODEX_STATE_IDS.some(id => id === state.id);
 const emptyShell = (provider: Provider) => !provider.enabled && !provider.models.length && !provider.apiKeys.some(slot => slot.key.trim());
-const changeCodex = '请在「客户端」中为 ChatGPT 桌面版或 Codex CLI 更换并应用配置，或手动恢复原配置，再删除供应商。';
+const changeCodex = '请在「客户端接入」为 ChatGPT 桌面版或 Codex CLI 切回官方账号、更换供应商或手动恢复原配置，再重试删除。';
 
 function routedProvider(providers: Provider[], model: string): Provider | undefined {
   const slash = model.indexOf('/');
@@ -34,6 +38,50 @@ function usesHistoryRoute(table: unknown, id: string): boolean {
       return parseCodexHistoryRoute(path + '/responses')?.providerId === id;
     } catch { return false; }
   });
+}
+
+// Only clients using a model-qualified gateway carry the binding in the file
+// itself. Claude Desktop, for example, still needs the active store record.
+function cliReferences(store: AuroraStore, state: AgentState, provider: Provider): boolean | undefined {
+  if ((state.id !== 'claude-code' && state.id !== 'gemini-cli') || !state.configPath) return;
+  try {
+    // Derive paths from the native adapter. Never open a path from an imported record.
+    const [file, envFile] = getAdapter(state.id)!.configPaths();
+    if (!sameConfigPath(file, state.configPath)) return;
+    const snapshot = snapshotConfigText(file);
+    if (!snapshot.existed) return;
+    const detached = state.pendingReapply ? undefined : false;
+    let base: unknown, token: unknown, models: unknown[];
+    if (state.id === 'claude-code') {
+      const config = jsonObject(file, snapshot);
+      const env = config.env ?? {};
+      if (config.apiKeyHelper || config.api_key_helper || typeof env !== 'object' || Array.isArray(env) || env.ANTHROPIC_API_KEY) return;
+      base = env.ANTHROPIC_BASE_URL;
+      token = env.ANTHROPIC_AUTH_TOKEN;
+      models = [env.ANTHROPIC_MODEL, env.ANTHROPIC_DEFAULT_OPUS_MODEL, env.ANTHROPIC_DEFAULT_SONNET_MODEL,
+        env.ANTHROPIC_DEFAULT_HAIKU_MODEL, env.CLAUDE_CODE_SUBAGENT_MODEL].filter(m => m !== undefined);
+      if (!base && !token && !models.length) return detached;
+    } else {
+      const config = readGeminiSettings(snapshot.before) as { security?: { auth?: { selectedType?: string } }; model?: { name?: string } };
+      const env = parseEnv(snapshotConfigText(envFile).before);
+      base = env.GOOGLE_GEMINI_BASE_URL;
+      token = env.GEMINI_API_KEY;
+      const auth = config.security?.auth?.selectedType;
+      models = [config.model?.name, env.GEMINI_MODEL];
+      if (auth === 'oauth-personal' && !base && !token && !env.GEMINI_MODEL) return detached;
+      if (auth !== 'gemini-api-key') return;
+    }
+    if (typeof base !== 'string' || !token || token !== store.settings.read().gatewayToken) return;
+    const url = new URL(base);
+    if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+      || url.username || url.password || url.search || url.hash || url.pathname !== '/') return;
+    const providers = store.listProviders();
+    const targets = models.map(model => typeof model === 'string'
+      ? providers.find(p => model.startsWith(p.id + '/') && model.length > p.id.length + 1) : undefined);
+    if (targets.some(target => target?.id === provider.id)) return true;
+    // Unrecognized names, stale imports and partial switches cannot prove detachment.
+    if (targets.length && targets.every(target => target?.enabled)) return detached;
+  } catch { /* Retain the stored binding when local evidence is incomplete. */ }
 }
 
 /** Inspect only the trusted shared config path. Never follow paths supplied by imported agent records. */
@@ -70,13 +118,21 @@ function checkCodex(store: AuroraStore, provider: Provider, states: AgentState[]
   // Gateway/coexist writes <provider ID>/<upstream ID>. The stored state keeps
   // only the upstream ID, which may itself start with a vendor name and slash.
   const gateway = transport === 'yunqiao';
-  const token = profile?.model_providers?.yunqiao?.experimental_bearer_token ?? root.model_providers?.yunqiao?.experimental_bearer_token;
+  const transportConfig = { ...root.model_providers?.yunqiao, ...profile?.model_providers?.yunqiao };
+  const token = transportConfig.experimental_bearer_token;
   const ownGateway = gateway && typeof token === 'string' && !!token && token === store.settings.read().gatewayToken;
   // The CLI and both desktop aliases may still report an older direct
   // connection, even with the same model string. Prefer a proven gateway ID.
   const providers = store.listProviders();
   const target = ownGateway && typeof model === 'string' && providers.find(p => model.startsWith(p.id + '/') && model.length > p.id.length + 1);
-  const direct = !target && typeof model === 'string' && clients.some(state => state.connected && state.mode === 'direct' && state.model === model);
+  const directMatches = gateway && !ownGateway && transportConfig.name === '云桥 AI' && typeof token === 'string' && token.trim()
+    ? providers.filter(p => {
+      if (p.format !== 'openai-responses' || !p.apiKeys.some(slot => slot.key === token)) return false;
+      try { return nativeDirectParameters(p.baseUrl, p.format).baseUrl === transportConfig.base_url; }
+      catch { return false; }
+    }) : [];
+  const directTarget = directMatches.length === 1 ? directMatches[0] : undefined;
+  const direct = !!directTarget || (!target && typeof model === 'string' && clients.some(state => state.connected && state.mode === 'direct' && state.model === model));
   const route = !direct && typeof model === 'string' ? routedProvider(providers, model) : undefined;
   // A coexist endpoint needs at least one connected coexist record even after
   // an external change to its selected model. Never silently turn it off.
@@ -86,33 +142,46 @@ function checkCodex(store: AuroraStore, provider: Provider, states: AgentState[]
     && endpoint.replace(/\/+$/, '').endsWith(CODEX_COEXIST_BASE_PATH);
   const lastCoexist = coexistEndpoint && coexist.length > 0 && coexist.every(state => state.providerId === provider.id);
   // An unrelated native transport can use a slash in its upstream model ID.
-  const explicit = (clients.length > 0 || gateway || coexistEndpoint) && !direct
+  const explicit = (gateway || coexistEndpoint) && !direct
     && typeof model === 'string' && model.startsWith(provider.id + '/');
   // Direct and gateway connections share the yunqiao transport name. With no
   // active record, a vendor prefix alone needs proof of the local gateway.
   const namedRoute = gateway && !explicit && route?.id === provider.id
     && (clients.length > 0 || ownGateway);
   const unresolved = !empty && bound.length > 0 && !direct && !route;
-  const staleDirect = target && target.enabled && target.id !== provider.id;
-  const gatewayBinding = gateway && (namedRoute || (!staleDirect && bound.some(state => state.mode === 'direct')) || unresolved
-    || readManagedGatewayModelCatalog(catalog, store.dir)?.catalog.yunqiao.providerId === provider.id);
-  if (explicit || lastCoexist || gatewayBinding) {
-    throw new Error('ChatGPT 桌面版与 Codex CLI 的共享配置仍引用此供应商。' + changeCodex);
-  }
+  const staleDirect = (target && target.enabled && target.id !== provider.id)
+    || (directTarget?.enabled && directTarget.id !== provider.id);
+  if (directTarget?.id === provider.id) throw new Error('Codex 直连配置仍引用此供应商。' + changeCodex);
+  if (lastCoexist) throw new Error('ChatGPT / Codex 仍依赖这条官方账号共存配置，删除会中断共存连接。' + changeCodex);
+  if (explicit || namedRoute) throw new Error('ChatGPT 桌面版与 Codex CLI 共享配置中选用的模型仍引用此供应商。' + changeCodex);
+  if (!gateway) return;
+  if (readManagedGatewayModelCatalog(catalog, store.dir)?.catalog.yunqiao.providerId === provider.id)
+    throw new Error('Codex 当前的模型目录仍引用此供应商。' + changeCodex);
+  if (!staleDirect && bound.some(state => state.mode === 'direct'))
+    throw new Error('Codex 还有此供应商的直连记录，无法确认已切换到其他供应商。' + changeCodex);
+  if (unresolved) throw new Error('无法从 Codex 当前模型确认已解除此供应商的连接。' + changeCodex);
 }
 
 /** Plan store metadata only. Client files, credentials, backup manifests and history remain untouched. */
 export function planProviderDeletion(store: AuroraStore, provider: Provider, agents: Record<string, AgentState>) {
   const states = Object.values(agents), providers = store.listProviders();
   const references = states.filter(state => {
-    if (shared(state) || !active(state)) return false;
+    if (shared(state)) return false;
+    const live = cliReferences(store, state, provider);
+    if (live !== undefined) return live;
+    if (!active(state)) return false;
     if (state.providerId === provider.id) return true;
     if (state.mode === 'direct') return false;
     const owner = providers.find(p => p.id === state.providerId);
     return [state.model, ...Object.values(state.modelMap ?? {})].some(model => model &&
       !owner?.models.some(m => m.id === model) && routedProvider(providers, model)?.id === provider.id);
   });
-  if (references.length) throw new Error(`客户端 ${references.map(agent => agent.id).join('、')} 仍引用此供应商，请先更换或恢复客户端配置，再重试删除。`);
+  if (references.length) {
+    const names = references.map(agent => getAdapter(agent.id)?.name || agent.id);
+    const hint = references.some(a => a.id === 'gemini-cli') ? '请同时检查 Gemini CLI 的 settings.json 与 .env。' : '';
+    const roles = references.some(a => a.id === 'claude-code') ? '请核对 Claude Code 的默认模型和各角色模型。' : '';
+    throw new Error(`客户端 ${names.join('、')} 仍引用此供应商，请先更换或恢复客户端配置，再重试删除。${roles}${hint}`);
+  }
   checkCodex(store, provider, states);
   const instances = listCodexInstanceProfiles(store).instances.filter(profile => profile.providerId === provider.id);
   if (instances.length) throw new Error(`Codex 桌面实例「${instances.map(item => item.name).join('、')}」仍引用此供应商，请编辑实例并改用其他供应商。`);

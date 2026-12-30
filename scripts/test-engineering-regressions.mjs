@@ -188,7 +188,7 @@ try {
     const desktop = store.saveAgent({ id: 'chatgpt-desktop', connected: true, providerId: active.id, mode: 'direct', model: 'previous' });
     store.saveProvider({ id: active.id, models: [] });
     store.saveAgent({ id: 'claude-code', connected: true, providerId: active.id, mode: 'gateway', modelMap: { opus: old.id + '/gpt' } });
-    assert.throws(() => store.deleteProvider(old.id), /claude-code/);
+    assert.throws(() => store.deleteProvider(old.id), /Claude Code/);
     const claude = store.saveAgent({ id: 'claude-code', modelMap: { opus: 'openai/gpt' } });
     store.deleteProvider(old.id);
     assert.equal(fs.readFileSync(file, 'utf8'), text);
@@ -200,6 +200,30 @@ try {
     fs.writeFileSync(file, 'model_provider="yunqiao"\nmodel="model-a"\n');
     store.deleteProvider(old.id);
     assert.equal(new Router(store).resolveModel('model-a').candidates[0].provider.id, active.id);
+  });
+  await check('Only the verified Codex direct destination stays protected after changing a direct supplier', () => {
+    const { store, active, old, file } = staleCodex();
+    store.saveProvider({ id: active.id, format: 'openai-responses' });
+    store.saveAgents(codexIds.map(id => ({ id, mode: 'direct', model: 'model-a' })));
+    const config = 'model_provider="yunqiao"\nmodel="model-a"\n[model_providers.yunqiao]\nname="云桥 AI"\n'
+      + 'base_url="http://127.0.0.1:4444/v1"\nexperimental_bearer_token="fixture-key-0"\n';
+    fs.writeFileSync(file, config.replace('4444', '4445'));
+    assert.throws(() => store.deleteProvider(old.id), /直连记录/);
+    fs.writeFileSync(file, config);
+    assert.throws(() => store.deleteProvider(active.id), /直连配置/);
+    store.deleteProvider(old.id);
+    const disk = new AuroraStore(store.dir);
+    assert.throws(() => disk.deleteProvider(active.id), /直连配置/);
+    assert.equal(fs.readFileSync(file, 'utf8'), config);
+    fs.writeFileSync(file, config.replace('model_provider="yunqiao"', 'model_provider="openai"'));
+    disk.deleteProvider(active.id);
+  });
+  await check('A different transport with its own slash-containing model does not keep a stale Codex binding', () => {
+    const { store, old, file } = staleCodex();
+    const config = `model_provider="custom"\nmodel="${old.id}/personal"\n[model_providers.custom]\nbase_url="https://fixture.invalid/v1"\n`;
+    fs.writeFileSync(file, config);
+    store.deleteProvider(old.id);
+    assert.equal(fs.readFileSync(file, 'utf8'), config);
   });
   await check('Live Codex profile, current history aliases, direct bindings and invalid TOML stay protected with one shared remedy', () => {
     const { store, active, old, file } = staleCodex();

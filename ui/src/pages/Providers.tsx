@@ -52,7 +52,7 @@ export default function Providers({ state, reload, go }: PageProps) {
   const [testResult, setTestResult] = useState<Record<string, any>>({});
   const [modelSyncErrors, setModelSyncErrors] = useState<Record<string, string>>({});
   const [operationError, setOperationError] = useState('');
-  const [deleteTarget, setDeleteTarget] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<Pick<Provider, 'id' | 'name'>>();
   const [switchClient, setSwitchClient] = useState('');
   const [mutating, setMutating] = useState<string | null>(null);
   const mutation = useRef(false);
@@ -178,7 +178,7 @@ export default function Providers({ state, reload, go }: PageProps) {
 
   async function mutate(id: string, task: () => Promise<void>) {
     if (mutation.current) return;
-    mutation.current = true; setMutating(id); setOperationError(''); setDeleteTarget('');
+    mutation.current = true; setMutating(id); setOperationError(''); setDeleteTarget(undefined);
     try { await task(); } catch (e: any) { setOperationError(e.message || '操作未完成，请重试'); }
     finally { mutation.current = false; setMutating(null); }
   }
@@ -199,16 +199,11 @@ export default function Providers({ state, reload, go }: PageProps) {
 
   return (
     <>
-      {operationError && <div className="notice warning"><div className="grow"><div role="alert">{operationError}</div>
-        {deleteTarget && <div className="row wrap" style={{ marginTop: 8 }}>
-          {Object.values(state.agents ?? {}).filter(a => a.providerId === deleteTarget && (a.connected || a.pendingReapply) && officialKind(a.id)
-            && !(a.id === 'codex-cli' && state.agents?.['chatgpt-desktop']?.providerId === deleteTarget))
-            .map(a => <Btn key={a.id} size="sm" onClick={() => setSwitchClient(a.id)}>{state.agentCatalog?.find(c => c.id === a.id)?.name || a.id} · 切回官方账号</Btn>)}
-          <Btn size="sm" onClick={() => go('agents')}>更换客户端配置</Btn>
-        </div>}
-      </div></div>}
+      {operationError && (deleteTarget
+        ? <ProviderDeleteError target={deleteTarget} message={operationError} state={state} go={go} onSwitch={setSwitchClient} />
+        : <div className="notice warning" role="alert">{operationError}</div>)}
       {switchClient && <OfficialAccountDialog state={state} reload={reload} kind={officialKind(switchClient)!} agentId={switchClient}
-        onClose={() => { setSwitchClient(''); setOperationError(''); setDeleteTarget(''); }} />}
+        onClose={() => { setSwitchClient(''); setOperationError(''); setDeleteTarget(undefined); }} />}
       <div className="page-head provider-page-head">
         <div>
           <h1>我的供应商</h1>
@@ -370,7 +365,7 @@ export default function Providers({ state, reload, go }: PageProps) {
                         const result = await call('provider.delete', { id: p.id });
                         if (result?.ok === false) throw new Error(result.message || '删除失败');
                         toast.push(result?.message || '已删除供应商', 'ok');
-                      } catch (error) { setDeleteTarget(p.id); throw error; }
+                      } catch (error) { setDeleteTarget({ id: p.id, name: p.name }); throw error; }
                       await reload();
                     });
                   }}
@@ -478,6 +473,41 @@ export default function Providers({ state, reload, go }: PageProps) {
       )}
     </>
   );
+}
+
+// The two desktop IDs and CLI share one configuration. The legacy desktop
+// ID is not a valid selection in OfficialAccountDialog.
+const codexAliases = ['chatgpt-desktop', 'codex-cli', 'codex-desktop'];
+const codexId = '\\b(?:' + codexAliases.join('|') + ')\\b';
+const codexIdList = new RegExp(codexId + '(?:[、,，\\s]+' + codexId + ')*', 'g');
+
+function ProviderDeleteError({ target, message, state, go, onSwitch }: Pick<PageProps, 'state' | 'go'> & {
+  target: Pick<Provider, 'id' | 'name'>; message: string; onSwitch: (id: string) => void;
+}) {
+  const notice = useRef<HTMLDivElement>(null);
+  useEffect(() => { notice.current?.scrollIntoView({ block: 'nearest' }); }, [target]);
+  const clients = new Set(Object.values(state.agents ?? {})
+    .filter(a => a.providerId === target.id && (a.connected || a.pendingReapply)).map(a => a.id));
+  const codex = codexAliases.find(id => clients.has(id));
+  for (const id of codexAliases) clients.delete(id);
+  if (codex) clients.add(codex === 'codex-desktop' ? 'chatgpt-desktop' : codex);
+
+  return <div ref={notice} className="notice warning">
+    <div className="grow" style={{ overflowWrap: 'anywhere' }}>
+      <strong id="provider-delete-title">无法删除供应商「{target.name}」</strong>
+      <div role="alert" aria-labelledby="provider-delete-title">{message.replace(codexIdList, 'ChatGPT / Codex')}</div>
+      <div className="row wrap" style={{ marginTop: 8 }}>
+        {message.includes('Codex 桌面实例') ? <Btn size="sm" onClick={() => go('codex')}>前往桌面工作台 · Codex 多开</Btn>
+          : message.includes('跨模型压缩') ? <Btn size="sm" onClick={() => go('sessions')}>前往历史会话 · 自动压缩</Btn>
+          : <>
+            {[...clients].filter(officialKind).map(id => <Btn key={id} size="sm" onClick={() => onSwitch(id)}>
+              {officialKind(id) === 'chatgpt' ? 'ChatGPT / Codex' : state.agentCatalog?.find(c => c.id === id)?.name || id} · 切回官方账号
+            </Btn>)}
+            <Btn size="sm" onClick={() => go('agents')}>更换客户端配置</Btn>
+          </>}
+      </div>
+    </div>
+  </div>;
 }
 
 function ProviderCardDetails({ compact, name, children }: { compact: boolean; name: string; children: React.ReactNode }) {

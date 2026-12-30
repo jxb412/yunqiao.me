@@ -98,6 +98,64 @@ try {
       assert.equal(read(f.files[0]), text);
     }
   });
+  for (const id of ['claude-code', 'gemini-cli']) {
+    check(id + ' verifies the on-disk relay before deleting an old supplier, including all role and file overrides', () => {
+      const f = fixture(id), [settings, env] = f.files;
+      const backup = f.connect();
+      const newProvider = f.store.saveProvider({ name: 'Other', format: f.provider.format, enabled: true,
+        baseUrl: 'https://other.invalid/v1', models: f.provider.models, apiKeys: f.provider.apiKeys });
+      const oldRoute = f.provider.id + '/claude-sonnet-4-6', newRoute = newProvider.id + '/claude-sonnet-4-6';
+      const blocked = key => assert.throws(() => f.store.deleteProvider(key), e => {
+        clean(e.message); return /Claude Code|Gemini CLI/.test(e.message);
+      });
+      if (id === 'claude-code') {
+        const data = json(settings);
+        for (const field of ['ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL']) {
+          data.env[field] = newRoute;
+        }
+        assert.equal(data.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, oldRoute);
+        write(settings, JSON.stringify(data));
+      } else {
+        write(settings, '// personal settings\n' + read(settings).replace(oldRoute, newRoute));
+        assert.equal(parseEnv(read(env)).GEMINI_MODEL, oldRoute);
+      }
+      blocked(newProvider.id); blocked(f.provider.id);
+      const last = id === 'claude-code' ? settings : env;
+      write(last, read(last).replaceAll(oldRoute, newRoute));
+      const before = f.files.map(read);
+      blocked(newProvider.id);
+      f.store.deleteProvider(f.provider.id);
+      const disk = new AuroraStore(f.store.dir);
+      assert.equal(disk.getProvider(f.provider.id), undefined);
+      assert(!disk.listAgents()[id].connected);
+      assert.equal(disk.listAgents()[id].backupPath, backup);
+      assert.throws(() => disk.deleteProvider(newProvider.id), /Claude Code|Gemini CLI/);
+      assert.deepEqual(f.files.map(read), before);
+    });
+    check(id + ' does not discard the original binding based on unreadable, moved, foreign or pending configuration', () => {
+      const f = fixture(id), [settings, env] = f.files;
+      f.connect();
+      const previous = read(settings);
+      const protect = () => assert.throws(() => f.store.deleteProvider(f.provider.id), e => {
+        clean(e.message); return /请/.test(e.message);
+      });
+      write(settings, '{fixture-private');
+      protect();
+      const tokenFile = id === 'claude-code' ? settings : env;
+      write(settings, previous);
+      write(tokenFile, read(tokenFile).replace('fixture-gateway-token', 'fixture-private'));
+      protect();
+      write(settings, id === 'claude-code' ? '{"theme":"dark"}' : '{"security":{"auth":{"selectedType":"oauth-personal"}}}');
+      if (id === 'gemini-cli') write(env, 'CUSTOM=keep\n');
+      f.store.saveAgent({ id, configPath: path.join(f.home, 'unrelated.json') });
+      protect();
+      f.store.saveAgent({ id, configPath: settings, connected: false, pendingReapply: true });
+      protect();
+      f.store.saveAgent({ id, connected: true, pendingReapply: false });
+      f.store.deleteProvider(f.provider.id);
+      assert(!f.store.getProvider(f.provider.id));
+    });
+  }
   check('Stale connections are cleared without offering a shortcut to an unverified relay', () => {
     const f = fixture('codex-cli');
     f.connect();
