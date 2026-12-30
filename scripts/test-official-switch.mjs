@@ -99,6 +99,35 @@ try {
     }
   });
   for (const id of ['claude-code', 'gemini-cli']) {
+    for (const field of ['id', 'name', 'presetId']) {
+      check(id + ' protects mixed gateway routes by ' + field + ' and clears them on account switch', () => {
+        const f = fixture(id), [settings, env] = f.files;
+        f.connect();
+        const other = f.store.saveProvider({ name: 'Other', presetId: 'other-preset', enabled: true,
+          format: f.provider.format, baseUrl: 'https://other.invalid/v1', models: f.provider.models, apiKeys: f.provider.apiKeys });
+        const route = other[field] + '/second';
+        if (id === 'claude-code') {
+          const data = json(settings);
+          data.env.ANTHROPIC_MODEL = route;
+          data.env.ANTHROPIC_DEFAULT_SONNET_MODEL = route;
+          data.env.CLAUDE_CODE_SUBAGENT_MODEL = route;
+          data.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = 'personal/custom';
+          write(settings, JSON.stringify(data));
+        } else {
+          write(settings, '// personal settings\n' + read(settings).replace(f.provider.id + '/claude-sonnet-4-6', route));
+        }
+        for (const key of [f.provider.id, other.id]) assert.throws(() => f.store.deleteProvider(key), /Claude Code|Gemini CLI/);
+        apply(f);
+        if (id === 'claude-code') {
+          assert.deepEqual(json(settings).env, { ANTHROPIC_DEFAULT_HAIKU_MODEL: 'personal/custom' });
+        } else {
+          assert.equal(jsonc(read(settings)).security.auth.selectedType, 'oauth-personal');
+          assert.equal(jsonc(read(settings)).model?.name, undefined);
+          assert(read(settings).includes('// personal settings'));
+          assert(!parseEnv(read(env)).GEMINI_MODEL);
+        }
+      });
+    }
     check(id + ' verifies the on-disk relay before deleting an old supplier, including all role and file overrides', () => {
       const f = fixture(id), [settings, env] = f.files;
       const backup = f.connect();

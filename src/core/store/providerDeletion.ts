@@ -4,6 +4,7 @@ import { getAdapter } from '../agents/adapters.js';
 import { jsonObject, snapshotConfigText } from '../agents/configFiles.js';
 import { readGeminiSettings } from '../agents/geminiSettings.js';
 import { nativeDirectParameters } from '../agents/directConnection.js';
+import { relayModelProvider } from '../agents/relayModel.js';
 import { readManagedGatewayModelCatalog } from '../agents/catalogStorage.js';
 import { sameConfigPath } from '../clientPaths.js';
 import { CODEX_STATE_IDS, codexConfigPath } from '../codex.js';
@@ -76,8 +77,8 @@ function cliReferences(store: AuroraStore, state: AgentState, provider: Provider
     if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
       || url.username || url.password || url.search || url.hash || url.pathname !== '/') return;
     const providers = store.listProviders();
-    const targets = models.map(model => typeof model === 'string'
-      ? providers.find(p => model.startsWith(p.id + '/') && model.length > p.id.length + 1) : undefined);
+    const targets = models.map(model => relayModelProvider(providers, model) ?? (typeof model === 'string'
+      ? providers.find(p => model.startsWith(p.id + '/') && model.length > p.id.length + 1) : undefined));
     if (targets.some(target => target?.id === provider.id)) return true;
     // Unrecognized names, stale imports and partial switches cannot prove detachment.
     if (targets.length && targets.every(target => target?.enabled)) return detached;

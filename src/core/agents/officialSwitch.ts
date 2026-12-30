@@ -12,6 +12,7 @@ import { sameConfigPath } from '../clientPaths.js';
 import { detectReset, getAdapter } from './adapters.js';
 import { applyPlan, digest, managedPlanSnapshot, matchesInstalledFile, jsonObject, patchToml, plannedJson, snapshotConfigText, PartialConfigApplyError, type PlannedFile } from './configFiles.js';
 import { nativeDirectParameters } from './directConnection.js';
+import { relayModelProvider } from './relayModel.js';
 import { detachManagedHistoryProviders } from './historyProviders.js';
 import { isGatewayCatalogPath } from './catalogStorage.js';
 
@@ -155,10 +156,13 @@ function claudeCode(file: File, ctx: Context): PlannedFile[] {
   if (hasEndpoint && !managedEndpoint(ctx, 'anthropic', env.ANTHROPIC_BASE_URL, env.ANTHROPIC_AUTH_TOKEN,
     env.ANTHROPIC_MODEL, matchedRole)) unsupported('Claude Code 接口');
   const gateway = localEndpoint(env.ANTHROPIC_BASE_URL, '') && env.ANTHROPIC_AUTH_TOKEN === ctx.store.settings.read().gatewayToken;
-  const prefix = gateway && (state?.providerId || (typeof env.ANTHROPIC_MODEL === 'string' && env.ANTHROPIC_MODEL.split('/')[0]));
+  const prefix = gateway && state?.providerId;
+  const routed = (value: unknown) => gateway && typeof value === 'string'
+    && ((prefix && value.startsWith(prefix + '/')) || !!relayModelProvider(ctx.store.listProviders(), value));
   for (const { key, matches } of models) {
-    if (matches || ctx.unchanged || (prefix && typeof env[key] === 'string' && env[key].startsWith(prefix + '/'))) delete env[key];
+    if (matches || ctx.unchanged || routed(env[key])) delete env[key];
   }
+  if (routed(env.CLAUDE_CODE_SUBAGENT_MODEL)) delete env.CLAUDE_CODE_SUBAGENT_MODEL;
   delete env.ANTHROPIC_BASE_URL;
   delete env.ANTHROPIC_AUTH_TOKEN;
   if (!Object.keys(env).length) delete settings.env;
@@ -199,6 +203,8 @@ function gemini([settings, envFile]: File[], ctx: Context): PlannedFile[] {
   if (!env.GOOGLE_GEMINI_BASE_URL && !env.GEMINI_API_KEY && auth !== 'gemini-api-key') return [];
   if (!managedEndpoint(ctx, 'gemini', env.GOOGLE_GEMINI_BASE_URL, env.GEMINI_API_KEY, env.GEMINI_MODEL)
     || (auth && auth !== 'gemini-api-key' && auth !== 'oauth-personal')) unsupported('Gemini CLI 认证');
+  const gateway = localEndpoint(env.GOOGLE_GEMINI_BASE_URL, '') && !!env.GEMINI_API_KEY
+    && env.GEMINI_API_KEY === ctx.store.settings.read().gatewayToken;
   // Keep comments and unrelated variables, even in a multiline .env. Reparse to ensure no other values changed.
   const keys = ['GOOGLE_GEMINI_BASE_URL', 'GOOGLE_GENAI_API_VERSION', 'GEMINI_API_KEY', 'GEMINI_MODEL'];
   const assignments = new RegExp('^[ \\t]*(?:export[ \\t]+)?(?:' + keys.join('|') + ')[ \\t]*(?:=|:[ \\t]+)[^\\r\\n]*(?:\\r?\\n|$)', 'gm');
@@ -209,10 +215,12 @@ function gemini([settings, envFile]: File[], ctx: Context): PlannedFile[] {
   if (settings.existed) {
     let next = settings.before;
     if (auth === 'gemini-api-key') next = updateJsonc(next, ['security', 'auth', 'selectedType'], 'oauth-personal');
-    if (model && current.model?.name === model) next = updateJsonc(next, ['model', 'name']);
+    const selected = current.model?.name;
+    const clearModel = (model && selected === model) || (gateway && !!relayModelProvider(ctx.store.listProviders(), selected));
+    if (clearModel) next = updateJsonc(next, ['model', 'name']);
     const result = jsonc(next);
     if (result.security?.auth?.selectedType === 'gemini-api-key') unsupported('Gemini CLI 重复认证设置');
-    if (model && result.model?.name === model) unsupported('Gemini CLI 重复模型设置');
+    if (clearModel && result.model?.name !== undefined) unsupported('Gemini CLI 重复模型设置');
     if (next !== settings.before) changes.push({ ...settings, after: next });
   }
   return [...changes, { ...envFile, after }];
