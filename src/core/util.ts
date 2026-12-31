@@ -97,21 +97,23 @@ export function safeJsonParse<T = any>(s: string, fallback: T): T {
 /** 增量 SSE 解析器：处理跨 chunk 截断 */
 export class SseParser {
   private buf = '';
-  push(chunk: string): Array<{ event?: string; data: string }> {
+  constructor(private preserveFields = false) {}
+  push(chunk: string): Array<{ event?: string; data: string; fields?: string }> {
     this.buf += chunk;
-    const out: Array<{ event?: string; data: string }> = [];
-    let idx: number;
-    while ((idx = this.buf.search(/\r?\n\r?\n/)) !== -1) {
-      const raw = this.buf.slice(0, idx);
-      this.buf = this.buf.slice(idx + (this.buf[idx] === '\r' ? 4 : 2));
+    const out: Array<{ event?: string; data: string; fields?: string }> = [];
+    let separator: RegExpExecArray | null;
+    while ((separator = /\r?\n\r?\n/.exec(this.buf))) {
+      const raw = this.buf.slice(0, separator.index);
+      this.buf = this.buf.slice(separator.index + separator[0].length);
       let event: string | undefined;
+      let fields = '';
       const dataLines: string[] = [];
       for (const line of raw.split(/\r?\n/)) {
+        if (this.preserveFields && line && !line.startsWith('data:')) fields += line + '\n';
         if (line.startsWith('event:')) event = line.slice(6).trim();
         else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
       }
-      if (dataLines.length) out.push({ event, data: dataLines.join('\n') });
-      else if (event) out.push({ event, data: '' });
+      if (dataLines.length || event || fields) out.push({ event, data: dataLines.join('\n'), ...(fields && { fields }) });
     }
     return out;
   }

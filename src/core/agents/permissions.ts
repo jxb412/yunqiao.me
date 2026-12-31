@@ -36,7 +36,9 @@ function prepare(deps: ActionDeps, agentId: string) {
   const originalText = snapshot.files.find(file => path.resolve(file.path) === path.resolve(paths[0]))?.original;
   if (!target || originalText === undefined) throw new PermissionError('备份没有当前客户端的受管权限配置');
   const current = shared ? parseToml(target.before.replace(/^\uFEFF/, '')) as any : object(target.before);
-  const original = originalText === null ? {} : shared ? parseToml(originalText.replace(/^\uFEFF/, '')) as any : object(originalText);
+  let original;
+  try { original = originalText === null ? {} : shared ? parseToml(originalText.replace(/^\uFEFF/, '')) as any : object(originalText); }
+  catch { throw new PermissionError('无法解析备份中的原始权限，未修改当前权限。请在客户端手动设置执行权限，或核对备份后恢复整个配置文件。'); }
   let scope: PermissionScope | null | undefined = target.permissionScope;
   if (!scope) {
     // Older manifests have no field ownership record. Only an explicit saved

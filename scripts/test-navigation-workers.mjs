@@ -148,6 +148,84 @@ try {
       assert.equal((await api.scanSessionsAsync()).length, 262);
     } finally { clearInterval(timer); }
   });
+  await check('Claude tool results survive missing output, preserve long text and never become extra user prompts', async () => {
+    const isolated = path.join(root, 'tool-clients');
+    const file = path.join(isolated, '.claude', 'projects', 'fixture', 'tools.jsonl');
+    const user = content => ({ type: 'user', message: { role: 'user', content } });
+    const result = { type: 'tool_result', tool_use_id: 'fixture' };
+    const long = '测'.repeat(2200) + 'TOOL_END';
+    const before = [user('Original prompt'), user([result]), user([{ ...result, content: [{ type: 'text', text: long }] }]),
+      user([{ ...result, content: 'Short result' }, { type: 'text', text: 'Continue' }]),
+      { type: 'assistant', message: { role: 'assistant', content: 'Final answer' } }].map(JSON.stringify).join('\n');
+    write(file, before);
+    process.env.AURORA_CLIENT_HOME = isolated;
+    try {
+      const [summary] = await api.runAction(deps, 'sessions.scan', {});
+      assert.equal(summary?.messageCount, 5); assert.equal(summary.title, 'Original prompt');
+      const messages = await api.runAction(deps, 'sessions.read', { path: file });
+      assert.deepEqual(messages.map(m => m.role), ['user', 'tool', 'tool', 'user', 'assistant']);
+      assert.match(messages[1].text, /工具结果/); assert(messages[2].text.includes(long));
+      const { markdown } = await api.runAction(deps, 'sessions.export', { summary });
+      assert.equal(markdown.match(/^## 工具$/gm)?.length, 2);
+      assert(markdown.includes(long) && markdown.includes('Continue') && markdown.includes('Final answer'));
+      assert(!markdown.includes('导出范围')); assert.equal(fs.readFileSync(file, 'utf8'), before);
+    } finally { process.env.AURORA_CLIENT_HOME = home; }
+  });
+  await check('Codex pairs only adjacent user mirrors and preserves separate turns and repeated prompts', async () => {
+    const isolated = path.join(root, 'mirror-clients');
+    const file = path.join(isolated, '.codex', 'sessions', 'mirrors.jsonl');
+    const event = (message, turn_id) => ({ type: 'event_msg', payload: { type: 'user_message', message, turn_id } });
+    const item = (text, turn_id) => ({ type: 'response_item', payload: { type: 'message', role: 'user', turn_id, content: [{ type: 'input_text', text }] } });
+    const before = [{ type: 'session_meta', payload: { id: 'fixture-mirror' } },
+      item('Repeat'), event('Repeat'), item('Repeat'), event('Repeat'),
+      { type: 'response_item', payload: { type: 'message', role: 'assistant', content: 'Answer' } },
+      event('Reverse'), item('Reverse'), item('Again'), item('Again'), event('Different turn', 'a'), item('Different turn', 'b'),
+      event('Intervening'), { type: 'turn_context' }, item('Intervening'),
+      { ...event('Later'), timestamp: '2026-12-31T10:00:00Z' }, { ...item('Later'), timestamp: '2026-12-31T10:05:00Z' }]
+      .map(JSON.stringify).join('\n');
+    write(file, before);
+    process.env.AURORA_CLIENT_HOME = isolated;
+    try {
+      const [summary] = await api.runAction(deps, 'sessions.scan', {});
+      const messages = await api.runAction(deps, 'sessions.read', { path: file });
+      assert.deepEqual(messages.map(m => m.text), ['Repeat', 'Repeat', 'Answer', 'Reverse', 'Again', 'Again',
+        'Different turn', 'Different turn', 'Intervening', 'Intervening', 'Later', 'Later']);
+      assert.equal(summary.messageCount, messages.length);
+      const { markdown } = await api.runAction(deps, 'sessions.export', { summary });
+      assert.equal(markdown.match(/^## /gm)?.length, messages.length);
+      assert.equal(fs.readFileSync(file, 'utf8'), before);
+    } finally { process.env.AURORA_CLIENT_HOME = home; }
+  });
+  await check('Path and summary exports exceed preview length and disclose actual message and byte cutoffs', async () => {
+    const isolated = path.join(root, 'export-clients');
+    const file = path.join(isolated, '.codex', 'sessions', 'long.jsonl');
+    const record = text => JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', content: text } });
+    const rows = Array.from({ length: 2001 }, (_, i) => record('Reply-' + (i + 1)));
+    process.env.AURORA_CLIENT_HOME = isolated;
+    try {
+      write(file, rows.slice(0, 401).join('\n'));
+      const [summary] = await api.runAction(deps, 'sessions.scan', {});
+      const preview = await api.runAction(deps, 'sessions.read', { path: file });
+      assert.equal(preview.length, 400); assert.equal(preview.at(-1).previewLimit, 'messages');
+      write(file, rows.slice(0, 400).join('\n'));
+      assert.equal((await api.runAction(deps, 'sessions.read', { path: file })).at(-1).previewLimit, undefined);
+      for (const [contents, last, truncated] of [[rows.slice(0, 401).join('\n'), 'Reply-401', false],
+        [rows.slice(0, 2000).join('\n'), 'Reply-2000', false], [rows.join('\n'), 'Reply-2000', true],
+        [record('FIRST') + '\n' + record('X'.repeat(4 * 1024 * 1024)), 'FIRST', true]]) {
+        write(file, contents);
+        if (last === 'FIRST') assert.equal((await api.runAction(deps, 'sessions.read', { path: file })).at(-1).previewLimit, 'bytes');
+        for (const payload of [{ summary }, { path: file }]) {
+          const { markdown } = await api.runAction(deps, 'sessions.export', payload);
+          assert(markdown.includes(last)); assert(!markdown.includes('Reply-2001'));
+          assert.equal(markdown.includes('导出范围'), truncated);
+        }
+        assert.equal(fs.readFileSync(file, 'utf8'), contents);
+      }
+      write(file, record('X'.repeat(4 * 1024 * 1024)));
+      assert.deepEqual(await api.runAction(deps, 'sessions.read', { path: file }), []);
+      assert.match((await api.runAction(deps, 'sessions.export', { summary })).markdown, /文件读取上限，仅导出前 0 条/);
+    } finally { process.env.AURORA_CLIENT_HOME = home; }
+  });
   await check('Codex usage runs in a desktop-only worker with trusted roots and bounded date ranges', async () => {
     const tempHome = path.join(root, 'usage-clients'), untrusted = path.join(root, 'untrusted-store');
     const instance = dir => path.join(dir, 'codex-instances', 'f357e60d-6c9f-43d4-8e15-943699278341', 'codex', 'archived_sessions', 'instance.jsonl');

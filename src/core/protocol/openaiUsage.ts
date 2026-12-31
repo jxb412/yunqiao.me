@@ -43,9 +43,9 @@ export class OpenAIUsageStream {
   }
 }
 
-/** OpenAI includes reasoning in output. Check the subset only after split snapshots have been merged. */
+/** The Gemini decoder already normalized its separately reported thoughts into output. */
 export function openAIReasoningTokens(usage: Partial<Usage>, source: ProtocolName | undefined): number | undefined {
-  if (source === 'gemini' || source === 'anthropic') return;
+  if (source === 'anthropic') return;
   const count = usage.reasoningTokens;
   return count !== undefined && count <= (usage.outputTokens ?? 0) ? count : undefined;
 }

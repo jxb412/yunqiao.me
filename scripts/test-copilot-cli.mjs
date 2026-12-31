@@ -129,6 +129,59 @@ try {
   assert(adapter.disconnect(connected.backup).ok);
   assert.equal(fileText(settings), commented); assert.equal(fileText(registry), registryText);
 
+  for (const baseline of ['{}', registryText]) {
+    fs.writeFileSync(registry, baseline); fs.writeFileSync(settings, settingsText);
+    const initial = adapter.connect(context); assert(initial.ok, initial.message);
+    const installedText = fileText(registry), managed = JSON.parse(installedText);
+    const expectedName = baseline === '{}' ? 'yunqiao' : 'yunqiao-2';
+    let previousBackup = initial.backup;
+    for (const edit of ['{"theme":"light"}', '{', '{"model":"user/default","theme":"blue"}']) {
+      fs.writeFileSync(settings, edit);
+      assert(!adapter.preview({ ...context, previousBackup }).ok);
+      const recover = { ...next, previousBackup: undefined, previousRegistryBackup: previousBackup, rebuildConfig: edit === '{' };
+      const review = adapter.preview(recover); assert(review.ok, review.message);
+      for (const secret of [token, 'other-direct-key', 'other-key']) assert(!JSON.stringify(review).includes(secret));
+      const result = adapter.connect({ ...recover, expectedRevision: review.revision }); assert(result.ok, result.message);
+      const saved = JSON.parse(fileText(registry));
+      assert.deepEqual(saved.providers.slice(0, -1), managed.providers.slice(0, -1));
+      assert.deepEqual(saved.models.slice(0, -1), managed.models.slice(0, -1));
+      assert.equal(saved.providers.at(-1).name, expectedName); assert.equal(saved.providers.at(-1).apiKey, 'other-direct-key');
+      assert.equal(saved.models.at(-1).provider, expectedName); assert.equal(saved.models.at(-1).wireModel, 'next');
+      assert(!fileText(registry).includes(token)); assert.equal(JSON.parse(fileText(settings)).model, expectedName + '/selected');
+      assert(adapter.matchesConfiguration({ ...next, previousBackup: result.backup }));
+      const switched = adapter.connect({ ...context, previousBackup: result.backup }); assert(switched.ok, switched.message);
+      assert.equal(fileText(registry), installedText); assert(adapter.matchesConfiguration({ ...context, previousBackup: switched.backup }));
+      previousBackup = switched.backup;
+    }
+    assert(adapter.disconnect(previousBackup).ok);
+    assert.equal(fileText(registry), installedText); assert.equal(fileText(settings), '{"model":"user/default","theme":"blue"}');
+  }
+  console.log('PASS Copilot reuses the verified provider across repeated settings edits, confirmed rebuilds, fresh backups and model switches.');
+
+  fs.writeFileSync(registry, registryText); fs.writeFileSync(settings, settingsText);
+  const prior = adapter.connect(context); assert(prior.ok, prior.message);
+  const customized = JSON.parse(fileText(registry));
+  const unverified = adapter.preview({ ...context, previousRegistryBackup: path.join(path.dirname(prior.backup), 'missing.json') });
+  assert(unverified.ok, unverified.message);
+  assert.equal(JSON.parse(unverified.files[0].after).providers.at(-1).name, 'yunqiao-3');
+  assert.deepEqual(JSON.parse(fileText(registry)), customized);
+  // Keep the same name and shape as the installed pair. The external edit alone
+  // invalidates proof of ownership, even when settings still selects this model.
+  customized.providers.at(-1).apiKey = 'customized-user-key';
+  const customizedText = JSON.stringify(customized);
+  fs.writeFileSync(registry, customizedText);
+  const rebase = { ...context, previousRegistryBackup: prior.backup };
+  const check = adapter.preview(rebase); assert(check.ok, check.message);
+  assert(!JSON.stringify(check).includes('customized-user-key'));
+  const fresh = adapter.connect({ ...rebase, expectedRevision: check.revision }); assert(fresh.ok, fresh.message);
+  const reswitched = adapter.connect({ ...next, previousBackup: fresh.backup }); assert(reswitched.ok, reswitched.message);
+  const kept = JSON.parse(fileText(registry));
+  assert.deepEqual(kept.providers.slice(0, -1), customized.providers); assert.deepEqual(kept.models.slice(0, -1), customized.models);
+  assert.equal(kept.providers.at(-1).name, 'yunqiao-3'); assert.equal(kept.models.at(-1).provider, 'yunqiao-3');
+  assert(adapter.disconnect(reswitched.backup).ok); assert.equal(fileText(registry), customizedText);
+  fs.writeFileSync(registry, registryText);
+  console.log('PASS Copilot leaves externally customized same-name entries untouched and restores the reviewed registry exactly.');
+
   for (const existing of ['{\r\n  /* keep */\r\n  "theme": "dark",\r\n}', '{"model":"earlier","model":"effective" /* keep */}']) {
     fs.writeFileSync(settings, existing);
     const result = adapter.connect(context); assert(result.ok, result.message);

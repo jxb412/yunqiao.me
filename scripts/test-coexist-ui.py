@@ -300,6 +300,32 @@ def main():
             restore()
             assert config_file.read_bytes() == before_manual and auth_file.read_bytes() == original_auth
             checks.append('An empty supplier accepts a manually typed model ID, persists it before preview, applies and restores successfully')
+
+            damaged = b'\xef\xbb\xbf# fixture-unreadable-private\r\nbad = [\r\n'
+            config_file.write_bytes(damaged)
+            dialog = open_wizard()
+            dialog.locator('.provider-choice').filter(has=page.get_by_text('手填模型服务', exact=True)).click()
+            checkbox = dialog.get_by_label('保留官方账号并与第三方模型共存', exact=True)
+            if checkbox.is_checked():
+                checkbox.uncheck()
+            dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+            dialog.get_by_role('button', name='预览配置 →', exact=True).click()
+            dialog.get_by_role('button', name='预览全新配置', exact=True).click()
+            expect(dialog.get_by_text('仅重建以下无法合并的文件', exact=True)).to_be_visible()
+            assert config_file.read_bytes() == damaged
+            for secret in ['fixture-unreadable-private', 'fixture-local-gateway-token', 'fixture-manual-api-key']:
+                assert secret not in dialog.inner_text()
+            dialog.get_by_role('button', name='备份并全新写入', exact=True).click()
+            expect(dialog.get_by_role('heading', name='配置已保存，重启客户端后生效', exact=True)).to_be_visible()
+            dialog.get_by_text('查看配置备份清单位置', exact=True).click()
+            backup = Path(state()['agents']['codex-cli']['backupPath'])
+            assert backup.parent == config_file.parent / '.aurora-backups'
+            assert Path(json.loads(backup.read_text(encoding='utf-8'))['files'][0]['backup']).read_bytes() == damaged
+            assert tomllib.loads(config_file.read_text(encoding='utf-8'))['model'] == empty['id'] + '/manual-model-valid'
+            dialog.get_by_role('button', name='完成', exact=True).click()
+            restore()
+            assert config_file.read_bytes() == damaged and auth_file.read_bytes() == original_auth
+            checks.append('Damaged TOML is hidden during a separate rebuild preview, backed up byte-for-byte and recoverable through the UI')
             assert not errors, errors
             checks.append('No renderer exceptions, real client profile writes or OAuth mutations')
             report = {'version': version, 'passed': True, 'count': len(checks), 'checkedAt': datetime.now(timezone.utc).isoformat(), 'checks': checks,

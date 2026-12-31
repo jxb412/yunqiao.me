@@ -236,7 +236,7 @@ export interface StreamCodecPair {
   isDone(data: string): boolean;
 }
 
-export function createDecoder(format: ProtocolName): StreamCodecPair {
+export function createDecoder(format: ProtocolName, onNativeGeminiFrame?: (frame: any) => void): StreamCodecPair {
   if (format === 'anthropic') {
     const d = new AnthropicStreamDecoder();
     return { decode: (l) => d.push(l.event, l.data), isDone: (data) => data === '[DONE]' };
@@ -246,7 +246,7 @@ export function createDecoder(format: ProtocolName): StreamCodecPair {
     return { decode: (l) => d.push(l.event, l.data), isDone: (data) => data === '[DONE]' };
   }
   if (format === 'gemini') {
-    const d = new GeminiStreamDecoder();
+    const d = new GeminiStreamDecoder(onNativeGeminiFrame);
     return { decode: (l) => d.push(l.event, l.data), isDone: (data) => data === '[DONE]' };
   }
   const d = new OpenAIChatStreamDecoder();

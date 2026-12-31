@@ -501,6 +501,39 @@ try {
       if (originalZone === undefined) delete process.env.TZ; else process.env.TZ = originalZone;
     }
   });
+  await check('Local dates and 7/14/30-day filters agree between usage charts and request logs', async () => {
+    const originalZone = process.env.TZ, originalNow = Date.now;
+    try {
+      process.env.TZ = 'Asia/Shanghai';
+      const today = new Date(2026, 11, 31, 12);
+      Date.now = () => today.getTime();
+      const store = fresh(), deps = { store, dataDir: store.dir };
+      store.readYesterdayUsage = store.readYesterdayUsage.bind(store, today);
+      for (const offset of [1, 10, 20, 30]) {
+        const at = new Date(2026, 11, 31 - offset, 0, 15);
+        const file = new JsonLines(path.join(store.usageDirPath(), dayKey(at) + '.jsonl'));
+        const record = { ts: at.toISOString(), agent: 'fixture', providerId: 'p', providerName: 'P', model: 'm', requestId: dayKey(at),
+          status: 200, inputTokens: 10, outputTokens: 2, cacheRead: 0, cacheWrite: 0, cost: 1, latencyMs: 0, attempts: 1 };
+        file.append(record);
+        file.append({ ...record, ts: '2026-12-30Tinvalid' });
+      }
+      const yesterday = await runAction(deps, 'usage.yesterday');
+      assert.equal(yesterday.summary.byDay[0].day, '2026-12-30');
+      assert.deepEqual(await runAction(deps, 'usage.recent'), yesterday.recent);
+      for (const [days, count] of [[7, 1], [14, 2], [30, 3]]) {
+        const summary = await runAction(deps, 'usage.summary', { days });
+        const recent = await runAction(deps, 'usage.recent', { days });
+        assert.equal(summary.totals.calls, count);
+        assert.deepEqual(summary.byDay.at(-1), yesterday.summary.byDay[0]);
+        const expected = ['2026-12-30', '2026-12-21', '2026-12-11'].slice(0, count);
+        assert.deepEqual(recent.map(row => row.requestId), expected);
+        assert.deepEqual(summary.byDay.map(row => row.day), expected.reverse());
+      }
+    } finally {
+      Date.now = originalNow;
+      if (originalZone === undefined) delete process.env.TZ; else process.env.TZ = originalZone;
+    }
+  });
   await check('Yesterday uses local calendar boundaries and one snapshot for totals, charts and recent requests', async () => {
     const originalZone = process.env.TZ;
     try {

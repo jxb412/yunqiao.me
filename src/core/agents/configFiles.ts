@@ -8,13 +8,14 @@ import { parseTree, getNodeValue, type ParseError } from 'jsonc-parser/lib/esm/m
 import { CLAUDE_DESKTOP_PROFILE } from '../claudeDesktopPaths.js';
 import { sameConfigPath } from '../clientPaths.js';
 import { previewEnv } from './dotenvConfig.js';
+import { ConfigFormatError } from './configMerge.js';
 import { readProjectTrust, mergeProjectTrust } from './codexProjectTrust.js';
 export { patchEnv } from './dotenvConfig.js';
 
 type OwnedJson = 'claude-onboarding-v1';
 export interface PermissionScope { kind: 'codex-execution-v1' | 'claude-execution-v1'; profile?: string }
-export interface PlannedFile { path: string; before: string; after: string; existed: boolean; ownedJson?: OwnedJson; permissionScope?: PermissionScope | null }
-interface BackupEntry { path: string; backup: string | null; installedHash: string; codexRuntimeHash?: string; codexProjectTrustHash?: string; claudePreferencesHash?: string; originalHash?: string; originalAbsent?: true; ownedJson?: OwnedJson; permissionScope?: PermissionScope }
+export interface PlannedFile { path: string; before: string; after: string; existed: boolean; ownedJson?: OwnedJson; permissionScope?: PermissionScope | null; rebuilt?: true }
+interface BackupEntry { path: string; backup: string | null; installedHash: string; codexRuntimeHash?: string; codexProjectTrustHash?: string; claudePreferencesHash?: string; originalHash?: string; originalAbsent?: true; rebuilt?: true; ownedJson?: OwnedJson; permissionScope?: PermissionScope }
 interface BackupManifest { format: 'aurora-client-backup-v1'; agentId: string; files: BackupEntry[] }
 
 export class PartialConfigApplyError extends Error {
@@ -74,7 +75,7 @@ export function jsonObject(file: string, snapshot?: Pick<PlannedFile, 'before' |
     const value = JSON.parse(text.replace(/^\uFEFF/, ''));
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
     return value;
-  } catch { throw new Error(`配置不是有效的 JSON 对象，已停止写入：${file}`); }
+  } catch { throw new ConfigFormatError(`配置不是有效的 JSON 对象，已停止写入：${file}`); }
 }
 export function planned(file: string, after: string): PlannedFile {
   return { ...snapshotConfigText(file), after };
@@ -87,11 +88,12 @@ function configJson(value: unknown): string {
 export function plannedJson(file: string | ConfigSnapshot, value: unknown): PlannedFile {
   return { ...(typeof file === 'string' ? snapshotConfigText(file) : file), after: configJson(value) };
 }
-function configWriteReason(error: unknown): string | undefined {
+export function configWriteReason(error: unknown): string | undefined {
   switch ((error as NodeJS.ErrnoException | null)?.code) {
     case 'EBUSY': return '配置文件正在使用，请关闭正在使用它的程序后重新预览';
     case 'EPERM': case 'EACCES': return '无法替换配置文件，请检查文件占用和目录写入权限后重新预览';
     case 'EROFS': return '配置目录只读，请检查写入权限后重新预览';
+    case 'EISDIR': case 'ENOTDIR': case 'EEXIST': return '配置路径被同名文件或目录占用，请检查路径后重新预览';
     case 'ENOSPC': case 'EDQUOT': return '配置目录的可用空间或配额不足，请释放空间后重新预览';
   }
 }
@@ -242,12 +244,17 @@ function restoredContent(agentId: string, entry: BackupEntry, current: string): 
   if (agentId === 'codex-cli' && path.basename(entry.path) === 'config.toml' && (entry.originalHash || entry.originalAbsent)) {
     const original = readProjectTrust(originalText ?? '', tomlLineScanner), latest = readProjectTrust(current, tomlLineScanner);
     if (original && latest) {
-      const result = mergeProjectTrust(original, latest);
+      // A fresh configuration started without any of the original trust tables.
+      // Their absence does not mean the user deliberately removed them later.
+      const result = mergeProjectTrust(original, latest, entry.rebuilt);
       return originalText === null && !result ? null : result;
     }
   }
   if (entry.claudePreferencesHash) {
-    const original = originalText === null ? {} : JSON.parse(originalText.replace(/^\uFEFF/, ''));
+    let original;
+    try { original = originalText === null ? {} : JSON.parse(originalText.replace(/^\uFEFF/, '')); }
+    catch { return originalText; } // A confirmed rebuild may have backed up malformed JSON.
+    if (!original || typeof original !== 'object' || Array.isArray(original)) return originalText;
     const latest = JSON.parse(current.replace(/^\uFEFF/, ''));
     if (desktopPreferenceKeys.some(key => JSON.stringify(latest[key]) !== JSON.stringify(original[key]))) {
       for (const key of desktopPreferenceKeys) {
@@ -282,6 +289,7 @@ function loadManifest(file: string, agentId: string, allowed: string[]): BackupM
     if (e.codexProjectTrustHash !== undefined && (agentId !== 'codex-cli' || path.basename(e.path) !== 'config.toml' || typeof e.codexProjectTrustHash !== 'string' || !/^[a-f0-9]{64}$/.test(e.codexProjectTrustHash))) throw new Error('Codex 项目信任配置校验记录无效');
     if (e.claudePreferencesHash !== undefined && (!isClaudePreferencesFile(agentId, e.path, allowed) || !/^[a-f0-9]{64}$/.test(e.claudePreferencesHash))) throw new Error('Claude 桌面偏好校验记录无效');
     if (e.originalAbsent !== undefined && (e.originalAbsent !== true || e.backup !== null)) throw new Error('备份中的原始配置不存在记录无效');
+    if (e.rebuilt !== undefined && (e.rebuilt !== true || e.backup === null || e.ownedJson || !e.originalHash)) throw new Error('备份清单中的重建记录无效');
     if (e.backup !== null) checkBackupFile(root, e.backup);
     // Older manifests have only a byte hash. Reconstruct the original adapter
     // write and grant preference merging only when that exact write is proven.
@@ -343,6 +351,19 @@ export function expectedPlanFiles(agentId: string, backup: string | undefined, f
   return expected;
 }
 
+// Preserve the original recovery point when the user explicitly saves the
+// same multi-file plan again after a partial write. Keep only checksums and
+// paths in memory. Never retry a write automatically.
+const partialPlans = new Map<string, { manifest: string; hash: string; revision: string }>();
+const partialKey = (agentId: string, files: PlannedFile[], previousBackup?: string) =>
+  JSON.stringify([agentId, previousBackup, files.map(f => f.path)]);
+function partialRevision(files: PlannedFile[], written: string[] = []) {
+  return digest(JSON.stringify(files.map(file => {
+    const applied = written.includes(file.path);
+    return [file.path, applied || file.existed, digest(applied ? file.after : file.before), digest(file.after), file.ownedJson, file.permissionScope];
+  })));
+}
+
 /** Back up every file before writing any file, and preserve the first connection's originals. */
 export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?: string): string {
   if (!files.length) throw new Error('没有可应用的配置');
@@ -356,7 +377,12 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
       if (after.hasCompletedOnboarding !== true || JSON.stringify(withoutOnboarding(before)) !== JSON.stringify(withoutOnboarding(after))) throw new Error('引导设置计划只能更新 hasCompletedOnboarding 字段');
     }
   }
-  const previous = previousBackup ? loadManifest(previousBackup, agentId, allowed) : undefined;
+  const key = partialKey(agentId, files, previousBackup);
+  const pending = partialPlans.get(key);
+  const resume = pending && pending.revision === partialRevision(files) ? pending : undefined;
+  const priorManifest = resume?.manifest ?? previousBackup;
+  const previous = priorManifest ? loadManifest(priorManifest, agentId, allowed) : undefined;
+  if (resume && digest(readText(resume.manifest)) !== resume.hash) throw new Error('部分写入时的备份清单已变化，请先核对原件再保存');
   const root = backupRoot(allowed);
   const stamp = `${Date.now()}-${randomBytes(4).toString('hex')}`;
   const manifest: BackupManifest = { format: 'aurora-client-backup-v1', agentId, files: [] };
@@ -365,7 +391,7 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
   for (const f of files) {
     if (fs.existsSync(f.path) !== f.existed || readText(f.path) !== f.before) throw new Error('配置刚被其他程序修改，请重新预览');
     const old = previous?.files.find(e => e.path === f.path);
-    if (old && (!f.existed || !installedMatches(agentId, old, f.before))) throw new Error(desktopSealedConflict(agentId, f.path, f.before) ?? `配置在上次接入后有外部修改，请先处理冲突：${f.path}`);
+    if (old && !resume && (!f.existed || !installedMatches(agentId, old, f.before))) throw new Error(desktopSealedConflict(agentId, f.path, f.before) ?? `配置在上次接入后有外部修改，请先处理冲突：${f.path}`);
     if (old?.ownedJson && f.ownedJson !== old.ownedJson) throw new Error('不能丢弃引导设置的受管字段备份');
     let backup = old?.backup;
     let originalHash = old?.originalHash;
@@ -387,27 +413,38 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
     const trust = agentId === 'codex-cli' && path.basename(f.path) === 'config.toml' ? readProjectTrust(f.after, tomlLineScanner) : undefined;
     const trustHash = trust ? codexProjectHash(f.path, trust.withoutTables) : undefined;
     const preferencesHash = isClaudePreferencesFile(agentId, f.path, allowed) ? claudePreferencesHash(f.after) : undefined;
-    manifest.files.push({ path: f.path, backup: backup ?? null, installedHash: digest(f.after), ...(runtimeHash ? { codexRuntimeHash: runtimeHash } : {}), ...(trustHash ? { codexProjectTrustHash: trustHash } : {}), ...(preferencesHash ? { claudePreferencesHash: preferencesHash } : {}), ...(originalHash ? { originalHash } : {}), ...(originalAbsent ? { originalAbsent } : {}), ...(f.ownedJson ? { ownedJson: f.ownedJson } : {}), ...(permissionScope ? { permissionScope } : {}) });
+    manifest.files.push({ path: f.path, backup: backup ?? null, installedHash: digest(f.after),
+      ...(f.rebuilt || old?.rebuilt ? { rebuilt: true } : {}),
+      ...(runtimeHash ? { codexRuntimeHash: runtimeHash } : {}), ...(trustHash ? { codexProjectTrustHash: trustHash } : {}),
+      ...(preferencesHash ? { claudePreferencesHash: preferencesHash } : {}), ...(originalHash ? { originalHash } : {}),
+      ...(originalAbsent ? { originalAbsent } : {}), ...(f.ownedJson ? { ownedJson: f.ownedJson } : {}), ...(permissionScope ? { permissionScope } : {}) });
   }
   const manifestPath = path.join(root, `${agentId}-${stamp}.json`);
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  checkBackupDirectory(root);
-  // mkdir's mode is ignored for directories created by older builds.
-  if (process.platform !== 'win32') fs.chmodSync(root, 0o700);
   const created: string[] = [];
+  const serialized = JSON.stringify(manifest, null, 2);
   try {
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    checkBackupDirectory(root);
+    // mkdir's mode is ignored for directories created by older builds.
+    if (process.platform !== 'win32') fs.chmodSync(root, 0o700);
     for (const [file, content] of originals) {
       const fd = fs.openSync(file, 'wx', 0o600);
       created.push(file);
-      try { fs.writeFileSync(fd, content); } finally { fs.closeSync(fd); }
+      try { fs.writeFileSync(fd, content); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      const saved = snapshotConfigText(file);
+      if (!saved.existed || saved.before !== content) throw new Error('原配置备份写入校验失败，未修改客户端配置');
     }
-    atomicWrite(manifestPath, JSON.stringify(manifest, null, 2));
+    atomicWrite(manifestPath, serialized);
+    created.push(manifestPath);
+    if (readText(manifestPath) !== serialized) throw new Error('备份清单写入校验失败，未修改客户端配置');
   } catch (error) {
     const remaining: string[] = [];
     for (const file of created) {
       try { fs.rmSync(file, { force: true }); } catch { remaining.push(file); }
     }
     if (remaining.length) throw new Error(`创建接入备份失败，请检查未清除的备份文件：${remaining.join('、')}`);
+    const reason = configWriteReason(error);
+    if (reason) throw new Error('无法完成原配置备份，尚未替换客户端文件。' + reason + '。备份目录 ' + root);
     throw error;
   }
   const written: PlannedFile[] = [];
@@ -438,11 +475,16 @@ export function applyPlan(agentId: string, files: PlannedFile[], previousBackup?
       } catch { /* The failed path remains in the manual recovery message. */ }
     }
     const reason = configWriteReason(error) ?? '配置写入失败或遇到外部修改';
+    if (appliedFiles.length && files.length > 1) {
+      while (partialPlans.size >= 64) partialPlans.delete(partialPlans.keys().next().value!);
+      partialPlans.set(key, { manifest: manifestPath, hash: digest(serialized), revision: partialRevision(files, appliedFiles) });
+    }
     const message = appliedFiles.length
       ? `${reason}：${attempted}；已有部分配置写入，已保留，不会自动恢复。已写入路径：${appliedFiles.join('、')}。请先检查客户端配置，需要恢复时根据备份清单手动还原：${manifestPath}`
       : `${reason}：${attempted}；客户端配置尚未写入。原始备份已保留：${manifestPath}`;
     throw new PartialConfigApplyError(message, manifestPath, appliedFiles, attempted);
   }
+  partialPlans.delete(key);
   return manifestPath;
 }
 
@@ -606,7 +648,7 @@ function expandInlineAncestor(src: string, target: string): string | undefined {
 
 /** Edits only the named table; unrelated tables and comments retain their original text. */
 export function patchToml(src: string, section: string, values: Record<string, TomlValue>): string {
-  try { parseToml(src.replace(/^\uFEFF/, '')); } catch { throw new Error('原配置不是有效的 TOML，已停止修改'); }
+  try { parseToml(src.replace(/^\uFEFF/, '')); } catch { throw new ConfigFormatError('原配置不是有效的 TOML，已停止修改'); }
   const lines = src.replace(/^\uFEFF/, '').split(/\r?\n/);
   const out: string[] = [];
   const target = tableIdentity(section);
@@ -644,7 +686,7 @@ export function patchToml(src: string, section: string, values: Record<string, T
       catch { /* Unsupported representations must not be rewritten. */ }
     }
     if (expanded) return patchToml(expanded, section, values);
-    throw new Error('此 TOML 结构无法安全修改，原配置已保留，请检查内联表或重复键');
+    throw new ConfigFormatError('此 TOML 结构无法安全修改，原配置已保留，请检查内联表或重复键');
   }
   return result;
 }

@@ -17,6 +17,7 @@ import {
   nativeRequestBody,
   parseClientRequest,
   parseUpstreamJson,
+  withoutTruncatedGeminiTools,
 } from '../protocol/index.js';
 import { openAIReasoningTokens } from '../protocol/openaiUsage.js';
 import { JsonLines } from '../store/jsonFile.js';
@@ -883,6 +884,7 @@ export class GatewayServer {
         }
       }
     }
+    if (native && proto === 'gemini') withoutTruncatedGeminiTools(json);
     const irRes = parseUpstreamJson(cand.provider.format, json);
     const customToolNames = proto === 'openai-responses' && cand.provider.format !== 'openai-responses'
       ? ir.tools.filter((tool) => !!tool.responsesCustomFormat).map((tool) => tool.name) : undefined;
@@ -957,8 +959,8 @@ export class GatewayServer {
     const customToolNames = proto === 'openai-responses' && cand.provider.format !== 'openai-responses'
       ? ir.tools.filter((tool) => !!tool.responsesCustomFormat).map((tool) => tool.name) : undefined;
     const encoder = createEncoder(proto, { requestId, model: cand.model, clientModel: ir.model, upstreamFormat: cand.provider.format, customToolNames });
-    const decoder = createDecoder(cand.provider.format);
-    const parser = new SseParser();
+    const nativeGemini = native && proto === 'gemini';
+    const parser = new SseParser(nativeGemini);
     const usage: Usage = { inputTokens: 0, outputTokens: 0 };
     let firstByte = 0;
     let reportedInput = false;
@@ -987,6 +989,9 @@ export class GatewayServer {
       }
     };
     const write = (s: string) => writeRaw(phase ? phase.push(s) : s);
+    let frameFields = '';
+    const decoder = createDecoder(cand.provider.format, nativeGemini
+      ? frame => write(frameFields + 'data: ' + JSON.stringify(frame) + '\n\n') : undefined);
 
     const flushChannels = (index?: number) => {
       for (const [channel, previous] of channels) {
@@ -998,9 +1003,17 @@ export class GatewayServer {
     };
 
     const processChunk = (chunk: string) => {
-      if (native) write(chunk);
+      if (native && !nativeGemini) write(chunk);
       for (const evt of parser.push(chunk)) {
-        if (decoder.isDone(evt.data)) { terminal = true; continue; }
+        if (nativeGemini) {
+          frameFields = evt.fields ?? '';
+          if (!evt.data) { write(frameFields + '\n'); continue; }
+        }
+        if (decoder.isDone(evt.data)) {
+          if (nativeGemini) write(frameFields + 'data: [DONE]\n\n');
+          terminal = true;
+          continue;
+        }
         const events = decoder.decode(evt);
         if (!events) continue;
         for (let e of events) {

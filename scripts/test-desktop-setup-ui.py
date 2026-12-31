@@ -14,6 +14,7 @@ FIXTURE = """() => {
  window.initialDetection={installed:false,configured:true,configPath:'C:/Fixture/.codex/config.toml',supportsCodexConfig:false,evidence:[]};
  window.readyDetection={...window.initialDetection,installed:true,command:'C:/Fixture/Codex.exe',productName:'Codex',version:'2.0',supportsCodexConfig:true,evidence:['已找到 Codex 编程模块']};
  window.resetFixture=()=>{
+   window.malformedConfig=false;
    window.generation++;window.calls=[];window.pending=[];window.holdTest=false;window.pendingTests=[];window.testFailure='';window.holdSelect=false;window.holdDetect=false;window.selectFailure='';window.selectCanceled=false;window.previewFailure='';window.connectFailure='';window.detectFailure='';window.selectionNextSupport='automatic';window.selectedDetection=structuredClone(window.readyDetection);window.nextDetection=structuredClone(window.readyDetection);
    window.state={settings:{},platform:'win32',agents:{},presets:[],providers:[{id:'supplier',name:'已测试供应商',baseUrl:'https://fixture.invalid/v1',format:'openai-responses',enabled:true,models:[{id:'gpt-5.4'},{id:'gpt-5.4-codex',contextWindow:128000}],apiKeys:[]}],detected:{'chatgpt-desktop':structuredClone(window.initialDetection)},agentCatalog:[{id:'chatgpt-desktop',name:'ChatGPT 桌面版',category:'desktop',vendor:'OpenAI',description:'桌面客户端',protocol:'openai-responses',configPath:'C:/Fixture/.codex/config.toml',support:'automatic',supportNote:'共享编程配置可直接应用，程序能力单独识别'}],codexCoexist:{identity:{available:false},models:[],warnings:[]}};
  };
@@ -26,6 +27,10 @@ FIXTURE = """() => {
    }
    if(action==='agent.test.cancel')return {ok:true,canceled:true};
    if(action==='agent.preview'){
+     if(window.malformedConfig){
+       if(payload.backupRecoveryToken!=='review-rebuild')return {ok:false,canRebuildConfig:true,message:'无法合并原配置',backupRecoveryToken:'review-rebuild'};
+       return {ok:true,revision:'reviewed-rebuild',files:[{path:'C:/Fixture/.codex/config.toml',existed:true,rebuilt:true,before:'旧配置已隐藏',after:'new'}],warnings:[],requiresRestart:true};
+     }
      if(window.previewFailure)return {ok:false,message:window.previewFailure};
      return {ok:true,revision:'reviewed-revision-'+window.calls.length,files:[{path:'C:/Fixture/.codex/config.toml',before:'old',after:'new'}],warnings:payload.backupRecoveryToken?['保存时另建恢复点，保留旧备份文件。']:[],requiresRestart:true};
    }
@@ -371,6 +376,26 @@ window.renderAgents();"""
             assert page.evaluate("window.calls.filter(c=>c.action==='agent.connect').at(-1).payload.backupRecoveryToken") == 'fixture-reviewed'
             expect(dialog.get_by_role('heading', name='配置已保存，重启客户端后生效', exact=True)).to_be_visible()
             passed('Application conflicts return to the same choices for a new preview and successful retry')
+
+            dialog = open_wizard(setup="window.malformedConfig=true")
+            dialog.get_by_role('button', name='预览配置 →', exact=True).click()
+            new_preview = dialog.get_by_role('button', name='预览全新配置', exact=True)
+            expect(new_preview).to_be_visible()
+            dialog.get_by_role('combobox', name='选择模型').select_option('gpt-5.4')
+            expect(new_preview).to_have_count(0)
+            dialog.get_by_role('button', name='预览配置 →', exact=True).click()
+            new_preview.click()
+            expect(dialog.get_by_role('alert')).to_contain_text('仅重建以下无法合并的文件')
+            expect(dialog.get_by_role('alert')).to_contain_text('C:/Fixture/.codex/config.toml')
+            expect(dialog.get_by_role('button', name='保存配置', exact=True)).to_have_count(0)
+            assert count('agent.connect') == 0
+            page.evaluate("window.connectFailure='备份失败，未修改客户端配置'")
+            dialog.get_by_role('button', name='备份并全新写入', exact=True).click()
+            expect(dialog.get_by_role('alert')).to_contain_text('备份失败')
+            assert last_payload('agent.connect')['revision'] == 'reviewed-rebuild'
+            assert last_payload('agent.connect')['backupRecoveryToken'] == 'review-rebuild'
+            assert count('agent.connect') == 1
+            passed('A rebuild requires a separate preview, lists affected files, expires on model changes and never retries a failed save silently')
 
             dialog = open_wizard(setup="window.state.agentCatalog[0].support='manual';window.state.detected['chatgpt-desktop']=structuredClone(window.readyDetection)")
             dialog.get_by_role('button', name='预览配置 →', exact=True).click()

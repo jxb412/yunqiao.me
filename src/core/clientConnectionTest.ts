@@ -181,7 +181,7 @@ async function performTest(base: ClientConnectionTestResult, request: ClientConn
       ? json.candidates?.[0]?.content?.parts?.some((part: any) => part && !part.thought && typeof part.text === 'string' && part.text.trim())
       : parsed.blocks.some(block => block.type === 'text' && typeof block.text === 'string' && block.text.trim());
     const reasoningTokens = Number(parsed.usage.reasoningTokens) || 0;
-    const tokensUsed = (Number(parsed.usage.outputTokens) || 0) + (base.protocol === 'gemini' ? reasoningTokens : 0);
+    const tokensUsed = Number(parsed.usage.outputTokens) || 0;
     const exhausted = parsed.stopReason === 'max_tokens'
       || (base.protocol === 'openai-responses' && json.status === 'incomplete' && json.incomplete_details?.reason === 'max_output_tokens')
       || (!hasText && reasoningTokens > 0 && Math.max(tokensUsed, reasoningTokens) >= TEST_OUTPUT_TOKENS);

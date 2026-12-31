@@ -50,14 +50,14 @@ export function readProjectTrust(text: string, scanner: Scanner): ProjectTrust |
 }
 
 /** Move only verified project trust changes onto the original bytes, including paths authored as inline or mixed tables. */
-export function mergeProjectTrust(original: ProjectTrust, latest: ProjectTrust): string {
+export function mergeProjectTrust(original: ProjectTrust, latest: ProjectTrust, keepMissing = false): string {
   const parts: string[] = [];
   let end = 0;
   for (const table of original.tables.values()) {
     const live = latest.tables.get(table.key);
     parts.push(original.text.slice(end, table.start));
     if (live) parts.push(table.raw.slice(0, table.valueOffset), live.level, table.raw.slice(table.valueOffset + table.level.length));
-    else if (Object.hasOwn(latest.projects, table.key)) parts.push(table.raw);
+    else if (keepMissing || Object.hasOwn(latest.projects, table.key)) parts.push(table.raw);
     end = table.end;
   }
   parts.push(original.text.slice(end));

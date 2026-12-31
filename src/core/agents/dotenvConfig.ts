@@ -1,4 +1,5 @@
 import { parse } from 'dotenv';
+import { ConfigFormatError } from './configMerge.js';
 
 // dotenv 16 assignment grammar; capture the value's source offsets to retain all surrounding bytes.
 const assignment = /^\s*(?:export\s+)?([\w.-]+)(\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?$/dgm;
@@ -40,7 +41,7 @@ export function patchEnv(source: string, values: Record<string, string>): string
   const expected = { ...previous, ...values }, recovered = parse(result);
   if (Object.keys(expected).length !== Object.keys(recovered).length ||
       Object.entries(expected).some(([key, value]) => !Object.hasOwn(recovered, key) || recovered[key] !== value)) {
-    throw new Error('Gemini 环境文件的变量或引号有歧义，无法保留现有设置。请检查 .env 后重新预览。');
+    throw new ConfigFormatError('Gemini 环境文件的变量或引号有歧义，无法保留现有设置。请检查 .env 后重新预览。');
   }
   return result;
 }

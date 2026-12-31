@@ -1245,7 +1245,7 @@ try {
     assert.equal(second.outputTokens, 3); assert.equal(second.inputTokens, undefined); assert.equal(second.cacheReadTokens, undefined);
   });
   check('Gemini thought signatures survive native history and never enter other protocols', () => {
-    const payload = { candidates: [{ content: { parts: [
+    const payload = { candidates: [{ finishReason: 'STOP', content: { parts: [
       { functionCall: { name: 'lookup', args: { value: 1 }, id: 'native' }, thoughtSignature: 'sig-native-1' },
     ] } }] };
     const parsed = parseUpstreamJson('gemini', payload);
@@ -1269,7 +1269,7 @@ try {
     const messages = JSON.parse(buildUpstreamHttp(ir, target, 'gemini').body).messages;
     const ids = messages.flatMap(m => (m.tool_calls ?? []).map(tool => tool.id));
     assert.equal(new Set(ids).size, 3); assert.deepEqual(messages.filter(m => m.role === 'tool').map(m => m.tool_call_id), ids);
-    const payload = { candidates: [{ content: { parts: [call(1, 'native', 'sig-parallel'), call(2), call(3)] } }] };
+    const payload = { candidates: [{ finishReason: 'STOP', content: { parts: [call(1, 'native', 'sig-parallel'), call(2), call(3)] } }] };
     const parsed = parseUpstreamJson('gemini', payload);
     const returned = buildClientJson('gemini', parsed, { requestId: 'tools', model: 'test', clientModel: 'test', upstreamFormat: 'gemini' });
     const returnedIds = returned.candidates[0].content.parts.map(p => p.functionCall.id);
@@ -1280,6 +1280,64 @@ try {
     const stream = createDecoder('gemini').decode({ data: JSON.stringify(payload) }).filter(event => event.type === 'tool_start');
     assert.equal(stream[0].id, 'native'); assert.equal(new Set(stream.map(event => event.id)).size, 3);
     assert.equal(stream[0].thoughtSignature, 'sig-parallel');
+  });
+  check('Gemini totals include reasoning once and preserve split counters on native round trips', () => {
+    const ctx = { requestId: 'gemini-counts', model: 'test', clientModel: 'test', upstreamFormat: 'gemini' };
+    const native = { promptTokenCount: 10, candidatesTokenCount: 3, thoughtsTokenCount: 7, totalTokenCount: 20 };
+    for (const candidatesTokenCount of [3, 10]) {
+      const parsed = parseUpstreamJson('gemini', { candidates: [{}], usageMetadata: { ...native, candidatesTokenCount } });
+      assert.equal(parsed.usage.outputTokens, 10);
+      assert.equal(parsed.usage.reasoningTokens, 7);
+      assert.deepEqual(buildClientJson('gemini', parsed, ctx).usageMetadata, native);
+      assert.deepEqual(buildClientJson('openai-chat', parsed, ctx).usage,
+        { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20, completion_tokens_details: { reasoning_tokens: 7 } });
+    }
+    for (const thoughtsTokenCount of [null, -1, 'bad', false]) {
+      const parsed = parseUpstreamJson('gemini', { candidates: [{}], usageMetadata: { ...native, thoughtsTokenCount } });
+      assert.equal(parsed.usage.reasoningTokens, undefined);
+      assert.equal(parsed.usage.outputTokens, 3);
+    }
+    const decoder = createDecoder('gemini'), encoder = createEncoder('gemini', ctx);
+    for (const usageMetadata of [{ promptTokenCount: 10, candidatesTokenCount: 3, totalTokenCount: 13 }, { thoughtsTokenCount: 2 },
+      { thoughtsTokenCount: '7' }, { thoughtsTokenCount: 7 }, { thoughtsTokenCount: 0, promptTokenCount: 0, candidatesTokenCount: 0 }]) {
+      const updates = decoder.decode({ data: JSON.stringify({ usageMetadata }) });
+      if (usageMetadata.thoughtsTokenCount === 2) assert.equal(updates.find(e => e.type === 'usage').usage.outputTokens, 5);
+      for (const event of updates) encoder.push(event);
+    }
+    assert.deepEqual(eventsFrom(encoder.end())[0].usageMetadata, native);
+  });
+  check('Gemini waits for completion per candidate while text streams and resumes parallel calls only on STOP', () => {
+    const frames = [];
+    const decoder = createDecoder('gemini', frame => frames.push(frame));
+    const call = id => ({ functionCall: { id, name: 'lookup', args: { id } }, thoughtSignature: 'signature-' + id });
+    const first = decoder.decode({ data: JSON.stringify({ candidates: [
+      { index: 0, content: { parts: [{ text: 'live' }, call('a')] } },
+      { index: 1, content: { parts: [call('drop-1')] } },
+    ] }) });
+    assert.equal(first.find(event => event.type === 'text_delta').text, 'live');
+    assert(!first.some(event => event.type === 'tool_start'));
+    const last = decoder.decode({ data: JSON.stringify({ candidates: [
+      { index: 0, finishReason: 'STOP', content: { parts: [call('b')] } },
+      { index: 1, finishReason: 'MAX_TOKENS', content: { parts: [call('drop-2')] } },
+    ] }) });
+    assert.deepEqual(last.filter(e => e.type === 'tool_start').map(e => [e.id, e.thoughtSignature]), [['a', 'signature-a'], ['b', 'signature-b']]);
+    assert.equal(last.at(-1).stopReason, 'tool_use');
+    assert.deepEqual(frames[1].candidates[0].content.parts, [call('a'), call('b')]);
+    assert(!JSON.stringify(frames).includes('drop-'));
+  });
+  check('Gemini clients receive MAX_TOKENS without executing partial tool arguments from translated replies', () => {
+    const ctx = { requestId: 'cut', model: 'test', clientModel: 'test', upstreamFormat: 'openai-chat' };
+    const encoder = createEncoder('gemini', ctx);
+    encoder.push({ type: 'tool_start', id: 'partial', name: 'lookup', index: 1 });
+    encoder.push({ type: 'tool_delta', json: '{"truncated":', index: 1 });
+    encoder.push({ type: 'stop', stopReason: 'max_tokens' });
+    const json = buildClientJson('gemini', { id: 'x', stopReason: 'max_tokens', usage: {}, blocks: [
+      { type: 'tool_use', id: 'partial', name: 'lookup', input: {} },
+    ] }, ctx);
+    for (const frame of [json, ...eventsFrom(encoder.end())]) {
+      assert.equal(frame.candidates[0].finishReason, 'MAX_TOKENS');
+      assert(!frame.candidates[0].content.parts.some(part => part.functionCall));
+    }
   });
   check('Chat stream usage keeps valid zero counts and ignores invalid or empty corrections', () => {
     const decoder = createDecoder('openai-chat');
@@ -1344,6 +1402,70 @@ try {
       }
     }
   });
+  const geminiUsage = { promptTokenCount: 10, candidatesTokenCount: 3, thoughtsTokenCount: 7, totalTokenCount: 20 };
+  let geminiFinish = 'MAX_TOKENS';
+  const geminiSource = http.createServer((req, res) => {
+    req.resume();
+    const stream = req.url.includes('streamGenerateContent');
+    const parts = [{ text: 'partial-answer' }, { functionCall: { id: 'tool-1', name: 'lookup', args: { query: 'fixture' } }, thoughtSignature: 'sig-test' }];
+    const candidate = { index: 0, content: { role: 'model', parts }, safetyRatings: [{ category: 'test' }] };
+    if (!stream) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ candidates: [{ ...candidate, finishReason: geminiFinish }], usageMetadata: geminiUsage }));
+      return;
+    }
+    const frame = obj => 'data: ' + JSON.stringify(obj) + '\r\n\r\n';
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    // A relay may mix CRLF and LF at a chunk boundary. Do not consume the next frame's first byte.
+    res.write(': keepalive\r\n\r\nid: sample\r\n' + frame({ candidates: [candidate], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3 } }).replace(/\r\n\r\n$/, '\r\n\n'));
+    res.end(frame({ candidates: [{ index: 0, finishReason: geminiFinish }], usageMetadata: { thoughtsTokenCount: 7, totalTokenCount: 20 } }));
+  });
+  await new Promise(resolve => geminiSource.listen(0, '127.0.0.1', resolve));
+  try {
+    store.saveSettings({ maskSecrets: false });
+    const model = 'gemini-usage-fixture';
+    store.saveProvider({ name: model, enabled: true, format: 'gemini', baseUrl: 'http://127.0.0.1:' + geminiSource.address().port,
+      models: [{ id: model, inputPrice: 1, outputPrice: 2, capabilities: { tools: true } }],
+      apiKeys: [{ id: 'key', key: 'fixture', enabled: true, weight: 1, label: '' }] });
+    for (const stream of [false, true]) {
+      const messages = [{ role: 'user', content: 'lookup' }];
+      const native = ['/v1beta/models/' + model + (stream ? ':streamGenerateContent?alt=sse' : ':generateContent'),
+        { contents: [{ role: 'user', parts: [{ text: 'lookup' }] }] }, 'MAX_TOKENS'];
+      geminiFinish = 'MAX_TOKENS';
+      for (const [route, body, reason] of [native, ['/v1/messages', { model, stream, messages, max_tokens: 100 }, 'max_tokens'],
+        ['/v1/chat/completions', { model, stream, messages }, 'length'], ['/v1/responses', { model, stream, input: 'lookup' }, 'incomplete']]) {
+        const response = await post(route, body);
+        const text = await response.text();
+        check('Gemini truncation retains text but drops incomplete calls ' + route + ' stream=' + stream, () => {
+          assert.equal(response.status, 200);
+          assert(text.includes('partial-answer'));
+          assert(text.includes(reason));
+          assert(!/"(?:functionCall|function_call|tool_calls|tool_use|tool-1|sig-test)"/.test(text));
+          if (route === native[0]) {
+            assert(text.includes('safetyRatings'));
+            if (stream) assert(text.includes(': keepalive') && text.includes('id: sample'));
+          }
+        });
+      }
+      geminiFinish = 'STOP';
+      const good = await post(native[0], native[1]);
+      const wire = await good.text();
+      assert.equal(good.status, 200);
+      assert.equal(wire.match(/tool-1/g)?.length, 1);
+      assert(wire.includes('sig-test'));
+    }
+    check('Gemini native and translated streams and JSON bill each reasoning token once', () => {
+      const records = store.readUsage().filter(record => record.model === model);
+      assert.equal(records.length, 10);
+      for (const record of records) {
+        assert.deepEqual([record.inputTokens, record.outputTokens, record.reasoningTokens], [10, 10, 7]);
+        assert(Math.abs(record.cost - 0.000030) < 1e-10);
+      }
+    });
+  } finally {
+    geminiSource.closeAllConnections();
+    await new Promise(resolve => geminiSource.close(resolve));
+  }
   // Anthropic client usage when the OpenAI provider delivers token counts with the final frame.
   let sendTerminal;
   const usageSource = http.createServer(async (req, res) => {

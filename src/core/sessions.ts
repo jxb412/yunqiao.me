@@ -168,11 +168,37 @@ function walk(dir: string, filter: (f: string) => boolean, remainingDepth = 8, o
 
 interface TranscriptLine { role: 'user' | 'assistant' | 'tool' | ''; text: string; model?: string; cwd?: string; toolName?: string }
 
-function* sessionRecords(lines: string[]): Generator<any> {
+// Codex may log both the wire message and a UI event for the same input.
+// Pair adjacent plain-text records one-to-one; never deduplicate by text alone.
+function codexUserMirror(first: any, second: any): boolean {
+  if (!first || first.type === second.type) return false;
+  const item = first.type === 'response_item' ? first : second;
+  const event = item === first ? second : first;
+  if (item.type !== 'response_item' || item.payload?.type !== 'message' || item.payload.role !== 'user'
+    || event.type !== 'event_msg' || event.payload?.type !== 'user_message') return false;
+  const message = event.payload.message, content = item.payload.content;
+  if (typeof message !== 'string' || !message.trim() || event.payload.images?.length || event.payload.local_images?.length) return false;
+  if (content !== message && !(Array.isArray(content) && content.length === 1 && content[0]?.type === 'input_text'
+    && content[0].text === message)) return false;
+  const a = first.payload.turn_id ?? first.turn_id, b = second.payload.turn_id ?? second.turn_id;
+  if (a != null && b != null && a !== b) return false;
+  if (first.timestamp != null && second.timestamp != null) {
+    if (typeof first.timestamp !== 'string' || typeof second.timestamp !== 'string') return false;
+    const elapsed = Math.abs(Date.parse(first.timestamp) - Date.parse(second.timestamp));
+    if (!Number.isFinite(elapsed) || elapsed > 1000) return false;
+  }
+  return true;
+}
+
+function* sessionRecords(lines: string[], codex = false): Generator<any> {
+  let previous: any;
   for (const line of lines) {
     let record: any;
-    try { record = JSON.parse(line); } catch { continue; }
-    if (record && typeof record === 'object' && !Array.isArray(record)) yield record;
+    try { record = JSON.parse(line); } catch { previous = undefined; continue; }
+    if (!record || typeof record !== 'object' || Array.isArray(record)) { previous = undefined; continue; }
+    if (codex && codexUserMirror(previous, record)) { previous = undefined; continue; }
+    previous = record;
+    yield record;
   }
 }
 
@@ -222,6 +248,7 @@ function extractLine(o: any): TranscriptLine {
   if (typeof content === 'string') text = content;
   else if (Array.isArray(content)) {
     const parts: string[] = [];
+    if (role === 'user' && content.length && content.every(b => b?.type === 'tool_result')) role = 'tool';
     for (const b of content) {
       if (!b) continue;
       if (typeof b === 'string') parts.push(b);
@@ -229,9 +256,13 @@ function extractLine(o: any): TranscriptLine {
       else if (b.type === 'tool_use') {
         toolName = b.name ?? '';
         parts.push(`\n调用工具：${b.name}\n${JSON.stringify(b.input ?? {}, null, 2)}`);
-      } else if (b.type === 'tool_result')
-        parts.push(`\n工具结果：\n${typeof b.content === 'string' ? b.content : JSON.stringify(b.content).slice(0, 2000)}`);
-      else if (b.type === 'thinking') parts.push(`\n[思考]\n${b.thinking ?? ''}`);
+      } else if (b.type === 'tool_result') {
+        const output = b.content;
+        const result = typeof output === 'string' ? output
+          : Array.isArray(output) && output.every(block => block?.type === 'text' && typeof block.text === 'string')
+            ? output.map(block => block.text).join('\n') : JSON.stringify(output);
+        parts.push(`\n工具结果：\n${result ?? '（未提供工具输出）'}`);
+      } else if (b.type === 'thinking') parts.push(`\n[思考]\n${b.thinking ?? ''}`);
       else if (b.type === 'image') parts.push('[图片]');
       else if (b.type === 'function_call') {
         toolName = b.name ?? '';
@@ -359,7 +390,7 @@ function summarize(file: string, agent: string, root: string, codeBuddyProjects 
     const lines = isJson ? (document.messages || []).map((x: any) => JSON.stringify(x)) : head.split('\n').filter(Boolean).slice(0, 600);
     if (document?.sessionId) id = document.sessionId;
     truncated = stat.size > Buffer.byteLength(head) || (!isJson && head.split('\n').length > 600);
-    for (const o of sessionRecords(lines)) {
+    for (const o of sessionRecords(lines, agent === 'Codex')) {
       if (o.type === 'session_meta' && typeof o.payload?.id === 'string') {
         id = o.payload.id;
         if (typeof o.payload.model_provider === 'string') modelProvider = o.payload.model_provider;
@@ -453,29 +484,35 @@ export interface SessionMessage {
   model?: string;
   ts?: string;
   toolName?: string;
+  /** Only on the last preview message, when more content actually exists. */
+  previewLimit?: 'messages' | 'bytes';
 }
 
-export function readSession(file: string, limit = 400): SessionMessage[] {
+export function readSession(file: string, limit?: number): SessionMessage[] {
+  const { messages, truncated } = readSessionWindow(file, limit ?? 400);
+  // Keep the existing IPC array shape, including the ordinary 400-message case.
+  if (limit === undefined && truncated && messages.length) messages[messages.length - 1].previewLimit = truncated;
+  return messages;
+}
+
+function readSessionWindow(file: string, limit: number): { messages: SessionMessage[]; truncated?: 'messages' | 'bytes' } {
   if (typeof file === 'string' && /^local_.+\.json$/.test(path.basename(file))) {
     const record = readClaudeDesktopSession(file);
     const linked = desktopTranscript(record, desktopLinks(scanClaudeDesktopSessions(), claudeTranscripts(record.cliIds)));
-    return linked.transcript ? readSession(linked.transcript.path, limit) : [];
+    return linked.transcript ? readSessionWindow(linked.transcript.path, limit) : { messages: [] };
   }
   const root = checkSessionPath(file);
   limit = Math.max(1, Math.min(2000, Number(limit) || 400));
   const out: SessionMessage[] = [];
-  let txt = '';
-  try {
-    txt = readChunk(file, file.endsWith('.json') ? 8 * 1024 * 1024 : 4 * 1024 * 1024);
-  } catch {
-    return out;
-  }
+  const maxBytes = (file.endsWith('.json') ? 8 : 4) * 1024 * 1024;
+  const txt = readChunk(file, maxBytes);
+  let truncated: 'messages' | 'bytes' | undefined = fs.statSync(file).size > maxBytes ? 'bytes' : undefined;
   let lines = txt.split('\n');
   if (file.endsWith('.json')) {
     try { lines = (JSON.parse(txt).messages || []).map((x: any) => JSON.stringify(x)); }
     catch { throw new Error('此 JSON 会话文件不完整或超过 8 MB，请在原客户端中打开'); }
   }
-  for (const o of sessionRecords(lines)) {
+  for (const o of sessionRecords(lines, root.agent === 'Codex')) {
     const ex = root.codeBuddyProjects ? codeBuddyLine(o) : extractLine(o);
     let ts = o.timestamp ?? o.ts ?? o.created_at ?? o?.payload?.timestamp;
     if (root.codeBuddyProjects && typeof ts === 'number') {
@@ -483,10 +520,10 @@ export function readSession(file: string, limit = 400): SessionMessage[] {
       ts = Number.isFinite(time.getTime()) ? time.toISOString() : undefined;
     }
     if (!ex.role || !ex.text.trim()) continue;
+    if (out.length >= limit) { truncated ??= 'messages'; break; }
     out.push({ role: ex.role, text: ex.text, ts, model: ex.model, toolName: ex.toolName });
-    if (out.length >= limit) break;
   }
-  return out;
+  return { messages: out, truncated };
 }
 
 export function resumeCommand(s: SessionSummary, platform: NodeJS.Platform = process.platform): string {
@@ -514,8 +551,13 @@ export function resumeCommand(s: SessionSummary, platform: NodeJS.Platform = pro
   return '';
 }
 
-export function exportSessionMarkdown(s: SessionSummary): string {
-  const msgs = readSession(s.path, 2000);
+export function exportSessionMarkdown(s: SessionSummary | string): string {
+  const { messages: msgs, truncated } = readSessionWindow(typeof s === 'string' ? s : s?.path, 2000);
+  const warning = `- 导出范围：已达到${truncated === 'bytes' ? '文件读取' : '2,000 条消息'}上限，仅导出前 ${msgs.length} 条可读消息。完整会话请在原客户端打开。`;
+  if (typeof s === 'string') {
+    // Preserve the legacy path-only heading format, with the same limits as the UI.
+    return (truncated ? warning + '\n\n' : '') + msgs.map(m => `## ${m.role}\n\n${m.text}\n`).join('\n');
+  }
   const head = [
     `# ${s.title}`,
     '',
@@ -526,7 +568,7 @@ export function exportSessionMarkdown(s: SessionSummary): string {
     `- 目录：${s.cwd ?? '—'}`,
     `- 更新时间：${new Date(s.updatedAt).toLocaleString('zh-CN')}`,
     `- 已索引消息数：${s.messageCount}${s.truncated ? '（部分）' : ''}`,
-    ...(s.truncated || s.sizeBytes > (s.path.endsWith('.json') ? 8 : 4) * 1024 * 1024 || msgs.length >= 2000 ? ['- 导出范围：仅包含读取上限内的消息，完整会话请在原客户端打开。'] : []),
+    ...(truncated ? [warning] : []),
     '',
     '---',
     '',

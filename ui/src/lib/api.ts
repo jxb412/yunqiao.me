@@ -224,6 +224,7 @@ export interface AgentState {
   model?: string;
   modelMap?: Record<string, string>;
   configPath?: string;
+  backupPath?: string;
   lastSyncAt?: string;
 }
 

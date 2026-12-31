@@ -10,12 +10,13 @@ interface Msg {
   text: string;
   model?: string;
   ts?: string;
+  previewLimit?: 'messages' | 'bytes';
 }
 const Message = memo(function Message({ message }: { message: Msg }) {
   const [expanded, setExpanded] = useState(false);
   const long = message.text.length > 5000;
   return <div className={`chat-msg ${message.role}`} style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 120px' }}>
-    <div className="who">{message.role === 'user' ? '用户' : message.role === 'assistant' ? '助手' : message.role}{message.ts ? ' · ' + fmtTime(message.ts) : ''}</div>
+    <div className="who">{message.role === 'user' ? '用户' : message.role === 'assistant' ? '助手' : message.role === 'tool' ? '工具' : message.role}{message.ts ? ' · ' + fmtTime(message.ts) : ''}</div>
     {long && !expanded ? message.text.slice(0, 5000) : message.text}
     {long && <div style={{ marginTop: 10 }}><Btn size="sm" onClick={() => setExpanded(value => !value)}>{expanded ? '收起长消息' : `展开完整消息（${message.text.length} 字符）`}</Btn></div>}
   </div>;
@@ -30,6 +31,7 @@ export default function Sessions({ state }: PageProps) {
   const [active, setActive] = useState<SessionSummary | null>(null);
   const [repairing, setRepairing] = useState(false);
   const [messages, setMessages] = useState<Msg[]>([]);
+  const previewLimit = messages.at(-1)?.previewLimit;
   const [reading, setReading] = useState(false);
   const [agentFilter, setAgentFilter] = useState('all');
   const [providerFilter, setProviderFilter] = useState('');
@@ -276,10 +278,17 @@ export default function Sessions({ state }: PageProps) {
                   导出
                 </Btn>
               </div>
+              {previewLimit && <p className="notice" role="status" style={{ marginBottom: 10 }}>
+                {previewLimit === 'bytes'
+                  ? '已达到文件读取上限，预览和导出都只包含部分消息。完整会话请在原客户端打开。'
+                  : '当前仅预览前 400 条消息。可导出更多内容，最多 2,000 条，另有文件大小限制。'}
+              </p>}
               <div className="scroll-y" style={{ maxHeight: '60vh' }}>
                 {messages.slice(0, visibleMessages).map((message, index) => <Message key={`${active.path}:${index}`} message={message} />)}
                 {messages.length > visibleMessages && <Btn size="sm" onClick={() => setVisibleMessages(count => count + 50)}>继续显示消息（还剩 {messages.length - visibleMessages} 条）</Btn>}
-                {messages.length === 0 && <div style={{ color: 'var(--muted)', fontSize: 12 }}>{reading ? '读取中…' : '此文件中没有可显示的文本消息'}</div>}
+                {messages.length === 0 && !['metadata-only', 'ambiguous'].includes(active.contentStatus ?? '') && <div style={{ color: 'var(--muted)', fontSize: 12 }}>
+                  {reading ? '读取中…' : '在本次读取范围内未找到可显示的文本消息。大型会话可能超出读取上限，请在原客户端查看。'}
+                </div>}
               </div>
             </>
           )}

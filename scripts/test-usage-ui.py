@@ -90,7 +90,7 @@ def test_external_cleanup(browser, bundle):
         page.evaluate("window.sourceSummary.readIncomplete=true;window.sourceSummary.readWarning='部分用量日志无法读取';window.sourceRecent=[]")
         page.clock.run_for(8000)
         incomplete()
-        page.get_by_role('button', name='请求日志 (0)', exact=True).click()
+        page.get_by_role('button', name='请求日志 (—)', exact=True).click()
         expect(page.get_by_text('请求记录读取不完整', exact=True)).to_be_visible()
         page.get_by_role('button', name='概览', exact=True).click()
         page.evaluate('window.setPopulatedSource()')
@@ -104,6 +104,12 @@ def test_external_cleanup(browser, bundle):
         expect(page.get_by_text('含推理 0', exact=True)).to_be_visible()
         expect(page.locator('td .hint').filter(has_text='含推理')).to_have_count(2)
         print('PASS Gateway rows keep reasoning detail within output and distinguish zero from unavailable', flush=True)
+        page.evaluate('window.sourceRecent=Array.from({length:200},(_,i)=>({...window.populatedRecent[0],requestId:String(i)}));window.sourceSummary.totals.calls=250')
+        page.clock.run_for(8000)
+        expect(page.get_by_role('button', name='请求日志 (200)', exact=True)).to_be_visible()
+        expect(page.get_by_text('仅显示所选时间范围内最近 200 条请求。', exact=True)).to_be_visible()
+        expect(stats.nth(2)).to_have_text('调用次数250')
+        print('PASS Capped logs show their row limit independently from the full request total', flush=True)
         page.get_by_role('button', name='概览', exact=True).click()
         baseline = page.evaluate('({...window.calls})')
         page.evaluate('window.setEmptySource()')
@@ -244,15 +250,21 @@ window.usageRoot.render(<Usage state={{}}/>);"""
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.set_content('<div id="root"></div>')
             page.evaluate("""() => {
-              window.pending=[]; window.liveCalls=0; window.liveFailure=true; window.hiddenFixture=false;
+              window.pending=[]; window.recentDays=[]; window.liveCalls=0; window.liveFailure=true; window.hiddenFixture=false;
               Object.defineProperty(document,'hidden',{configurable:true,get:()=>window.hiddenFixture});
               window.liveFixture=[{id:'active',model:'test-model',phase:'streaming',startedAtMs:Date.now(),cacheRead:0}];
               window.summaryFixture=(calls)=>({totals:{calls,cost:0,inputTokens:100,outputTokens:20,errors:0,cacheRead:0,cacheWrite:0,cacheReports:1,cacheWriteReports:0,cacheRate:0},byDay:[],byProvider:[],byModel:[],byAgent:[]});
               window.aurora={
                 invoke:async(action,payload)=>{
                   if(action==='usage.summary') return await new Promise(resolve=>window.pending.push({days:payload.days,resolve}));
-                  if(action==='usage.yesterday') return {summary:window.summaryFixture(23),recent:[]};
-                  if(action==='usage.recent') return [{ts:new Date().toISOString(),requestId:'failed',status:0,agent:'test',model:'test-model',requestModel:'test-model',providerName:'test-provider',inputTokens:0,outputTokens:0,cacheRead:0,cacheWrite:0,latencyMs:0,cost:0}];
+                  if(action==='usage.yesterday') {
+                    if(window.failYesterday) throw new Error('模拟读取失败');
+                    return {summary:window.summaryFixture(23),recent:[]};
+                  }
+                  if(action==='usage.recent') {
+                    window.recentDays.push(payload.days);
+                    return [{ts:new Date().toISOString(),requestId:'failed',status:0,agent:'test',model:'test-model',requestModel:'test-model',providerName:'test-provider',inputTokens:0,outputTokens:0,cacheRead:0,cacheWrite:0,latencyMs:0,cost:0}];
+                  }
                   if(action==='usage.live'){window.liveCalls++;if(window.liveFailure)throw new Error('实时读取失败');return structuredClone(window.liveFixture);}
                   throw new Error('Unexpected action '+action);
                 },onUsage:()=>()=>{}
@@ -288,8 +300,27 @@ window.usageRoot.render(<Usage state={{}}/>);"""
             expect(page.locator('td .chip.bad')).to_have_text('ERR')
             print('PASS Transport failures use an error state in request logs', flush=True)
 
+            page.get_by_role('button', name='30 天', exact=True).click()
+            page.wait_for_function('window.pending.at(-1).days===30')
+            assert page.evaluate('window.recentDays') == page.evaluate('window.pending.map(p=>p.days)')
+            assert page.evaluate('[...new Set(window.recentDays)]') == [14, 7, 30]
+            expect(page.get_by_role('button', name='请求日志 (—)', exact=True)).to_be_visible()
+            expect(page.get_by_text('正在读取请求记录…', exact=True)).to_be_visible()
+            page.evaluate('window.pending.at(-1).resolve(window.summaryFixture(30))')
+            expect(stats).to_contain_text('调用次数30')
+            print('PASS Request log queries follow each selected summary range', flush=True)
+
+            page.evaluate('window.failYesterday=true')
             page.get_by_role('button', name='昨天', exact=True).click()
+            expect(page.get_by_role('alert')).to_contain_text('昨日用量读取失败')
+            expect(page.get_by_role('button', name='请求日志 (—)', exact=True)).to_be_visible()
+            expect(page.get_by_text('请求记录读取不完整', exact=True)).to_be_visible()
+            expect(page.get_by_text('昨天没有网关请求记录', exact=True)).to_have_count(0)
+            page.evaluate('window.failYesterday=false')
+            page.get_by_role('button', name='刷新', exact=True).click()
             expect(stats).to_contain_text('调用次数23')
+            expect(page.get_by_role('alert')).to_have_count(0)
+            print('PASS A failed Yesterday query is distinguished from empty data and can be retried', flush=True)
             expect(page.get_by_text('昨天没有网关请求记录', exact=True)).to_be_visible()
             expect(page.get_by_text('仅包含经过网关的请求，不包含直连请求。')).to_be_visible()
             expect(page.get_by_role('button', name='请求日志 (0)', exact=True)).to_be_visible()
@@ -312,7 +343,7 @@ window.usageRoot.render(<Usage state={{}}/>);"""
             page.close()
             test_external_cleanup(browser, bundle)
             browser.close()
-            print('14 usage-page browser checks passed.', flush=True)
+            print('17 usage-page browser checks passed.', flush=True)
 
 
 if __name__ == '__main__':

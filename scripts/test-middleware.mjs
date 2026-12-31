@@ -188,6 +188,29 @@ try {
     applyMiddleware(store, request(), { agent: 'test', protocol: 'openai-chat', requestId: 'fixture' });
     assert.equal(getMiddlewareStatus(store)[plugin.id].status, 'error');
   });
+  check('import disables only invalid enabled plugins and keeps their options and code editable', () => {
+    const dir = path.join(root, 'mixed-backup'), target = new AuroraStore(dir);
+    const backup = target.exportAll();
+    const budget = { id: 'token-budget', builtin: true, name: 'Budget', enabled: true, options: { maxTokens: 3000 } };
+    backup.plugins = [budget];
+    assert.deepEqual(target.importAll(backup).disabledPluginIds, []);
+    backup.plugins = [
+      { ...budget, options: { maxTokens: 0 } },
+      { id: 'system-prompt', builtin: true, name: 'Prompt', enabled: true, options: { text: 'active' } },
+      custom('syntax('),
+      { ...custom('legacy('), id: 'legacy', enabled: false },
+    ];
+    const original = structuredClone(backup.plugins);
+    assert.deepEqual(target.importAll(backup).disabledPluginIds, ['token-budget', 'same-id']);
+    assert.deepEqual(backup.plugins, original);
+    const restored = new AuroraStore(dir), plugins = restored.listPlugins();
+    assert.deepEqual(plugins, original.map(p => ({ ...p, enabled: p.id === 'system-prompt' })));
+    assert.equal(run(plugins).ir.system, 'active');
+    restored.savePlugin(budget);
+    restored.savePlugin(custom('function onRequest(ir){ir.model="repaired";}'));
+    assert.equal(run(restored.listPlugins()).ir.model, 'repaired');
+    assert.deepEqual(restored.importAll(restored.exportAll()).disabledPluginIds, []);
+  });
   console.log(`\nMiddleware: ${count} checks passed.`);
 } finally {
   assert(path.basename(root).startsWith('yunqiao-middleware-'));

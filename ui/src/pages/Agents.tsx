@@ -81,7 +81,7 @@ export default function Agents({ state, reload, go }: PageProps) {
         <h3>{a.name}</h3>{found?.productName && <small className="hint">识别为 {found.productName}{found.version ? ` · ${found.version}` : ''}</small>}<div className="client-vendor">{a.vendor}<span>·</span>{a.category === 'desktop' ? '桌面应用' : a.category === 'cli' ? '命令行工具' : 'API / 服务'}</div>
         <p className="client-description">{a.description}</p>
         <div className="tag-list"><span className={`chip ${a.support === 'automatic' ? 'accent' : ''}`}>{a.support === 'automatic' ? '自动配置' : a.support === 'unsupported' ? '官方账号登录' : '手动接入'}</span>{st?.connected && <span className="chip ok ellipsis" title={st.model}>{st.model}</span>}{a.protocol && a.support !== 'unsupported' && <span className="chip">{PROTOCOL_TEXT[a.protocol] || a.protocol}</span>}</div>
-        <div className="client-card-actions"><button className="text-button" onClick={() => a.docsUrl ? call('app.openExternal', { url: a.docsUrl }) : setSelected(a)}>接入说明 <span>↗</span></button><div className="grow" />{st?.connected && <Btn variant="ghost" size="sm" onClick={() => { setRestoreFailure(null); setRestoring(a); }}>恢复</Btn>}<Btn variant={a.support === 'unsupported' ? 'default' : 'primary'} size="sm" onClick={() => setSelected(a)}>{a.support === 'unsupported' ? '查看说明' : st?.connected ? '更换配置' : '开始配置'} <span>→</span></Btn></div>
+        <div className="client-card-actions"><button className="text-button" onClick={() => a.docsUrl ? call('app.openExternal', { url: a.docsUrl }) : setSelected(a)}>接入说明 <span>↗</span></button><div className="grow" />{(st?.connected || st?.pendingReapply && st.backupPath) && <Btn variant="ghost" size="sm" onClick={() => { setRestoreFailure(null); setRestoring(a); }}>恢复</Btn>}<Btn variant={a.support === 'unsupported' ? 'default' : 'primary'} size="sm" onClick={() => setSelected(a)}>{a.support === 'unsupported' ? '查看说明' : st?.connected ? '更换配置' : '开始配置'} <span>→</span></Btn></div>
         {window.aurora && officialKind(a.id) && <button className="official-shortcut" onClick={() => setSignIn(a.id)}><Ico name="user" size={14} />{st?.connected || st?.pendingReapply ? '切回官方账号' : '官方账号登录'}<span className="grow" />→</button>}
         {relay && <button className="official-shortcut" onClick={() => { setReuse(true); setSelected(a); }}>
           <Ico name="route" size={14} />切回上次中转<span className="grow ellipsis" title={relay.choice.model}>{relay.provider.name}</span>→
@@ -94,7 +94,7 @@ export default function Agents({ state, reload, go }: PageProps) {
     {selected && <ConnectWizard agent={state.agentCatalog.find(agent => agent.id === selected.id) || selected} state={state} reload={reload}
       reuse={reuse} onClose={() => { setSelected(null); setReuse(false); }} />}
     {signIn && <OfficialAccountDialog kind={officialKind(signIn)!} agentId={signIn} state={state} reload={reload} onClose={() => setSignIn('')} />}
-    {restoring && <Modal title={`恢复 ${restoring.name} 的原配置`} sub="恢复接入前保存的配置备份。此操作会退出云桥的网关配置。" onClose={() => { if (!busy) setRestoring(null); }} foot={<><Btn disabled={busy} onClick={() => setRestoring(null)}>取消</Btn><Btn variant="primary" disabled={busy} onClick={async () => { setBusy(true); setRestoreFailure(null); try { const r = await call('agent.disconnect', { agentId: restoring.id }); if (!r.ok) { if (r.configApplied === true) setRestoreFailure(r); throw new Error(r.message); } await reload(); setRestoring(null); toast.push(r.message || '原配置已恢复，重启客户端后生效', 'ok'); } catch (e: any) { toast.push(e.message, 'bad'); } finally { setBusy(false); } }}>{busy ? '正在恢复配置…' : '恢复原配置'}</Btn></>}><div className="notice">{['codex-cli', 'chatgpt-desktop', 'codex-desktop'].includes(restoring.id) ? '先恢复原配置，再尝试整理对应历史。客户端运行中或历史处理暂未完成，都不影响配置恢复；保存工作并重启客户端后生效。' : '恢复后，请重启对应客户端。你的历史会话不受此操作影响。'}</div>{restoreFailure?.configApplied === true && <div className="notice warning" role="alert"><b>{restoreFailure.partialConfig ? '原配置只完成了部分恢复。' : restoreFailure.pendingReapply ? '原配置已恢复，但云桥连接记录未保存。' : '客户端配置已有更改，操作未完成。'}</b>{restoreFailure.partialConfig ? '已恢复的文件保持原样，没有自动改回当前网关配置。请退出客户端，核对以下路径，并按备份清单手动完成或调整恢复。' : restoreFailure.pendingReapply ? '已完成的配置恢复保持原样，不会自动改回网关设置。请退出客户端，检查实际配置，再按备份清单手动处理连接状态。' : '配置不会自动撤回。请退出客户端，按备份清单手动检查。'}{Array.isArray(restoreFailure.appliedFiles) && restoreFailure.appliedFiles.map((file: string, index: number) => <p className="mono muted" key={`${file}-${index}`}>{file}</p>)}{typeof restoreFailure.failedFile === 'string' && <p>发生问题的路径 <span className="mono muted">{restoreFailure.failedFile}</span></p>}{typeof restoreFailure.backup === 'string' && <p className="mono muted">备份清单 {restoreFailure.backup}</p>}</div>}</Modal>}
+    {restoring && <Modal title={`恢复 ${restoring.name} 的原配置`} sub="恢复本轮接入前的备份。若曾另建恢复点，恢复后可能仍会使用之前的网关或带回原文件的错误。" onClose={() => { if (!busy) setRestoring(null); }} foot={<><Btn disabled={busy} onClick={() => setRestoring(null)}>取消</Btn><Btn variant="primary" disabled={busy} onClick={async () => { setBusy(true); setRestoreFailure(null); try { const r = await call('agent.disconnect', { agentId: restoring.id }); if (!r.ok) { if (r.configApplied === true) setRestoreFailure(r); throw new Error(r.message); } await reload(); setRestoring(null); toast.push(r.message || '原配置已恢复，重启客户端后生效', 'ok'); } catch (e: any) { toast.push(e.message, 'bad'); } finally { setBusy(false); } }}>{busy ? '正在恢复配置…' : '恢复原配置'}</Btn></>}><div className="notice">{['codex-cli', 'chatgpt-desktop', 'codex-desktop'].includes(restoring.id) ? '先恢复原配置，再尝试整理对应历史。客户端运行中或历史处理暂未完成，都不影响配置恢复；保存工作并重启客户端后生效。' : '恢复后，请重启对应客户端。你的历史会话不受此操作影响。'}</div>{restoreFailure?.configApplied === true && <div className="notice warning" role="alert"><b>{restoreFailure.partialConfig ? '原配置只完成了部分恢复。' : restoreFailure.pendingReapply ? '原配置已恢复，但云桥连接记录未保存。' : '客户端配置已有更改，操作未完成。'}</b>{restoreFailure.partialConfig ? '已恢复的文件保持原样，没有自动改回当前网关配置。请退出客户端，核对以下路径，并按备份清单手动完成或调整恢复。' : restoreFailure.pendingReapply ? '已完成的配置恢复保持原样，不会自动改回网关设置。请退出客户端，检查实际配置，再按备份清单手动处理连接状态。' : '配置不会自动撤回。请退出客户端，按备份清单手动检查。'}{Array.isArray(restoreFailure.appliedFiles) && restoreFailure.appliedFiles.map((file: string, index: number) => <p className="mono muted" key={`${file}-${index}`}>{file}</p>)}{typeof restoreFailure.failedFile === 'string' && <p>发生问题的路径 <span className="mono muted">{restoreFailure.failedFile}</span></p>}{typeof restoreFailure.backup === 'string' && <p className="mono muted">备份清单 {restoreFailure.backup}</p>}</div>}</Modal>}
   </>;
 }
 
@@ -135,7 +135,7 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   const [stateRefreshBusy, setStateRefreshBusy] = useState(false);
   const [partialConfigFailure, setPartialConfigFailure] = useState<any>(null);
   const [error, setError] = useState('');
-  const [backupOffer, setBackupOffer] = useState<{ token: string; scope: string } | null>(null);
+  const [backupOffer, setBackupOffer] = useState<{ token: string; scope: string; rebuild: boolean } | null>(null);
   const [desktopDetection, setDesktopDetection] = useState<AgentDetection | null>(null);
   const [recoveryOperation, setRecoveryOperation] = useState<'detect' | 'select' | null>(null);
   const alive = useRef(true);
@@ -181,6 +181,7 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   const testRevision = JSON.stringify([provider?.name, provider?.enabled, provider?.baseUrl, provider?.format, provider?.proxy, provider?.headers, provider?.apiKeys, state.settings.proxy, state.gatewayUrl, state.settings.gatewayHost, state.settings.gatewayPort, state.settings.gatewayToken]);
   const previewScope = JSON.stringify([payload, testRevision]);
   const preview = review?.scope === previewScope ? review : null;
+  const rebuilding = preview?.files?.some((file: any) => file.rebuilt === true);
   const historyPreview = codex ? preview?.history : undefined;
   const preservedHistory = historyPreview?.preserved || 0;
   const skippedHistory = historyPreview?.skipped || 0;
@@ -229,7 +230,12 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   async function prepare(backupRecoveryToken?: string) {
     await ensureSelectedModel();
     const selection = backupRecoveryToken ? { ...payload, backupRecoveryToken } : payload;
-    const r = await call('agent.preview', selection); if (!r.ok) throw new Error(r.message || '无法生成配置预览');
+    setBackupOffer(null);
+    const r = await call('agent.preview', selection);
+    if (!r.ok) {
+      if (typeof r.backupRecoveryToken === 'string') setBackupOffer({ token: r.backupRecoveryToken, scope: previewScope, rebuild: r.canRebuildConfig === true });
+      throw new Error(r.message || '无法生成配置预览');
+    }
     setBackupOffer(null); setPreview({ ...r, selection, scope: previewScope }); setStep(2);
   }
   async function recoverDesktop(operation: 'detect' | 'select') {
@@ -255,12 +261,11 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   }
   async function apply() {
     let r: any;
-    setPartialConfigFailure(null);
     try {
       r = await call('agent.connect', { ...preview.selection, revision: preview.revision });
       if (!r.ok) {
         if (r.configApplied === true) setPartialConfigFailure(r);
-        setBackupOffer(codex && typeof r.backupRecoveryToken === 'string' ? { token: r.backupRecoveryToken, scope: previewScope } : null);
+        setBackupOffer(typeof r.backupRecoveryToken === 'string' ? { token: r.backupRecoveryToken, scope: previewScope, rebuild: false } : null);
         throw new Error(r.message || '应用失败');
       }
     }
@@ -281,23 +286,26 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   if (support === 'unsupported' && !codingDesktop) return <Modal title={agent.name} sub="客户端兼容性说明" onClose={onClose} foot={<><Btn onClick={onClose}>关闭</Btn>{agent.docsUrl && <Btn variant="primary" onClick={() => call('app.openExternal', { url: agent.docsUrl })}>打开官方说明 ↗</Btn>}</>}><div className="compatibility-info"><ClientMark id={agent.id} name={agent.name} /><h2>通过官方账号使用此客户端</h2><p>{agent.supportNote || agent.description}</p><p>如需自定义供应商，可选择支持自定义 API 的编程客户端或 API 工具。</p></div></Modal>;
   if (signIn) return <OfficialAccountDialog kind={officialKind(agent.id)!} agentId={agent.id} state={state} reload={reload} onClose={onClose} />;
   return <Modal title={`配置 ${agent.name}`} sub="选择供应商和模型，预览后再应用到客户端。" onClose={() => { if (!busy && !clientActionActive) onClose(); }} width={800} foot={<div style={{ width: '100%', minWidth: 0 }}>
-    <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 }}><Btn variant="ghost" disabled={busy || clientActionActive} onClick={onClose}>{result ? '完成' : '取消'}</Btn>{!result && step > 0 && <Btn disabled={busy} onClick={() => { setStep(step - 1); clearSelectionFeedback(); setError(''); }}>上一步</Btn>}{!result && step === 0 && <Btn variant="primary" disabled={busy || (!creating && !provider?.enabled)} onClick={() => run(async () => { if (creating) await saveNew(); else setStep(1); })}>{busy ? '保存中…' : creating ? '保存并选模型 →' : '下一步：选择模型 →'}</Btn>}{!result && step === 1 && <Btn variant="primary" disabled={busy || connectionTestActive || !chosenModel || !!modelIssue} onClick={() => run(prepare)}>{busy ? '生成预览…' : '预览配置 →'}</Btn>}{!result && step === 2 && preview && support === 'automatic' && <Btn variant="primary" disabled={busy} onClick={() => run(apply)}>{busy ? '正在保存配置…' : '保存配置'}</Btn>}</div></div>}>
+    <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 }}><Btn variant="ghost" disabled={busy || clientActionActive} onClick={onClose}>{result ? '完成' : '取消'}</Btn>{!result && step > 0 && <Btn disabled={busy} onClick={() => { setStep(step - 1); clearSelectionFeedback(); setError(''); }}>上一步</Btn>}{!result && step === 0 && <Btn variant="primary" disabled={busy || (!creating && !provider?.enabled)} onClick={() => run(async () => { if (creating) await saveNew(); else setStep(1); })}>{busy ? '保存中…' : creating ? '保存并选模型 →' : '下一步：选择模型 →'}</Btn>}{!result && step === 1 && <Btn variant="primary" disabled={busy || connectionTestActive || !chosenModel || !!modelIssue} onClick={() => run(prepare)}>{busy ? '生成预览…' : '预览配置 →'}</Btn>}{!result && step === 2 && preview && support === 'automatic' && <Btn variant="primary" disabled={busy} onClick={() => run(apply)}>{busy ? '正在保存配置…' : rebuilding ? '备份并全新写入' : '保存配置'}</Btn>}</div></div>}>
     <div className="wizard-steps">{['连接供应商', '选择模型', '预览并应用'].map((name, i) => <div key={name} className={step === i ? 'active' : step > i ? 'done' : ''}><span>{step > i ? '✓' : i + 1}</span>{name}</div>)}</div>
-    {error && <div className="notice warning" role="alert">{error}
+    {(error || partialConfigFailure?.configApplied && !result) && <div className="notice warning" role="alert">{error}
       {partialConfigFailure?.configApplied === true && <div className="config-preview" role="status">
         <p><b>{partialConfigFailure.partialConfig ? '客户端配置可能已部分写入，云桥没有自动恢复。' : '客户端配置已经写入，但云桥连接记录未完成保存。'}</b>{partialConfigFailure.partialConfig ? '' : '云桥不会自动回滚已写入配置。'}请先退出目标客户端并保留备份。需要恢复时，对照已写入文件清单和备份记录，手动将原文件副本复制回对应位置；不要重复提交配置。</p>
         {Array.isArray(partialConfigFailure.appliedFiles) && partialConfigFailure.appliedFiles.some((file: unknown) => typeof file === 'string') && <details><summary>查看已写入的文件</summary>{partialConfigFailure.appliedFiles.filter((file: unknown): file is string => typeof file === 'string').map((file: string, index: number) => <p className="mono muted" key={`${file}-${index}`}>{file}</p>)}</details>}
         {typeof partialConfigFailure.failedFile === 'string' && <p>失败路径 <span className="mono muted">{partialConfigFailure.failedFile}</span></p>}
         {(typeof partialConfigFailure.backup === 'string' || typeof partialConfigFailure.backupPath === 'string') && <details><summary>查看原始配置备份清单位置</summary><p className="mono muted">{partialConfigFailure.backup || partialConfigFailure.backupPath}</p></details>}
+        {partialConfigFailure.partialConfig && <p>清单中 backup 为 null 且 originalAbsent 为 true 的文件在接入前不存在。请先核对是否有新内容，再决定是否将它移出配置目录。重新配置前请记下本次清单位置。</p>}
         {partialConfigFailure.pendingReapply === true && <p>云桥连接记录尚未完成保存。检查或手动恢复配置后，请重新检测客户端状态，再预览并应用。</p>}
       </div>}
       {step === 1 && backupOffer?.scope === previewScope && <div>
-        <p>若要沿用当前配置，可另建恢复点。旧备份文件会保留；今后恢复本轮接入时，将还原到这次保存前的配置。</p>
-        <Btn disabled={busy || connectionTestActive} onClick={() => run(() => prepare(backupOffer.token))}>备份当前配置并重新预览</Btn>
+        {backupOffer.rebuild
+          ? <p>可以为无法合并的文件生成全新配置。先查看预览，确认保存时才会备份和写入。</p>
+          : <p>若要沿用当前配置，可另建恢复点。旧备份文件会保留。今后恢复本轮接入时，将还原到这次保存前的配置。</p>}
+        <Btn disabled={busy || connectionTestActive} onClick={() => run(() => prepare(backupOffer.token))}>{backupOffer.rebuild ? '预览全新配置' : '备份当前配置并重新预览'}</Btn>
       </div>}
     </div>}
     <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-    {result ? <div className="connection-success"><span><Ico name="check" size={32} /></span><h2>配置已保存，重启客户端后生效</h2>{result.message && result.message !== '配置已保存，重启客户端后生效' && <p>{result.message}</p>}{stateRefreshFailed && <div className="notice warning" role="alert"><span>配置已保存，但页面状态暂未刷新。可以重试读取当前状态，无需重复提交配置。</span><Btn size="sm" disabled={stateRefreshBusy} onClick={() => void refreshCommittedState()}>{stateRefreshBusy ? '正在读取…' : '重试读取状态'}</Btn></div>}{codex && result.history && <details className="config-preview" aria-label="历史会话处理结果"><summary>{result.history.status === 'completed' ? '历史处理已完成 · 查看详情' : result.history.status === 'failed' ? '历史处理未完成 · 配置已保存' : '历史稍后处理 · 配置已保存'}</summary><div role="status">
+    {result ? <div className="connection-success"><span><Ico name="check" size={32} /></span><h2>配置已保存，重启客户端后生效</h2>{result.message && result.message !== '配置已保存，重启客户端后生效' && <p>{result.message}</p>}{partialConfigFailure?.backup && partialConfigFailure.backup !== result.backup && <details className="config-preview"><summary>查看此前部分写入时的备份清单</summary><p className="mono muted">{partialConfigFailure.backup}</p></details>}{result.backup && <details className="config-preview"><summary>查看配置备份清单位置</summary><p className="mono muted">{result.backup}</p></details>}{stateRefreshFailed && <div className="notice warning" role="alert"><span>配置已保存，但页面状态暂未刷新。可以重试读取当前状态，无需重复提交配置。</span><Btn size="sm" disabled={stateRefreshBusy} onClick={() => void refreshCommittedState()}>{stateRefreshBusy ? '正在读取…' : '重试读取状态'}</Btn></div>}{codex && result.history && <details className="config-preview" aria-label="历史会话处理结果"><summary>{result.history.status === 'completed' ? '历史处理已完成 · 查看详情' : result.history.status === 'failed' ? '历史处理未完成 · 配置已保存' : '历史稍后处理 · 配置已保存'}</summary><div role="status">
       {result.history.status === 'completed' ? <>
         <p>已备份 {result.history.backedUp} 个会话文件{typeof result.history.indexBackedUp === 'number' ? `和 ${result.history.indexBackedUp} 个索引数据库` : ''}。</p>
         <p>已修复 {result.history.repaired} 个会话，{result.history.unchanged} 个无需修改。</p>
@@ -368,10 +376,15 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
           </>}
         </details>}
         {preview.warnings?.map((w: string, i: number) => <div className="notice warning" key={i}>{w}</div>)}
-        {agent.supportNote && <p className="muted">{agent.supportNote}</p>}
+        {rebuilding ? <div className="notice warning" role="alert"><div>
+          <b>仅重建以下无法合并的文件</b>
+          {preview.files.filter((file: any) => file.rebuilt).map((file: any) => <p className="mono" key={file.path}>{file.path}</p>)}
+          <p>这些文件中的原有设置（包括插件、权限和自定义模型）不会自动迁入。其余配置按预览合并。保存时先备份并核对原文件，备份失败则不替换。恢复备份也会带回原文件中的错误。</p>
+          {preview.selection.permissionMode === 'full-access' && <p>已选择完全访问。如果旧文件无法解析，将无法单独恢复原执行权限。可返回上一步改为保留权限。</p>}
+        </div></div> : agent.supportNote && <p className="muted">{agent.supportNote}</p>}
         {!state.detected[agent.id]?.installed && agent.downloads?.current?.startsWith('https://') &&
           <a href={agent.downloads.current} target="_blank" rel="noreferrer">官方安装入口 ↗</a>}
-        {preview.files?.map((f: any) => <details className="config-preview" key={f.path} open><summary>{f.existed ? '修改' : '新建'} · {f.path}</summary><div className="preview-columns"><div><label>当前配置</label><pre>{f.before || '此文件尚不存在'}</pre></div><div><label>应用后</label><pre>{f.after}</pre></div></div></details>)}
+        {preview.files?.map((f: any) => <details className="config-preview" key={f.path} open><summary>{f.rebuilt ? '全新写入' : f.existed ? '修改' : '新建'} · {f.path}</summary><div className="preview-columns"><div><label>当前配置</label><pre>{f.existed ? f.before || '空文件' : '此文件尚不存在'}</pre></div><div><label>应用后</label><pre>{f.after}</pre></div></div></details>)}
         {support === 'manual' && <ManualClientGuide agent={agent} preview={preview} selection={preview.selection} platform={state.platform} modelContextWindow={provider?.models.find(m => m.id === chosenModel)?.contextWindow} />}
         {support === 'automatic' && <div className="notice"><Ico name="shield" size={17} /><span>应用前自动备份原配置。{preview.requiresRestart ? '完成后请重启客户端。' : '配置生效方式以客户端为准。'}</span></div>}
       </>}

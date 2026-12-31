@@ -1,7 +1,8 @@
 /**
  * Gemini 原生协议（Gemini CLI / Antigravity 说这个）
  */
-import type { Block, IRRequest, IRResponse, Message, StreamEvent, ToolChoice } from '../types.js';
+import type { Block, IRRequest, IRResponse, Message, StreamEvent, ToolChoice, Usage } from '../types.js';
+import { mergeUsage } from './openaiUsage.js';
 import { blocksToText, msgId, openaiToolCallId, stableHash, tokenCount } from '../util.js';
 
 export function parseGeminiRequest(body: any): IRRequest {
@@ -208,12 +209,71 @@ function sanitizeGeminiSchema(schema: any): any {
   return rest;
 }
 
+// Native Gemini reports thoughts separately. The gateway's output counter,
+// like OpenAI's, includes them. Never add two cumulative SSE snapshots.
+class GeminiUsage {
+  private candidates?: number;
+  private thoughts?: number;
+  private prompt?: number;
+  private toolPrompt?: number;
+  private includesThoughts = false;
+  private cache?: number;
+
+  read(raw: any): Partial<Usage> {
+    // Some relays close streams with a zeroed usage object. Ignore empty
+    // corrections, while preserving a real zero on its first occurrence.
+    const counter = (value: unknown, previous?: number) => {
+      const count = tokenCount(value);
+      return count === 0 && previous ? undefined : count;
+    };
+    const inputTokens = counter(raw.promptTokenCount, this.prompt);
+    const cacheReadTokens = counter(raw.cachedContentTokenCount, this.cache);
+    const candidates = counter(raw.candidatesTokenCount, this.candidates);
+    const reasoningTokens = counter(raw.thoughtsTokenCount, this.thoughts);
+    const total = tokenCount(raw.totalTokenCount);
+    this.prompt = inputTokens ?? this.prompt;
+    this.cache = cacheReadTokens ?? this.cache;
+    this.toolPrompt = counter(raw.toolUsePromptTokenCount, this.toolPrompt) ?? this.toolPrompt;
+    this.candidates = candidates ?? this.candidates;
+    this.thoughts = reasoningTokens ?? this.thoughts;
+    const visible = this.candidates ?? 0, thoughts = this.thoughts ?? 0;
+    // A compatibility service may already include thoughts in its candidates
+    // count. Only accept that interpretation when the reported total proves it.
+    if (total && this.prompt !== undefined && thoughts > 0) {
+      this.includesThoughts = total === this.prompt + (this.toolPrompt ?? 0) + visible;
+    }
+    const outputTokens = this.candidates === undefined && this.thoughts === undefined
+      ? undefined : tokenCount(this.includesThoughts && visible >= thoughts ? visible : visible + thoughts);
+    return { inputTokens, cacheReadTokens, outputTokens, reasoningTokens };
+  }
+}
+
+function geminiCounters(usage: Partial<Usage>) {
+  const input = usage.inputTokens ?? 0, output = usage.outputTokens ?? 0;
+  const thoughts = usage.reasoningTokens !== undefined && usage.reasoningTokens <= output ? usage.reasoningTokens : undefined;
+  return {
+    promptTokenCount: input, candidatesTokenCount: output - (thoughts ?? 0), totalTokenCount: input + output,
+    ...(thoughts !== undefined && { thoughtsTokenCount: thoughts }),
+    ...(usage.cacheReadTokens !== undefined && { cachedContentTokenCount: usage.cacheReadTokens }),
+  };
+}
+
+/** Preserve opaque native fields but never deliver a tool call cut short by the token limit. */
+export function withoutTruncatedGeminiTools(json: any) {
+  if (!Array.isArray(json?.candidates)) return json;
+  for (const candidate of json.candidates) {
+    if (candidate?.finishReason !== 'MAX_TOKENS' || !Array.isArray(candidate.content?.parts)) continue;
+    candidate.content.parts = candidate.content.parts.filter((part: any) => !part?.functionCall);
+  }
+  return json;
+}
+
 export function parseGeminiResponse(json: any): IRResponse {
   const cand = json?.candidates?.[0] ?? {};
   const blocks: Block[] = [];
   for (const p of cand.content?.parts ?? []) {
     if (typeof p.text === 'string' && p.text) blocks.push({ type: p.thought ? 'thinking' : 'text', text: p.text });
-    else if (p.functionCall)
+    else if (p.functionCall && cand.finishReason !== 'MAX_TOKENS')
       blocks.push({
         type: 'tool_use',
         id: p.functionCall.id ?? openaiToolCallId(),
@@ -224,30 +284,62 @@ export function parseGeminiResponse(json: any): IRResponse {
           : {}),
       });
   }
-  const u = json?.usageMetadata ?? {};
+  const usage = new GeminiUsage().read(json?.usageMetadata ?? {});
   return {
     id: json?.responseId ?? msgId(),
     model: json?.modelVersion ?? '',
     blocks,
-    stopReason: blocks.some((b) => b.type === 'tool_use')
-      ? 'tool_use'
-      : cand.finishReason === 'MAX_TOKENS'
-        ? 'max_tokens'
-        : 'end_turn',
+    stopReason: cand.finishReason === 'MAX_TOKENS' ? 'max_tokens'
+      : blocks.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn',
     usage: {
-      inputTokens: tokenCount(u.promptTokenCount) ?? 0,
-      outputTokens: tokenCount(u.candidatesTokenCount) ?? 0,
-      cacheReadTokens: tokenCount(u.cachedContentTokenCount),
-      reasoningTokens: tokenCount(u.thoughtsTokenCount) ?? 0,
+      ...usage, inputTokens: usage.inputTokens ?? 0, outputTokens: usage.outputTokens ?? 0,
     },
   };
 }
 
 export class GeminiStreamDecoder {
+  private counters = new GeminiUsage();
+  private pending = new Map<number, { calls: any[]; bytes: number }>();
+  private pendingBytes = 0;
   private started = false;
   private textIdx = 1;
   private toolIdx = 2;
   private sentTool = false;
+
+  constructor(private onNativeFrame?: (frame: any) => void) {}
+
+  // A later frame can report MAX_TOKENS even when earlier tool arguments
+  // look complete. Keep normal text live, but wait for each candidate's end.
+  private gateCalls(frame: any) {
+    if (!Array.isArray(frame?.candidates)) return;
+    withoutTruncatedGeminiTools(frame);
+    for (const [position, candidate] of frame.candidates.entries()) {
+      if (!candidate) continue;
+      const index = candidate.index ?? position;
+      const pending = this.pending.get(index) ?? { calls: [], bytes: 0 };
+      const parts = Array.isArray(candidate.content?.parts) ? candidate.content.parts : [];
+      if (candidate.finishReason) {
+        if (!pending.calls.length) continue;
+        if (candidate.finishReason === 'STOP') {
+          candidate.content = { role: 'model', ...candidate.content, parts: [...pending.calls, ...parts] };
+        }
+        this.pendingBytes -= pending.bytes;
+        this.pending.delete(index);
+        continue;
+      }
+      if (!parts.some((part: any) => part?.functionCall)) continue;
+      candidate.content.parts = parts.filter((part: any) => {
+        if (!part?.functionCall) return true;
+        const size = Buffer.byteLength(JSON.stringify(part));
+        pending.bytes += size;
+        this.pendingBytes += size;
+        if (this.pendingBytes > 8 * 1024 * 1024) throw new Error('Gemini 流式工具参数超出缓存上限');
+        pending.calls.push(part);
+        return false;
+      });
+      this.pending.set(index, pending);
+    }
+  }
 
   push(_e: string | undefined, data: string): StreamEvent[] {
     if (!data || data === '[DONE]') return [];
@@ -258,7 +350,15 @@ export class GeminiStreamDecoder {
       return [];
     }
     const out: StreamEvent[] = [];
-    if (j.error) return [{ type: 'error', message: j.error.message ?? '上游返回流式错误' }];
+    if (!j || typeof j !== 'object') return out;
+    if (j.error) {
+      this.pending.clear();
+      this.pendingBytes = 0;
+      this.onNativeFrame?.({ error: j.error });
+      return [{ type: 'error', message: j.error.message ?? '上游返回流式错误' }];
+    }
+    this.gateCalls(j);
+    this.onNativeFrame?.(j);
     if (!this.started) {
       this.started = true;
       out.push({ type: 'start', id: j.responseId ?? msgId(), model: j.modelVersion ?? '' });
@@ -281,15 +381,7 @@ export class GeminiStreamDecoder {
         this.sentTool = true;
       }
     }
-    if (j.usageMetadata)
-      out.push({
-        type: 'usage',
-        usage: {
-          inputTokens: tokenCount(j.usageMetadata.promptTokenCount),
-          cacheReadTokens: tokenCount(j.usageMetadata.cachedContentTokenCount),
-          outputTokens: tokenCount(j.usageMetadata.candidatesTokenCount),
-        },
-      });
+    if (j.usageMetadata) out.push({ type: 'usage', usage: this.counters.read(j.usageMetadata) });
     if (cand?.finishReason) {
       const r = cand.finishReason;
       out.push({
@@ -305,7 +397,7 @@ export class GeminiStreamDecoder {
 export class GeminiStreamEncoder {
   error?: string;
   private toolParts = new Map<number, { id: string; name: string; json: string; thoughtSignature?: string }>();
-  private usage: any = null;
+  private usage?: Partial<Usage>;
   private finish = 'STOP';
   private completed = false;
 
@@ -326,11 +418,7 @@ export class GeminiStreamEncoder {
         return '';
       }
       case 'usage':
-        this.usage = {
-          promptTokenCount: e.usage.inputTokens ?? this.usage?.promptTokenCount ?? 0,
-          candidatesTokenCount: e.usage.outputTokens ?? this.usage?.candidatesTokenCount ?? 0,
-          cachedContentTokenCount: e.usage.cacheReadTokens ?? this.usage?.cachedContentTokenCount ?? 0,
-        };
+        this.usage = mergeUsage(this.usage, e.usage);
         return '';
       case 'stop':
         this.finish = e.stopReason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP';
@@ -346,7 +434,7 @@ export class GeminiStreamEncoder {
   private emit(parts: any[]): string {
     const payload: any = {
       candidates: [{ content: { role: 'model', parts }, index: 0 }],
-      ...(this.usage ? { usageMetadata: this.usage } : {}),
+      ...(this.usage ? { usageMetadata: geminiCounters(this.usage) } : {}),
     };
     return `data: ${JSON.stringify(payload)}\n\n`;
   }
@@ -356,6 +444,7 @@ export class GeminiStreamEncoder {
     this.completed = true;
     let out = '';
     const parts: any[] = [];
+    if (this.finish === 'MAX_TOKENS') this.toolParts.clear();
     for (const tool of this.toolParts.values()) {
       try {
         parts.push({
@@ -376,7 +465,7 @@ export class GeminiStreamEncoder {
           index: 0,
         },
       ],
-      ...(this.usage ? { usageMetadata: this.usage } : {}),
+      ...(this.usage ? { usageMetadata: geminiCounters(this.usage) } : {}),
     })}\n\n`;
     return out;
   }
@@ -386,7 +475,7 @@ export function buildGeminiResponse(res: IRResponse): any {
   const parts: any[] = [];
   for (const b of res.blocks) {
     if (b.type === 'text') parts.push({ text: b.text });
-    else if (b.type === 'tool_use') parts.push({
+    else if (b.type === 'tool_use' && res.stopReason !== 'max_tokens') parts.push({
       functionCall: { id: b.id, name: b.name, args: b.input ?? {} },
       ...(b.thoughtSignature ? { thoughtSignature: b.thoughtSignature } : {}),
     });
@@ -399,10 +488,6 @@ export function buildGeminiResponse(res: IRResponse): any {
         index: 0,
       },
     ],
-    usageMetadata: {
-      promptTokenCount: res.usage.inputTokens,
-      candidatesTokenCount: res.usage.outputTokens,
-      totalTokenCount: res.usage.inputTokens + res.usage.outputTokens,
-    },
+    usageMetadata: geminiCounters(res.usage),
   };
 }

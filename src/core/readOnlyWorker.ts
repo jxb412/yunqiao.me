@@ -13,8 +13,7 @@ if (parentPort) {
     switch (workerData?.job) {
       case 'sessions.scan': value = scanSessions(); break;
       case 'sessions.read': value = readSession(input.path); break;
-      case 'sessions.export': value = input.summary ? exportSessionMarkdown(input.summary)
-        : readSession(input.path).map(m => `## ${m.role}\n\n${m.text}\n`).join('\n'); break;
+      case 'sessions.export': value = exportSessionMarkdown(input.summary ?? input.path); break;
       case 'codex.assets': value = listCodexAssets(); break;
       case 'usage.codexLocal': value = codexLocalUsage(input.storeDir, input.days); break;
       case 'desktop.detect': value = detectCodingDesktop(input?.exePath); break;

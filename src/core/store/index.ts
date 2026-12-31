@@ -82,7 +82,7 @@ function uniqueGroupNames(groups: RoutingGroup[]): void {
 function validUsageRecord(record: any): record is UsageRecord {
   return !!record && typeof record === 'object'
     && ['ts', 'agent', 'providerId', 'providerName', 'model', 'requestId'].every(field => typeof record[field] === 'string')
-    && /^\d{4}-\d{2}-\d{2}T/.test(record.ts)
+    && /^\d{4}-\d{2}-\d{2}T/.test(record.ts) && Number.isFinite(Date.parse(record.ts))
     && ['status', 'inputTokens', 'outputTokens', 'cacheRead', 'cacheWrite', 'cost', 'latencyMs', 'attempts']
       .every(field => typeof record[field] === 'number' && Number.isFinite(record[field]) && record[field] >= 0);
 }
@@ -512,12 +512,14 @@ export class AuroraStore {
     return { day: dayKey(yesterday), records, unreadableFiles };
   }
 
-  recentRequestsWithStatus(limit = 200): { records: UsageRecord[]; unreadableFiles: number } {
+  recentRequestsWithStatus(limit = 200, days: unknown = 7): { records: UsageRecord[]; unreadableFiles: number } {
     const maximum = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 200)));
+    // Overview and client status callers use the original seven-day lookback.
+    const span = days === 14 || days === 30 ? days : 7;
     const today = new Date(Date.now());
     const out: UsageRecord[] = [];
     let unreadableFiles = 0;
-    for (let i = 0; i < 7 && out.length < maximum; i++) {
+    for (let i = 0; i < span && out.length < maximum; i++) {
       const file = path.join(this.usageDir, `${usageDate(today, i)}.jsonl`);
       const result = new JsonLines(file).readWithStatus(maximum - out.length, validUsageRecord);
       if (result.error) { unreadableFiles++; continue; }
@@ -566,7 +568,7 @@ export class AuroraStore {
     return structuredClone(snapshot);
   }
 
-  importAll(data: any): void {
+  importAll(data: any): { disabledPluginIds: string[] } {
     if (!data || data.version !== 1 || !Array.isArray(data.providers) || !Array.isArray(data.groups) || !Array.isArray(data.plugins) || !isRecord(data.settings)) throw new Error('这不是受支持的云桥配置备份');
     if (data.agents !== undefined && !isRecord(data.agents)) throw new Error('备份中的客户端列表必须是 JSON 对象');
     const providers = data.providers.map((p: Provider) => validateProvider(p));
@@ -584,12 +586,23 @@ export class AuroraStore {
     const settings: Settings = { ...DEFAULT_SETTINGS(), ...data.settings, updateUrl: GITHUB_RELEASE_API, autoSyncModels: true, connectionUpdatedAt: importedAt, updatedAt: importedAt };
     if (!settings.gatewayToken) settings.gatewayToken = randomBytes(24).toString('hex');
     this.validateSettings(settings);
-    const plugins = data.plugins as PluginRecord[];
-    if (new Set(plugins.map(plugin => plugin?.id)).size !== plugins.length) throw new Error('备份中的插件 ID 重复');
-    for (const plugin of plugins) {
+    const importedPlugins = data.plugins as PluginRecord[];
+    if (new Set(importedPlugins.map(plugin => plugin?.id)).size !== importedPlugins.length) throw new Error('备份中的插件 ID 重复');
+    const disabledPluginIds: string[] = [];
+    const plugins = importedPlugins.map(plugin => {
       if (!plugin || !validId(plugin.id) || typeof plugin.name !== 'string' || typeof plugin.enabled !== 'boolean' || (plugin.code !== undefined && typeof plugin.code !== 'string')) throw new Error('备份中的插件配置无效');
       if (plugin.builtin && !['model-map', 'system-prompt', 'word-guard', 'param-override', 'token-budget'].includes(plugin.id)) throw new Error('备份包含未知的内置插件');
-    }
+      // Keep a legacy plugin's options and code editable. Only disable enabled
+      // entries rejected by the editor; validation does not execute plugin code.
+      if (plugin.enabled) {
+        try { validatePluginConfiguration(plugin); }
+        catch {
+          disabledPluginIds.push(plugin.id);
+          return { ...plugin, enabled: false };
+        }
+      }
+      return plugin;
+    });
     // Importing settings does not write client files. Keep bindings for reapplication, without claiming they are live.
     const localAgents = this.listAgents();
     const agents: Record<string, AgentState> = Object.fromEntries(Object.entries(localAgents).map(([id, value]) => [id, { ...value, connected: false, pendingReapply: !!(value.backupPath && (value.connected || value.pendingReapply)) }]));
@@ -616,6 +629,7 @@ export class AuroraStore {
       { file: this.agents, before: localAgents, after: agents },
     ]);
     clearAllMiddlewareStatus(this);
+    return { disabledPluginIds };
   }
 }
 

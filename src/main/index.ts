@@ -237,15 +237,19 @@ async function handleAction(action: string, payload: any) {
       const confirm = await dialog.showMessageBox({ type: 'question', buttons: ['取消', '导入并替换'], defaultId: 0, cancelId: 0, message: '用备份中的配置替换当前配置？', detail: '当前配置会先备份到本地数据目录。' });
       if (confirm.response !== 1) return { ok: false };
       writeConfigBackup(path.join(store.dir, `before-import-${Date.now()}-${randomUUID()}.json`), store.exportAll());
-      store.importAll(data);
+      const { disabledPluginIds } = store.importAll(data);
+      const warnings: string[] = [];
+      if (disabledPluginIds.length) {
+        warnings.push(`已停用 ${disabledPluginIds.length} 个配置无效的插件，原参数和代码已保留。请到「插件中心 → 网关中间件」检查后重新启用。`);
+      }
       refreshLocalClients(true);
       applyLoginItem(store.getSettings().launchAtLogin);
       try { await ensureGateway(); }
       catch (error) {
         const reason = error instanceof Error ? error.message : '请检查网关监听设置。';
-        return { ok: true, path: r.filePaths[0], warning: `配置已导入，网关未能启动：${reason}` };
+        warnings.push(`网关未能启动：${reason}`);
       }
-      return { ok: true, path: r.filePaths[0] };
+      return { ok: true, path: r.filePaths[0], ...(warnings.length ? { warning: '配置已导入，' + warnings.join(' ') } : {}) };
     }
     case 'app.chooseDataDir': { const r = await dialog.showOpenDialog({ properties: ['openDirectory'] }); if (r.canceled || !r.filePaths[0]) return { ok: false }; setDataDir(r.filePaths[0]); store = getStore(); refreshLocalClients(true); await ensureGateway(); return { ok: true, dir: store.dir }; }
     case 'app.quit': app.quit(); return { ok: true };

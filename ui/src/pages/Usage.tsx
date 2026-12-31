@@ -12,7 +12,7 @@ export default function Usage({ state }: PageProps) {
   const [tab, setTab] = useState<'overview' | 'requests'>('overview');
   const [live, setLive] = useState<any[]>([]);
   const [summaryError, setSummaryError] = useState('');
-  const [recentIncomplete, setRecentIncomplete] = useState(false);
+  const [recentStatus, setRecentStatus] = useState<'pending' | 'incomplete' | 'ready'>('pending');
   const [liveError, setLiveError] = useState('');
   const loadSequence = useRef(0);
   const mounted = useRef(false);
@@ -28,19 +28,22 @@ export default function Usage({ state }: PageProps) {
           if (sequence === loadSequence.current) {
             setSummary(result.summary);
             setRecent(result.recent);
-            setRecentIncomplete(result.summary.readIncomplete === true);
+            setRecentStatus(result.summary.readIncomplete ? 'incomplete' : 'ready');
             setSummaryError(result.summary.readWarning || '');
           }
         } catch (error: any) {
-          if (sequence === loadSequence.current) setSummaryError(`昨日用量读取失败：${error.message || error}`);
+          if (sequence === loadSequence.current) {
+            setRecentStatus('incomplete');
+            setSummaryError(`昨日用量读取失败：${error.message || error}`);
+          }
         }
         return;
       }
-      const [sum, requests] = await Promise.allSettled([call<UsageSummary>('usage.summary', { days: range }), call<UsageRecord[]>('usage.recent')]);
+      const [sum, requests] = await Promise.allSettled([call<UsageSummary>('usage.summary', { days: range }), call<UsageRecord[]>('usage.recent', { days: range })]);
       if (!mounted.current || sequence !== loadSequence.current) return;
       if (sum.status === 'fulfilled') setSummary(sum.value);
-      if (requests.status === 'fulfilled') { setRecent(requests.value); setRecentIncomplete(false); }
-      else setRecentIncomplete(true);
+      if (requests.status === 'fulfilled') { setRecent(requests.value); setRecentStatus('ready'); }
+      else setRecentStatus('incomplete');
       setSummaryError([sum.status === 'rejected' ? `用量统计：${sum.reason?.message || '读取失败'}` : sum.value?.readWarning || '', requests.status === 'rejected' ? `请求日志：${requests.reason?.message || '读取失败'}` : ''].filter(Boolean).join('；'));
     })().finally(() => { if (summaryFlight.current === flight) summaryFlight.current = null; });
     summaryFlight.current = flight;
@@ -53,7 +56,7 @@ export default function Usage({ state }: PageProps) {
     setLive([]);
     setSummary(null);
     setRecent([]);
-    setRecentIncomplete(false);
+    setRecentStatus('pending');
     setSummaryError('');
     setLiveError('');
     void load();
@@ -70,6 +73,8 @@ export default function Usage({ state }: PageProps) {
 
   const maxCost = Math.max(0.01, ...(summary?.byDay ?? []).map((d) => d.cost));
   const summaryComplete = !!summary && !summary.readIncomplete;
+  const recentIncomplete = summary?.readIncomplete || recentStatus === 'incomplete';
+  const recentCount = recent.length || (recentIncomplete || recentStatus === 'pending' ? '—' : 0);
 
   return (
     <>
@@ -125,7 +130,7 @@ export default function Usage({ state }: PageProps) {
           概览
         </button>
         <button className={tab === 'requests' ? 'on' : ''} onClick={() => setTab('requests')}>
-          请求日志 ({recent.length})
+          请求日志 ({recentCount})
         </button>
       </div>
 
@@ -198,10 +203,13 @@ export default function Usage({ state }: PageProps) {
         </div>
       ) : (
         <div className="card" style={{ padding: 0, overflowX: 'auto' }}>
-          {recent.length === 0 ? (
-            <Empty icon="📊" title={summary?.readIncomplete || recentIncomplete ? '请求记录读取不完整' : range === 'yesterday' ? '昨天没有网关请求记录' : '还没有网关请求记录'} hint={summary?.readIncomplete || recentIncomplete ? '部分用量日志无法读取，请查看上方提示后重试。' : range === 'yesterday' ? '按运行云桥的电脑的本地日期统计，仅包含经过网关的请求，不包含直连请求。' : '这里只记录经过云桥网关的请求，不包含直连请求。查看 Codex 直连用量，请在云桥桌面端切换到「本机 Codex」。'} />
+          {recentStatus === 'pending' ? (
+            <p className="hint" role="status" style={{ padding: 16 }}>正在读取请求记录…</p>
+          ) : recent.length === 0 ? (
+            <Empty icon="📊" title={recentIncomplete ? '请求记录读取不完整' : range === 'yesterday' ? '昨天没有网关请求记录' : '还没有网关请求记录'} hint={recentIncomplete ? '部分用量日志无法读取，请查看上方提示后重试。' : range === 'yesterday' ? '按运行云桥的电脑的本地日期统计，仅包含经过网关的请求，不包含直连请求。' : '这里只记录经过云桥网关的请求，不包含直连请求。查看 Codex 直连用量，请在云桥桌面端切换到「本机 Codex」。'} />
           ) : (
             <table className="tbl">
+              {recent.length >= 200 && <caption className="hint" style={{ padding: 10 }}>仅显示所选时间范围内最近 200 条请求。</caption>}
               <thead>
                 <tr>
                   <th style={{ width: 78 }}>时间</th>

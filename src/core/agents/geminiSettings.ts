@@ -1,9 +1,10 @@
 import { applyEdits, getNodeValue, modify, parseTree, type Node, type ParseError } from 'jsonc-parser/lib/esm/main.js';
+import { ConfigFormatError } from './configMerge.js';
 
 function settingsTree(text: string): Node {
   const errors: ParseError[] = [];
   const root = parseTree(text, errors, { allowTrailingComma: false });
-  if (errors.length || root?.type !== 'object') throw new Error('Gemini CLI 的 settings.json 应为 JSON 对象。可以使用注释，请检查是否有尾逗号或其他语法错误。');
+  if (errors.length || root?.type !== 'object') throw new ConfigFormatError('Gemini CLI 的 settings.json 应为 JSON 对象。可以使用注释，请检查是否有尾逗号或其他语法错误。');
   return root;
 }
 
@@ -27,7 +28,7 @@ function addField(text: string, parent: Node, keys: string[], value: string): st
 function setField(text: string, root: Node, keys: string[], value: string): string {
   let parent = root;
   for (const [index, key] of keys.entries()) {
-    if (parent.type !== 'object') throw new Error(`Gemini CLI 配置项 ${keys.slice(0, index).join('.')} 必须是对象，请检查原配置。`);
+    if (parent.type !== 'object') throw new ConfigFormatError(`Gemini CLI 配置项 ${keys.slice(0, index).join('.')} 必须是对象，请检查原配置。`);
     const child = parent.children?.findLast(property => property.children?.[0].value === key)?.children?.[1];
     if (!child) return addField(text, parent, keys.slice(index), value);
     if (index === keys.length - 1) {

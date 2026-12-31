@@ -61,6 +61,14 @@ def main():
             {'role': 'assistant', 'text': f"{item['title']}：原始回答"},
         ] for item in sessions
     }
+    sessions[1]['messageCount'] = 401
+    messages[sessions[1]['path']] = [
+        {'role': 'tool', 'text': '文件读取结果'},
+        *({'role': 'user', 'text': str(i)} for i in range(2, 401)),
+    ]
+    messages[sessions[1]['path']][-1]['previewLimit'] = 'messages'
+    messages[sessions[2]['path']][-1]['previewLimit'] = 'bytes'
+    messages[sessions[6]['path']] = []
     fixture = {'sessions': sessions, 'messages': messages}
 
     def passed(label):
@@ -133,6 +141,16 @@ window.aurora={invoke:async(action,payload={})=>{
                 expect(detail.get_by_role('button', name='复制恢复命令', exact=True)).to_be_enabled()
                 passed('Unknown provider detail explains historical uncertainty while normal CLI content remains readable')
 
+                row('Claude 明确记录供应商').click()
+                expect(detail.locator('.chat-msg.tool .who')).to_have_text('工具')
+                expect(detail.get_by_role('status')).to_contain_text('前 400 条')
+                expect(detail.get_by_role('status')).to_contain_text('2,000')
+                row('Codex 原始区域').click()
+                expect(detail.get_by_role('status')).to_contain_text('文件读取上限')
+                row('Claude 未记录供应商').click()
+                expect(detail.get_by_role('status')).to_have_count(0)
+                passed('Tool role and actual preview limits display correctly and clear when switching sessions')
+
                 source.select_option(THIRD_PARTY_SOURCE)
                 expect(rows).to_have_count(2)
                 expect(row('第三方桌面会话记录')).to_be_visible()
@@ -186,6 +204,7 @@ window.aurora={invoke:async(action,payload={})=>{
                 assert '官方桌面可读会话：原始回答' in markdown and OFFICIAL_SOURCE in markdown
                 assert MISSING_NOTE not in markdown and AMBIGUOUS_NOTE not in markdown
                 row('CLI 明确不可恢复').click()
+                expect(detail).to_contain_text('在本次读取范围内未找到')
                 expect(detail.get_by_role('button', name='复制恢复命令', exact=True)).to_be_disabled()
                 assert page.evaluate("window.calls.filter(c=>c.action==='sessions.resume').length") == 0
                 passed('Ambiguous content is explained and every Desktop or explicitly non-resumable record blocks CLI resume')
