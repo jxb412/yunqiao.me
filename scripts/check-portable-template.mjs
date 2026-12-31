@@ -14,8 +14,13 @@ try {
   const library = `app-builder-lib@${JSON.parse(read(manifest)).version}`;
   const templatePath = join(dirname(manifest), 'templates/nsis/portable.nsi');
   const template = read(templatePath);
-  const patchPath = JSON.parse(read(join(project, 'package.json'))).pnpm.patchedDependencies[library];
+  const settings = JSON.parse(read(join(project, 'package.json')));
+  const patchPath = settings.pnpm.patchedDependencies[library];
   if (!patchPath) throw new Error(`No portable launcher patch is pinned for ${library} (${manifest}).`);
+  // On this pinned builder, portable.useZip embeds the application with NSIS
+  // File /r. The default 7z path stages a second full copy in TEMP on startup.
+  if (settings.build.portable.useZip !== true || settings.build.portable.unpackDirName !== true
+      || !template.includes('File /r "${APP_DIR_64}\\*.*"')) throw new Error('Expected direct extraction into a private portable directory.');
 
   // Compare the resulting lines of every hunk, including context around deletions.
   // Older shared installs have the same version and cleanup code but no startup lock.

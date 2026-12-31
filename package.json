@@ -90,6 +90,7 @@
     },
     "portable": {
       "artifactName": "YunQiaoAI-${version}-win-x64-portable.${ext}",
+      "useZip": true,
       "unpackDirName": true,
       "splashImage": "build/portable-splash.bmp"
     },
