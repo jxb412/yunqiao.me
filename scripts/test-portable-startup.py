@@ -290,10 +290,11 @@ class ExtractionWatcher:
                         if candidate.is_dir() and (candidate.name == 'app' or executable.is_file()):
                             with self.lock:
                                 key = windows_path_identity(candidate.resolve())
-                                record = self.seen.setdefault(key, {'observedPath': str(candidate), 'firstSeen': time.monotonic(), 'executableSeen': False, 'archiveSeen': False})
+                                record = self.seen.setdefault(key, {'observedPath': str(candidate), 'firstSeen': time.monotonic(), 'executableSeen': False, 'archiveSeen': False, 'stagingSeen': False})
                                 record['executableSeen'] |= executable.is_file()
                                 if not record['archiveSeen']:
                                     record['archiveSeen'] = any((candidate.parent / name).is_file() for name in ('app-64.7z', 'app-64.zip'))
+                                record['stagingSeen'] |= (candidate.parent / '7z-out').is_dir()
                     except OSError:
                         pass  # A losing portable launcher can remove its directory during enumeration.
             self.stop.wait(.02)
@@ -444,7 +445,8 @@ def main():
             seen = watcher.records()
             assert len(seen) == 2, f'Concurrent launches must have two distinct extraction directories: {seen}'
             assert all(record['executableSeen'] for record in seen.values()), f'Both extracted executables must be observed: {seen}'
-            assert all(record['archiveSeen'] for record in seen.values()), f'Each runtime must have its own embedded archive: {seen}'
+            assert not any(record['archiveSeen'] or record['stagingSeen'] for record in seen.values()), f'Direct extraction unexpectedly staged a second copy: {seen}'
+            report['checks'].append('Both portable launches extract directly without staging another archive or 7z-out directory')
             assert startup_lock_file.read_bytes() == sentinel, 'Startup lock acquisition altered the existing file'
             assert runtime_key in seen, 'Live runtime is missing from extraction observations'
             other = next(Path(record['observedPath']) for key, record in seen.items() if key != runtime_key)
