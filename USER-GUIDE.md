@@ -1,6 +1,6 @@
 # 云桥 AI · yunqiao.me 使用指南
 
-本指南更新于 **2026 年 12 月 31 日**，说明当前源码的使用流程。Windows 与 macOS 安装包见 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/latest)，具体版本以发布页为准。安装包选择和首次打开方法见[安装说明](INSTALLATION.md)。
+本指南更新于 **2027 年 1 月 1 日**，说明当前源码的使用流程。Windows 与 macOS 安装包见 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/latest)，具体版本以发布页为准。安装包选择和首次打开方法见[安装说明](INSTALLATION.md)。
 
 本地客户端识别、历史和资源扫描在后台进行，扫描期间可以切换到其他页面。离开页面后，之前的读取结果不会覆盖当前页面；返回需要重新读取的页面时，请等待该页扫描完成。模型与会话列表分批展示，加载更多或展开长消息不会改动原始数据。
 
