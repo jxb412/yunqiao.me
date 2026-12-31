@@ -29,6 +29,12 @@ export class ResponsePhaseStream {
     let out = '', match: RegExpExecArray | null;
     while ((match = /\r?\n\r?\n/.exec(this.buffer))) {
       const raw = this.buffer.slice(0, match.index + match[0].length); this.buffer = this.buffer.slice(raw.length);
+      // SSE can signal an explicit error without a JSON type discriminator.
+      // Keep the pending message before the error, without implying completion.
+      if (this.pending && raw.split(/\r?\n/).some(line => /^event: ?error$/.test(line))) {
+        out += this.release() + raw;
+        continue;
+      }
       let value: any;
       try { value = JSON.parse(raw.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n')); }
       catch {
