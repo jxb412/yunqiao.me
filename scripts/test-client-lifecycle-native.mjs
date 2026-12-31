@@ -64,8 +64,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Threading;
 internal static class WindowlessFixture {
-  [STAThread] private static void Main() {
-    string root = AppDomain.CurrentDomain.BaseDirectory;
+  [STAThread] private static void Main(string[] args) {
+    string root = Array.IndexOf(args, "--fixture-cwd") >= 0 ? Environment.CurrentDirectory : AppDomain.CurrentDomain.BaseDirectory;
     string pid = Process.GetCurrentProcess().Id.ToString();
     File.AppendAllText(Path.Combine(root, "launches.txt"), pid + Environment.NewLine);
     File.WriteAllText(Path.Combine(root, "ready.txt"), pid);
@@ -184,6 +184,46 @@ try {
   assert.equal(await runtime.closeProcess(codexTarget, privateInstance), 'changed');
   assert(alive(sentinel));
   console.log('PASS default restart excludes a managed Codex window and native close rechecks its marker'); passed++;
+  const desktop = fixture('isolated profile test');
+  desktop.exe = path.join(desktop.dir, 'ChatGPT.exe');
+  fs.copyFileSync(selected.exe, desktop.exe);
+  const machine = await runtime.resolveTarget('chatgpt-desktop', { ...detected, command: desktop.exe });
+  const profileTarget = { ...machine, aumid: 'OpenAI.Codex_test!Desktop' };
+  const standard = path.join(temporaryRoot, 'AppData', 'Roaming', 'Codex');
+  const packaged = path.join(temporaryRoot, 'AppData', 'Local', 'Packages', 'OpenAI.Codex_test', 'LocalCache', 'Roaming', 'Codex', 'web', 'Codex');
+  const custom = path.join(standard, 'separate 资料');
+  fs.mkdirSync(custom, { recursive: true });
+  fs.mkdirSync(packaged, { recursive: true });
+  const alias = path.join(temporaryRoot, 'linked default');
+  fs.symlinkSync(standard, alias, 'junction');
+  const profiles = [
+    [true, '--remote-debugging-port=9333'],
+    [true, '--user-data-dir', standard],
+    [true, '--user-data-dir=' + packaged],
+    [true, '--user-data-dir=' + alias],
+    [false, '--user-data-dir', custom],
+    [false, '--USER-DATA-DIR=' + custom],
+    [false, '--user-data-dir=' + standard, '--user-data-dir=' + custom],
+    [false, '--user-data-dir='],
+    [false, '--user-data-dir'],
+  ];
+  const expected = [], excluded = [];
+  for (const [index, [isDefault, ...args]] of profiles.entries()) {
+    const profile = fixture('profile-' + index);
+    profile.exe = desktop.exe;
+    await startSentinel(profile, ['--fixture-cwd', ...args]);
+    (isDefault ? expected : excluded).push(Number(read(profile.ready)));
+  }
+  const projection = await runtime.listProcesses(profileTarget);
+  assert.equal(projection.uncertain, false);
+  assert.deepEqual(projection.processes.map(item => item.pid).sort(), expected.sort());
+  assert(!JSON.stringify(projection).includes('--user-data-dir'));
+  const unrestricted = await runtime.listProcesses({ ...machine, agentId: 'claude-desktop' });
+  const independent = unrestricted.processes.find(item => item.pid === excluded[0]);
+  assert(independent && independent.executable === desktop.exe);
+  assert.equal(await runtime.closeProcess(profileTarget, independent), 'changed');
+  for (const pid of excluded) assert(process.kill(pid, 0));
+  console.log('PASS default, plugin, MSIX and junction profiles survive filtering while separate Windows profile switches never enter the restart set'); passed++;
   const first = await lifecycle.restartClient({ agentId: 'claude-desktop' });
   assert.equal(first.ok, true, first.message); assert.equal(first.operation, 'started');
   await waitFor(() => alive(selected), 'Selected private fixture did not start');

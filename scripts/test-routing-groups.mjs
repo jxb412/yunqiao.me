@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { createRequire } from 'node:module';
 import { build } from 'esbuild';
 
@@ -25,8 +26,20 @@ const upstream = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: behavior.error || { message: 'fixture upstream failure' } })); return;
   }
   if (behavior.invalidJson) { res.writeHead(200, { 'content-type': 'application/json' }); res.end('invalid JSON fixture'); return; }
+  if (behavior.malformedArguments) {
+    const invoke = (id, args) => ({ id, type: 'function', function: { name: 'lookup', arguments: args } });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { tool_calls: [invoke('valid','{}'), invoke('invalid','{"broken":')] },
+      finish_reason: 'tool_calls' }], usage: { prompt_tokens: 10, completion_tokens: 20 } }));
+    return;
+  }
   const stream = body.stream || /:streamGenerateContent/.test(req.url), text = '来自 ' + slot + ' 的测试回答';
   if (stream) {
+    if (behavior.rawStream) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(behavior.rawStream);
+      return;
+    }
     if (behavior.brokenTool) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const event = { choices: [{ delta: { tool_calls: [{ index: 0, id: 'tool', type: 'function', function: { name: 'test', arguments: '{"broken":' } }] }, finish_reason: 'tool_calls' }] };
@@ -125,6 +138,105 @@ try {
     assert.deepEqual(records.map(record => record.slot), ['a', 'b', 'a', 'b', 'a', 'b']); assert.equal(new Set(records.filter(record => record.slot === 'a').map(record => record.key)).size, 3);
   });
   const session = { headers: { 'session-id': 'private-session-123' } };
+  await check('Malformed tool data with a successful finish retains valid siblings, usage and no retry', async f => {
+    await f.group([f.provider('a', { behavior: { malformedArguments: true } }), f.provider('b')], { mode: 'rotate', sessionAffinity: 'memory' });
+    const out = await f.request(undefined, { ...session, protocol: 'openai-responses' });
+    assert.equal(out.status, 502);
+    assert.equal(out.json.error.code, 'invalid_tool_arguments');
+    assert.deepEqual(out.json.output.map(item => item.call_id), ['valid']);
+    assert.equal(out.json.usage.total_tokens, 30);
+    const last = f.store.recentRequests(1)[0];
+    assert.equal(last.status, 502);
+    assert.equal(last.outputTokens, 20);
+    await f.request(undefined, session);
+    assert.deepEqual(records.map(r => r.slot), ['a','b']);
+  });
+  await check('Explicit content refusals stop immediately, preserve key health and do not replay prompts', async f => {
+    const a = f.provider('a', { keys: 2, priority: 80 }), b = f.provider('b', { priority: 10 });
+    await f.group([a, b], { mode: 'smart' });
+    const markers = [{ code: 'content_filter' }, { type: 'content_policy_violation' }, { fail: 'refused' },
+      { innererror: { code: 'ResponsibleAIPolicyViolation' } }, { message: 'safety filter: content_filter — refused' }];
+    for (const marker of markers) {
+      behaviors.set('a', { status: 400, error: { message: 'fixture-a-0', ...marker } });
+      const out = await f.request();
+      assert.equal(out.status, 400);
+      assert.equal(out.json.error.type, 'content_filter');
+      assert.doesNotMatch(out.text, /fixture-a-0|所有候选/);
+      assert.equal(f.store.recentRequests(1)[0].attempts, 1);
+    }
+    behaviors.set('a', {});
+    assert.equal((await f.request()).status, 200);
+    assert.deepEqual(records.map(r => r.slot), Array(markers.length + 1).fill('a'));
+  });
+  await check('Ordinary 400s and non-policy mentions still permit compatibility failover', async f => {
+    const a = f.provider('a', { behavior: { status: 400, error: { message: 'Unsupported parameter content_filter', type: 'invalid_request_error' } } });
+    await f.group([a, f.provider('b')]);
+    assert.equal((await f.request()).status, 200);
+    assert.deepEqual(records.map(r => r.slot), ['a', 'b']);
+  });
+  await check('413 skips other keys at that provider but allows another endpoint and explains size limits', async f => {
+    const a = f.provider('a', { keys: 3, behavior: { status: 413 } }), b = f.provider('b');
+    await f.group([a, b], { retries: 1 });
+    assert.equal((await f.request()).status, 200);
+    behaviors.set('b', { status: 413 });
+    const out = await f.request();
+    assert.equal(out.status, 413);
+    assert.match(out.json.error.message, /上游.*附件.*压缩上下文/);
+    assert.deepEqual(records.map(r => r.slot), ['a','b','a','b']);
+  });
+  await check('Oversized compressed requests return 413, malformed ones return 400 and subsequent uploads still work', async f => {
+    await f.group([f.provider('a')]);
+    const headers = { authorization: 'Bearer fixture-gateway-token', 'content-encoding': 'gzip' };
+    const post = body => fetch(f.url + '/v1/chat/completions', { method: 'POST', headers, body });
+    const large = await post(gzipSync(Buffer.alloc(32 * 1024 * 1024 + 1, 32)));
+    assert.equal(large.status, 413);
+    assert.match((await large.json()).error.message, /32 MiB.*附件/);
+    const malformed = await post('not gzip');
+    assert.equal(malformed.status, 400);
+    assert.match((await malformed.json()).error.message, /压缩/);
+    assert.equal(records.length, 0);
+    const valid = await post(gzipSync(JSON.stringify({ model: 'group/coding', messages: [{ role: 'user', content: 'hello' }] })));
+    assert.equal(valid.status, 200);
+    await valid.json();
+    assert.equal(records.length, 1);
+  });
+  await check('A chunked upload over the RPC limit returns a readable HTTP error instead of a connection reset', async f => {
+    const response = await new Promise((resolve, reject) => {
+      const req = http.request(f.url + '/api/rpc', { method: 'POST', headers: { authorization: 'Bearer fixture-gateway-token' } }, res => {
+        let data = ''; res.setEncoding('utf8');
+        res.on('data', chunk => { data += chunk; });
+        res.on('error', reject);
+        res.on('end', () => resolve({ status: res.statusCode, data }));
+      });
+      req.on('error', reject);
+      req.write(Buffer.alloc(4 * 1024 * 1024, 32));
+      req.end('x');
+    });
+    assert.equal(response.status, 413);
+    assert.match(response.data, /4 MiB/);
+    assert.equal(records.length, 0);
+  });
+  await check('An untyped SSE error never becomes completion, affinity or a duplicate retry', async f => {
+    const raw = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\nevent: error\ndata: {"error":{"message":"interrupted fixture-a-0"}}\n\ndata: [DONE]\n\n';
+    await f.group([f.provider('a', { behavior: { rawStream: raw } }), f.provider('b')], { mode: 'rotate', sessionAffinity: 'memory' });
+    const out = await f.request(undefined, { ...session, protocol: 'openai-responses', stream: true });
+    assert.match(out.text, /partial/);
+    assert.match(out.text, /response.failed/);
+    assert.match(out.text, /interrupted/);
+    assert.doesNotMatch(out.text, /fixture-a-0|response.completed/);
+    assert.equal(f.store.recentRequests(1)[0].status, 502);
+    await f.request(undefined, session);
+    assert.deepEqual(records.map(r => r.slot), ['a','b']);
+  });
+  await check('A non-JSON SSE error and a trailing DONE cannot be logged as success on a native route', async f => {
+    const rawStream = 'event: error\r\ndata: server busy\r\n\r\ndata: [DONE]\r\n\r\n';
+    await f.group([f.provider('a', { behavior: { rawStream } })]);
+    const out = await f.request(undefined, { stream: true });
+    assert.equal(out.text.trim(), rawStream.trim());
+    const row = f.store.recentRequests(1)[0];
+    assert.equal(row.status, 502);
+    assert.match(row.error, /server busy/);
+  });
   await check('Native Codex thread headers take precedence over a shared session ID and body metadata', async f => {
     await f.group([f.provider('a'), f.provider('b')], { mode: 'rotate', sessionAffinity: 'memory' });
     for (const thread of ['one', 'two', 'two', 'one']) {

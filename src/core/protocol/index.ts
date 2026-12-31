@@ -122,6 +122,7 @@ export function buildUpstreamHttp(
 ): UpstreamHttp {
   const base = joinBase(target.baseUrl);
   const maxTokens = lowestOutputLimit(target.maxTokens, ir.maxTokens);
+  const supportThinking = target.thinkingField === 'none' ? false : target.supportsThinking;
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     accept: ir.stream ? 'text/event-stream' : 'application/json',
@@ -153,7 +154,7 @@ export function buildUpstreamHttp(
       body = encodeAnthropicRequest(encodeIr, {
         model: target.model,
         maxTokens,
-        supportThinking: target.supportsThinking,
+        supportThinking,
         supportsImages: target.supportsImages,
       });
       break;
@@ -164,7 +165,7 @@ export function buildUpstreamHttp(
       body = encodeResponsesRequest(encodeIr, {
         model: target.model,
         maxTokens,
-        supportReasoning: target.supportsThinking,
+        supportReasoning: supportThinking,
         supportsImages: target.supportsImages,
       });
       break;
@@ -185,7 +186,7 @@ export function buildUpstreamHttp(
       body = encodeOpenAIChatRequest(encodeIr, {
         model: target.model,
         maxTokens,
-        thinkingField: target.thinkingField ?? 'reasoning_effort',
+        thinkingField: supportThinking === false ? 'none' : target.thinkingField ?? 'reasoning_effort',
         dropImages: target.supportsImages === false,
       });
       break;
@@ -307,7 +308,7 @@ export function buildClientJson(
                 : { type: 'text', text: '' },
           )
           .filter((b: any) => b.type !== 'text' || b.text),
-        stop_reason: res.stopReason,
+        stop_reason: res.stopReason === 'content_filter' ? 'refusal' : res.stopReason,
         stop_sequence: null,
         usage: { input_tokens: 0, ...encodeAnthropicUsage(res.usage, ctx.upstreamFormat) },
       };

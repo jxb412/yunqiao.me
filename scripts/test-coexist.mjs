@@ -149,7 +149,8 @@ try {
     assert.equal((await request('/responses', { model: 'official/gpt-fixture', input: [] }, { 'content-encoding': 'zstd' })).status, 400);
     assert.equal((await request('/responses', { model: 'official/gpt-fixture', input: [] }, { 'content-encoding': 'unsupported' })).status, 415);
     const tooLarge = await fetch(base + nativePath + '/responses', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-encoding': 'zstd' }, body: zstdCompressSync(Buffer.alloc(32 * 1024 * 1024 + 1, 32)) });
-    assert.equal(tooLarge.status, 400);
+    assert.equal(tooLarge.status, 413);
+    assert.match((await tooLarge.json()).error.message, /32 MiB.*附件/);
     assert.equal(officialCalls.length, before);
   });
   await test('official model uses fixed official endpoint and current account headers', async () => {

@@ -16,7 +16,7 @@ const server = http.createServer((_req, res) => { if (received) { received(); pe
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 try {
   const bundle = path.join(scratch, 'context.cjs');
-  await build({ stdin: { contents: ['modelContext', 'store/index', 'modelManagement', 'localClients', 'cloud', 'gateway/coexist', 'actions'].map(file => `export * from './src/core/${file}.ts';`).join('\n'), resolveDir: process.cwd(), loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  await build({ stdin: { contents: ['modelContext', 'modelMetadata', 'store/index', 'modelManagement', 'localClients', 'cloud', 'catalog', 'gateway/coexist', 'actions'].map(file => `export * from './src/core/${file}.ts';`).join('\n'), resolveDir: process.cwd(), loader: 'ts' }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const api = createRequire(import.meta.url)(bundle), fallback = api.DEFAULT_CHATGPT_CONTEXT_WINDOW;
   const fixture = () => {
     const home = path.join(scratch, `home-${++sequence}`); fs.mkdirSync(home); process.env.AURORA_CLIENT_HOME = home;
@@ -42,6 +42,26 @@ try {
     const updated = f.store.saveProvider({ ...provider, models: provider.models.map(model => model.id === 'gpt-6' ? { ...model, contextWindow: 64000 } : model) });
     assert.equal(updated.models[0].contextWindow, 64000);
     assert.equal(f.store.saveProvider({ ...updated, models: updated.models.map(model => model.id === 'gpt-6' ? { ...model, contextWindow: undefined } : model) }).models[0].contextWindow, fallback);
+  });
+  await check('Manual IDs inherit only validated missing technical fields from the exact provider and model', () => {
+    const original = { id: 'same-id', maxOutput: 4096, inputPrice: 0, capabilities: { tools: false, vision: true } };
+    const source = { id: 'same-id', contextWindow: 96000, maxOutput: 8000, inputPrice: 8, outputPrice: 5, capabilities: { tools: true, thinking: false } };
+    assert.deepEqual(api.fillModelMetadata(original, source), { ...original, contextWindow: 96000, capabilities: { tools: false, vision: true, thinking: false } });
+    assert.equal(original.contextWindow, undefined); assert.equal(original.capabilities.thinking, undefined);
+    assert.equal(api.fillModelMetadata(original, { ...source, id: 'SAME-ID' }), original);
+    assert.equal(api.fillModelMetadata(original, { id: 'same-id', contextWindow: 0, capabilities: { thinking: 'true' } }), original);
+    const { store } = fixture();
+    const preset = api.catalogPresets(store).find(p => p.baseUrl && p.region !== 'subscription' && p.models.some(m => m.contextWindow && m.maxOutput && m.capabilities?.tools));
+    const known = preset.models.find(m => m.contextWindow && m.maxOutput && m.capabilities?.tools);
+    const defaults = { name: 'typed', presetId: preset.id, format: preset.format, baseUrl: preset.baseUrl.replace(/\/+$/, '') + '/', models: [] };
+    for (const patch of [{}, { baseUrl: defaults.baseUrl + 'another-path' }, { format: defaults.format === 'anthropic' ? 'openai-chat' : 'anthropic' }, { presetId: undefined }]) {
+      const provider = store.saveProvider({ ...defaults, ...patch });
+      store.appendProviderModel(provider.id, known.id);
+      const saved = store.getProvider(provider.id).models[0];
+      assert.equal(saved.maxOutput, Object.keys(patch).length ? undefined : known.maxOutput);
+      assert.equal(saved.capabilities?.tools, Object.keys(patch).length ? undefined : true);
+      assert.equal(saved.inputPrice, undefined); assert.equal(saved.outputPrice, undefined);
+    }
   });
   await check('Reads leave legacy missing values and provider files unchanged', () => {
     const f = fixture(), provider = f.save([{ id: 'gpt-6' }]);

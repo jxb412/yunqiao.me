@@ -252,7 +252,77 @@ for ($depth = 0; $depth -lt 64 -and $ancestorId -gt 0 -and !$protectedIds.Contai
   if (!$parents.ContainsKey($ancestorId)) { break }; $ancestorId = $parents[$ancestorId]
 }
 `;
-const listProcessesScript = processContextScript + `
+/** Keep command lines private to the Windows helper. Compare only the exact default
+ * Electron directories for this installation, including packaged profile redirection. */
+function windowsProfileScope(target: ClientTarget) {
+  if (target.agentId !== 'chatgpt-desktop') return { excludeCodexInstances: false };
+  const isolated = process.env.AURORA_CLIENT_HOME;
+  const roaming = isolated ? path.join(isolated, 'AppData', 'Roaming') : process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const local = isolated ? path.join(isolated, 'AppData', 'Local') : process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const family = target.aumid?.split('!')[0];
+  const roots = [roaming];
+  if (family && /^[a-z0-9._-]+$/i.test(family)) roots.push(path.join(local, 'Packages', family, 'LocalCache', 'Roaming'));
+  return { excludeCodexInstances: true, roots, product: path.basename(target.executable, path.extname(target.executable)) };
+}
+
+const codexProfilesScript = String.raw`
+function Test-IndependentCodexProfile([string]$line) {
+  if ($line -match '(?:^|[\s"])--yunqiao-codex-instance=[a-f0-9-]{36}(?:$|[\s"])') { return $true }
+  if ($line -notmatch 'user-data-dir') { return $false }
+  # Handle quoted switches and values using the native Windows argument parser.
+  if (!('YunQiaoProfile' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class YunQiaoProfile {
+  [DllImport("shell32.dll", CharSet=CharSet.Unicode)] static extern IntPtr CommandLineToArgvW(string line, out int count);
+  [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr value);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder buffer, uint length, uint flags);
+  public static string[] Parse(string line) {
+    int count;
+    IntPtr data = CommandLineToArgvW(line, out count);
+    if (data == IntPtr.Zero) throw new InvalidOperationException();
+    try {
+      var args = new string[count];
+      for (int i=0; i<count; i++) args[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(data, i * IntPtr.Size));
+      return args;
+    } finally { LocalFree(data); }
+  }
+  public static string Resolve(string path) {
+    using (var file = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+      if (file.IsInvalid) return null;
+      var buf = new StringBuilder(32768);
+      uint n = GetFinalPathNameByHandleW(file, buf, (uint)buf.Capacity, 0);
+      return n > 0 && n < buf.Capacity ? buf.ToString() : null;
+    }
+  }
+}
+'@
+  }
+  $argv = [YunQiaoProfile]::Parse($line)
+  for ($i = 1; $i -lt $argv.Length; $i++) {
+    if ($argv[$i] -ieq '--user-data-dir') { $i++; $dir = $argv[$i] }
+    elseif ($argv[$i].StartsWith('--user-data-dir=', [StringComparison]::OrdinalIgnoreCase)) { $dir = $argv[$i].Substring(16) }
+    else { continue }
+    if (!$dir -or $dir -notmatch '^[a-z]:[\\/]') { return $true }
+    try { $dir = [IO.Path]::GetFullPath($dir).TrimEnd('\') } catch { return $true }
+    $defaults = @(foreach ($root in $inputData.roots) {
+      Join-Path $root 'Codex'
+      Join-Path $root 'Codex\web\Codex'
+      if ($inputData.product -match '^ChatGPT( Beta)?$') { Join-Path $root $inputData.product }
+    })
+    if ($defaults -contains $dir) { continue }
+    # Local aliases (junctions and short paths) must resolve to precisely the same directory.
+    $resolved = [YunQiaoProfile]::Resolve($dir)
+    if (!$resolved -or !($defaults | Where-Object { [YunQiaoProfile]::Resolve($_) -eq $resolved })) { return $true }
+  }
+  return $false
+}
+`;
+const listProcessesScript = processContextScript + codexProfilesScript + `
 $items = @(); $uncertain = $false
 $query = 'Name=''' + ([IO.Path]::GetFileName($inputData.executable)).Replace("'", "''") + ''''
 $properties = @('ProcessId','Name','SessionId','ExecutablePath')
@@ -261,7 +331,7 @@ $rows = @(Get-CimInstance Win32_Process -Filter $query -Property $properties)
 $instances = @{}
 if ($inputData.excludeCodexInstances) {
   foreach ($row in $rows) {
-    if ($row.SessionId -eq $currentSession -and $row.CommandLine -match '(?:^|[ "])--yunqiao-codex-instance=[a-f0-9-]{36}(?:$|[ "])') {
+    if ($row.SessionId -eq $currentSession -and (Test-IndependentCodexProfile $row.CommandLine)) {
       $instances[[int]$row.ProcessId] = $true
     }
   }
@@ -294,7 +364,7 @@ foreach ($row in $rows) {
 }
 @{ processes = @($items); uncertain = $uncertain } | ConvertTo-Json -Depth 4 -Compress
 `;
-const closeProcessScript = processContextScript + `
+const closeProcessScript = processContextScript + codexProfilesScript + `
 $expected = $inputData.process
 $process = Get-Process -Id ([int]$expected.pid) -ErrorAction SilentlyContinue
 if (!$process) { @{ result = 'gone' } | ConvertTo-Json -Compress; exit }
@@ -304,7 +374,7 @@ $null = $process.Handle
 if ($process.HasExited) { @{ result = 'gone' } | ConvertTo-Json -Compress; exit }
 $row = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$expected.pid) -Property ProcessId,SessionId,CommandLine -ErrorAction Stop
 if (!$row) { @{ result = 'gone' } | ConvertTo-Json -Compress; exit }
-if ($inputData.excludeCodexInstances -and (!$row.CommandLine -or $row.CommandLine -match '(?:^|[ "])--yunqiao-codex-instance=[a-f0-9-]{36}(?:$|[ "])')) {
+if ($inputData.excludeCodexInstances -and (!$row.CommandLine -or (Test-IndependentCodexProfile $row.CommandLine))) {
   @{ result = 'changed' } | ConvertTo-Json -Compress; exit
 }
 $owner = Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -ErrorAction Stop
@@ -365,7 +435,7 @@ export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
   validateTarget(target) { if (process.platform === 'darwin') return macLifecycle.validateTarget(target); try { return normalized(target.executable) !== normalized(canonical(process.execPath)) && fileIdentity(target.executable) === target.identity; } catch { return false; } },
   async listProcesses(target) {
     if (process.platform === 'darwin') return macLifecycle.listProcesses(target);
-    const found = await script(listProcessesScript, { executable: target.executable, excludeCodexInstances: target.agentId === 'chatgpt-desktop' });
+    const found = await script(listProcessesScript, { executable: target.executable, ...windowsProfileScope(target) });
     if (!Array.isArray(found.processes) || typeof found.uncertain !== 'boolean') throw new LifecycleError('无法确认客户端进程身份，请手动退出后重试');
     let uncertain = found.uncertain;
     const processes = found.processes.filter((entry: ClientProcess & { pathOnly?: string }) => {
@@ -388,7 +458,7 @@ export const nativeClientLifecycleRuntime: ClientLifecycleRuntime = {
     // for a PID that has already disappeared. A live PID still needs all native checks.
     try { process.kill(clientProcess.pid, 0); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return 'gone'; }
-    const result = await script(closeProcessScript, { process: clientProcess, excludeCodexInstances: target.agentId === 'chatgpt-desktop' });
+    const result = await script(closeProcessScript, { process: clientProcess, ...windowsProfileScope(target) });
     if (!['requested', 'gone', 'blocked', 'changed'].includes(result.result)) throw new LifecycleError('客户端强制结束请求未被系统确认');
     return result.result;
   },

@@ -3,8 +3,8 @@
 const toolTypes = new Set(['function_call', 'custom_tool_call', 'local_shell_call', 'tool_search_call']);
 export function fillResponsePhases(response: any): any {
   if (response?.status !== 'completed' || !Array.isArray(response.output)) return response;
-  const hasTool = response.output.some((item: any) => toolTypes.has(item.type));
-  return { ...response, output: response.output.map((item: any, index: number) => item.type === 'message' && item.role === 'assistant' && item.phase == null ? { ...item, phase: !hasTool && index === response.output.length - 1 ? 'final_answer' : 'commentary' } : item) };
+  const hasTool = response.output.some((item: any) => toolTypes.has(item?.type));
+  return { ...response, output: response.output.map((item: any, index: number) => item?.type === 'message' && item.role === 'assistant' && item.phase == null ? { ...item, phase: !hasTool && index === response.output.length - 1 ? 'final_answer' : 'commentary' } : item) };
 }
 export class ResponsePhaseStream {
   private buffer = '';
@@ -29,6 +29,12 @@ export class ResponsePhaseStream {
     let out = '', match: RegExpExecArray | null;
     while ((match = /\r?\n\r?\n/.exec(this.buffer))) {
       const raw = this.buffer.slice(0, match.index + match[0].length); this.buffer = this.buffer.slice(raw.length);
+      // SSE can signal an explicit error without a JSON type discriminator.
+      // Keep the pending message before the error, without implying completion.
+      if (this.pending && raw.split(/\r?\n/).some(line => /^event:\s*(?:error|response\.(?:failed|incomplete|cancelled))\s*$/.test(line))) {
+        out += this.release() + raw;
+        continue;
+      }
       let value: any;
       try { value = JSON.parse(raw.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n')); }
       catch {
@@ -37,13 +43,14 @@ export class ResponsePhaseStream {
         if (raw.split(/\r?\n/).some(line => /^data:\s*\[DONE\]\s*$/.test(line))) out += this.release();
         out += raw; continue;
       }
-      const type = value.type;
+      const type = value?.type;
       if (type === 'response.created') { out += this.release(); this.sawTool = false; }
       if (['response.output_item.added', 'response.output_item.done'].includes(type) && toolTypes.has(value.item?.type)) this.sawTool = true;
       if (this.pending) {
         if (['response.output_item.added', 'response.output_item.done'].includes(type)) out += this.release('commentary');
+        else if (['response.failed', 'response.incomplete', 'response.cancelled', 'error'].includes(type) ||
+          value?.error || (type === 'response.completed' && value.response?.status && value.response.status !== 'completed')) out += this.release();
         else if (type === 'response.completed') out += this.release(this.sawTool ? 'commentary' : 'final_answer');
-        else if (['response.failed', 'response.incomplete', 'error'].includes(type)) out += this.release();
       }
       if (type === 'response.output_item.done' && value.item?.type === 'message' && value.item.role === 'assistant' && value.item.phase == null) this.pending = { raw, value };
       else if (type === 'response.completed' && value.response) out += this.replaceData(raw, { ...value, response: fillResponsePhases(value.response) });

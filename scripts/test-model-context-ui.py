@@ -226,6 +226,68 @@ window.renderProviders();"""
             assert saved[12]['id'] == 'custom-text-model' and saved[12]['contextWindow'] == 48000
             passed('Removing a row keeps drafts aligned with remaining models and adding a model starts with an independent editable context')
 
+            def typed_editor():
+                page.evaluate("""() => {
+                  window.resetFixture();
+                  window.state.presets=[{id:'match',format:'openai-chat',name:'Fixture',nameZh:'测试目录',vendor:'Fixture',region:'cn',
+                    baseUrl:'https://fixture.invalid/v1/',models:[
+                      {id:'one',contextWindow:64000,maxOutput:4096,inputPrice:8,capabilities:{tools:true,vision:false,thinking:true}},
+                      {id:'two',contextWindow:96000,maxOutput:8192,capabilities:{tools:false}}
+                    ]}];
+                  Object.assign(window.state.providers[0],{presetId:'match',models:[{id:'custom',contextWindow:50000,maxOutput:1200,inputPrice:0,capabilities:{tools:false}}]});
+                  window.renderProviders();
+                }""")
+                dialog = open_editor(False)
+                dialog.get_by_role('button', name='添加模型', exact=True).click()
+                return dialog, dialog.get_by_role('textbox', name='第 2 行模型 ID', exact=True)
+
+            dialog, typed = typed_editor()
+            price = dialog.get_by_title('输出价：每百万 token 多少美元').first
+            price.fill('0.000123')
+            assert price.evaluate("el => el.checkValidity()")
+            typed.fill('  one  ')
+            expect(context(1)).to_have_value('')
+            typed.blur()
+            expect(typed).to_have_value('one')
+            expect(context(1)).to_have_value('64000')
+            expect(dialog.locator('#provider-compact-hint-1')).to_have_text('自动压缩：57600 tokens（90%）')
+            typed.fill('two')
+            expect(context(1)).to_have_value('64000')
+            typed.blur()
+            expect(context(1)).to_have_value('96000')
+            typed.fill('other')
+            typed.blur()
+            expect(context(1)).to_have_value('')
+            typed.fill('one')
+            typed.blur()
+            context(1).fill('')
+            typed.focus()
+            typed.blur()
+            expect(context(1)).to_have_value('')
+            context(1).fill('30000')
+            typed.fill('two')
+            typed.blur()
+            expect(context(1)).to_have_value('30000')
+            dialog.get_by_role('textbox', name='第 1 行模型 ID', exact=True).fill('one')
+            dialog.get_by_role('button', name='保存', exact=True).click()
+            expect(dialog).not_to_be_visible()
+            assert page.evaluate('window.state.providers[0].models') == [
+                {'id': 'one', 'contextWindow': 50000, 'maxOutput': 1200, 'inputPrice': 0, 'outputPrice': 0.000123, 'capabilities': {'tools': False, 'vision': False, 'thinking': True}},
+                {'id': 'two', 'contextWindow': 30000, 'maxOutput': 8192, 'capabilities': {'tools': False}}
+            ]
+            passed('Typed IDs fill exact technical metadata on blur only, change suggestions on edits, and keep cleared fields and explicit limits, prices and flags')
+
+            dialog, typed = typed_editor()
+            typed.fill('one')
+            typed.blur()
+            expect(context(1)).to_have_value('64000')
+            dialog.get_by_placeholder('https://api.deepseek.com').fill('https://fixture.invalid/v1/another')
+            expect(context(1)).to_have_value('')
+            dialog.get_by_role('button', name='保存', exact=True).click()
+            expect(dialog).not_to_be_visible()
+            assert page.evaluate('JSON.parse(JSON.stringify(window.state.providers[0].models[1]))') == {'id': 'one'}
+            passed('Changing the service path after blur discards pending preset suggestions before saving')
+
             dialog = open_editor()
             context(1).fill('256000')
             page.evaluate("window.modelResponse={ok:false,message:'模型同步失败且没有返回列表',models:[]}")

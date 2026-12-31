@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import type { CodexLocalUsage, CodexUsageCounts } from '../../../src/core/codexLocalUsage';
+import type { CodexLocalUsage, CodexUsageCounts, UsageRange } from '../../../src/core/codexLocalUsage';
 import { Btn, Ico, Stat } from '../components/ui';
 import { call, fmtNum } from '../lib/api';
 
@@ -31,7 +31,7 @@ function Breakdown<T extends CodexUsageCounts>({ title, rows, label }: {
   );
 }
 
-export function CodexLocalUsagePanel({ days }: { days: 7 | 14 | 30 | 'yesterday' }) {
+export function CodexLocalUsagePanel({ days }: { days: UsageRange }) {
   const [data, setData] = useState<CodexLocalUsage>();
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);

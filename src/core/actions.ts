@@ -8,7 +8,8 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { configRecoveryRevision } from './agents/configRecovery.js';
-import { applyContextDefaults, isChatgptTextModel, isValidContextWindow } from './modelContext.js';
+import { applyContextDefaults, isValidContextWindow } from './modelContext.js';
+import { fillModelMetadata } from './modelMetadata.js';
 import { readText, atomicWrite, digest, planned, restorePlanSnapshot, type PlannedFile } from './agents/configFiles.js';
 import { runPermissionAction } from './agents/permissions.js';
 import { getCoexistCatalog } from './gateway/coexist.js';
@@ -17,6 +18,7 @@ import { planGatewayModelCatalog, serializeGatewayModelCatalog } from './agents/
 import { readHistoryModelCoverage } from './agents/historyModelCoverage.js';
 import { runExtensionAction } from './extensions/index.js';
 import { AGENT_ADAPTERS, detectReset, getAdapter, connectionParameters, exportEnvScript, configureDesktopPath, codexPlan, planRevision, type ConnectContext } from './agents/adapters.js';
+import { claudeDesktopConfigFiles, resolveClaudeDesktopConfig } from './claudeDesktopPaths.js';
 import { detectAllAsync, detectDesktopAsync } from './agents/detectionAsync.js';
 import { resumeCommand } from './sessions.js';
 import { scanSessionsAsync, readSessionAsync, exportSessionAsync, listCodexAssetsAsync, codexLocalUsageAsync } from './readOnlyJobs.js';
@@ -29,7 +31,7 @@ import { geminiApiBase } from './protocol/geminiBase.js';
 import { compactionSettings, saveCompactionSettings } from './gateway/compactionPolicy.js';
 import { runModelFingerprint } from './modelFingerprint.js';
 import type { GatewayStatus } from './gateway/server.js';
-import type { Provider, UsageRecord } from './store/types.js';
+import type { Provider, ProviderModel, UsageRecord } from './store/types.js';
 import { buildInfo } from './buildInfo.js';
 import { runHistoryRepairAction } from './historyRepair.js';
 import { runSessionIndexRepairAction } from './sessionIndexRepair.js';
@@ -275,8 +277,9 @@ async function readProviderModelPages(endpoint: string, format: Provider['format
       if (status >= 200 && status < 300) json = JSON.parse(text.replace(/^\uFEFF/, ''));
     } catch { /* Classify below without passing through transport or parsing errors. */ }
     const list = json?.data ?? json?.models;
-    if (!Array.isArray(list) || json.error) {
-      const reason = status >= 300 || html || json?.error ? upstreamFailure(status, html)
+    const failed = json?.error || json?.success === false;
+    if (!Array.isArray(list) || failed) {
+      const reason = status >= 300 || html || failed ? upstreamFailure(status, html)
         : received ? '返回格式不符合预期，请检查 API 地址和协议' : '网络请求失败，请检查网络或代理后重试';
       if (page > 1) return { error: `模型列表第 ${page} 页读取失败（${reason}），已保留本地模型` };
       return { error: reason, retryPath: true, missing: status === 404 || status === 405 };
@@ -311,7 +314,7 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
   const connection = (provider: Provider) => JSON.stringify({ baseUrl: provider.baseUrl, format: provider.format,
     headers: provider.headers, proxy: provider.proxy || deps.store.getSettings().proxy,
     keys: provider.apiKeys.map(k => ({ key: k.key, enabled: k.enabled })) });
-  const startedConnection = connection(p), startedModels = new Set(p.models.map(m => m.id));
+  const startedConnection = connection(p), startedModels = new Map(p.models.map(m => [m.id, m]));
   const currentProvider = () => {
     deps.store.providers.invalidate();
     deps.store.settings.invalidate();
@@ -352,52 +355,52 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
       }
       const list = catalog.records;
       let skippedNonChat = false;
-      const models = list.flatMap((x: any) => {
+      const models = new Map<string, ProviderModel>();
+      for (const x of list) {
         const rawId = x?.id ?? x?.name;
-        if (typeof rawId !== 'string') return [];
+        if (typeof rawId !== 'string') continue;
         const id = rawId.replace(/^models\//, '').trim();
-        if (!id || id.length > 512 || /[\s\u0000-\u001f]/.test(id)) return [];
+        if (!id || id.length > 512 || /[\s\u0000-\u001f]/.test(id)) continue;
         if (!isDiscoverableChatModel(x, p.format)) {
           skippedNonChat = true;
-          return [];
+          continue;
         }
-        const context = x.context_window ?? x.input_token_limit ?? x.inputTokenLimit;
+        const context = [x.context_window, x.input_token_limit, x.inputTokenLimit, x.context_length, x.max_input_tokens].find(isValidContextWindow);
+        const maxOutput = [x.max_output_tokens, x.output_token_limit, x.outputTokenLimit].find(isValidContextWindow);
+        const tools = [x.capabilities?.tools, x.supports_function_calling].find(value => typeof value === 'boolean');
         const thinking = [x.capabilities?.thinking, x.capabilities?.reasoning, x.reasoning].find(value => typeof value === 'boolean');
         const explicitVision = [x.capabilities?.vision, x.vision, x.supports_vision].find(value => typeof value === 'boolean');
         const modalities = [x.input_modalities, x.architecture?.input_modalities, x.modalities?.input]
           .find(value => Array.isArray(value) && value.length && value.every(item => typeof item === 'string' && item.length));
         const vision = explicitVision ?? (modalities ? modalities.includes('image') : undefined);
-        const capabilities = { ...(typeof thinking === 'boolean' ? { thinking } : {}), ...(typeof vision === 'boolean' ? { vision } : {}) };
-        return [{ id, ...(isValidContextWindow(context) ? { contextWindow: context } : {}),
-          ...(Object.keys(capabilities).length ? { capabilities } : {}) }];
-      });
-      if (models.length || skippedNonChat) {
+        const capabilities = { ...(typeof thinking === 'boolean' ? { thinking } : {}), ...(typeof vision === 'boolean' ? { vision } : {}),
+          ...(typeof tools === 'boolean' ? { tools } : {}) };
+        // A later page can supply limits missing from the first page. Merge before recommending defaults.
+        models.set(id, fillModelMetadata(models.get(id) ?? { id }, { id, contextWindow: context, maxOutput, capabilities }));
+      }
+      if (models.size || skippedNonChat) {
         // A network response must not restore a deleted provider or overwrite edits made while it was loading.
         const latest = currentProvider();
         if (!latest.ok) return latest;
         const current = latest.current;
-        if (!models.length) return { ok: false, models: current.models, message: '供应商返回的列表中没有适用于当前协议的对话模型' };
+        if (!models.size) return { ok: false, models: current.models, message: '供应商返回的列表中没有适用于当前协议的对话模型' };
         const merged = [...current.models];
         const modelIndex = new Map(merged.map((model, index) => [model.id, index]));
-        for (const m of models) {
+        for (const m of models.values()) {
           const index = modelIndex.get(m.id);
           if (index !== undefined) {
-            // Existing explicit limits are local choices; synchronization never replaces them.
-            if (merged[index].contextWindow === undefined && isChatgptTextModel(m.id)) merged[index] = applyContextDefaults({ ...merged[index], contextWindow: m.contextWindow });
-            for (const capability of ['thinking', 'vision'] as const) {
-              if (merged[index].capabilities?.[capability] === undefined && m.capabilities?.[capability] !== undefined) {
-                merged[index] = { ...merged[index], capabilities: { ...merged[index].capabilities, [capability]: m.capabilities[capability] } };
-              }
-            }
+            // Concurrent edits may intentionally clear limits or flags. Avoid reapplying stale metadata.
+            if (JSON.stringify(startedModels.get(m.id)) !== JSON.stringify(current.models[index])) continue;
+            merged[index] = applyContextDefaults(fillModelMetadata(merged[index], m));
           } else if (!startedModels.has(m.id)) {
-            modelIndex.set(m.id, merged.length);
             merged.push(applyContextDefaults(m));
           }
         }
+        const updated = current.models.filter((model, index) => model !== merged[index]).length;
         let savedModels = merged;
-        try { if (merged.length !== current.models.length || merged.some((model, index) => model !== current.models[index])) savedModels = deps.store.saveProvider({ ...current, models: merged }).models; }
+        try { if (merged.length !== current.models.length || updated) savedModels = deps.store.saveProvider({ ...current, models: merged }).models; }
         catch { return { ok: false, models: current.models, message: '模型已获取，但本地保存失败，请检查数据目录后重试' }; }
-        return { ok: true, models: savedModels, added: merged.length - current.models.length };
+        return { ok: true, models: savedModels, added: merged.length - current.models.length, updated };
       }
       failure ??= list.length ? '未找到有效的模型 ID' : '供应商返回的列表为空';
     } catch {
@@ -663,7 +666,36 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
     case 'agent.parameters':
     case 'agent.connect': {
       try {
-      const adapter = getAdapter(String(payload.agentId || ''));
+      const agentId = String(payload.agentId || '');
+      let selectedFile: string | undefined;
+      if (agentId === 'claude-desktop' && action !== 'agent.parameters') {
+        const resolution = resolveClaudeDesktopConfig();
+        const current = store.listAgents()['claude-desktop'];
+        const bound = current?.connected && !current.pendingReapply && current.configPath;
+        const choice = payload.claudeLocation;
+        if (deps.platform === 'web' && (choice !== undefined || resolution.status === 'ambiguous'))
+          return { ok: false, message: '请在云桥电脑端核对并选择 Claude 配置目录。' };
+        if (resolution.status === 'ambiguous') {
+          // Only the host can enumerate paths. Never join a renderer-supplied path
+          // to an installation root, or fall back to another install on disappearance.
+          const locations = resolution.candidates.filter(c => c.safe && c.existing).map(c => {
+            const file = claudeDesktopConfigFiles(c.root)[0];
+            return { id: digest(file), file, source: c.source, root: c.root };
+          });
+          const selected = locations.find(item => choice === undefined
+            ? bound && compareClientFilePath(bound) === compareClientFilePath(item.file) : choice === item.id);
+          if (!selected) return { ok: false, message: '发现多个 Claude 桌面配置目录。请选择实际使用的版本，再预览配置。',
+            ...(action === 'agent.preview' ? { claudeLocations: locations.map(({ id, source, root }) => ({ id, source, root })) } : {}) };
+          if (bound && compareClientFilePath(bound) !== compareClientFilePath(selected.file))
+            return { ok: false, message: '另一个 Claude 目录仍在使用云桥配置。请先恢复该目录，再接入其他版本。' };
+          if (action === 'agent.connect' && (typeof payload.revision !== 'string' || !payload.revision))
+            return { ok: false, message: '请先预览并确认所选 Claude 配置目录。' };
+          selectedFile = selected.file;
+        } else if (choice !== undefined) {
+          return { ok: false, message: 'Claude 配置目录已变化，请重新打开配置向导并预览。' };
+        }
+      }
+      const adapter = getAdapter(agentId, selectedFile);
       if (!adapter) return { ok: false, message: '未知客户端' };
       if (adapter.support === 'unsupported') return { ok: false, message: adapter.supportNote, files: [], warnings: [] };
       const sharedCodex = adapter.id === 'codex-cli' || adapter.id === 'chatgpt-desktop';
@@ -690,7 +722,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
       if (payload.mode && !['gateway', 'direct'].includes(payload.mode)) return { ok: false, message: '不支持的接入模式' };
       const states = store.listAgents();
       const prior = states[adapter.id] || (sharedCodex ? states['codex-cli'] || states['chatgpt-desktop'] || states['codex-desktop'] : undefined);
-      const configPath = sharedCodex ? adapter.configPaths()[0] : '';
+      const configPath = sharedCodex ? adapter.configPaths()[0] : selectedFile ?? '';
       let historyProviderIds: readonly string[] | undefined;
       if (sharedCodex) {
         const snapshot = typeof payload.revision === 'string' ? historyProviderSnapshots.get(historyProviderSnapshotKey(deps, configPath, payload.revision)) : undefined;
@@ -997,8 +1029,9 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
         ? { ...summary, readIncomplete: true, unreadableFiles, readWarning: '部分用量日志无法读取，当前统计不完整。请检查数据目录的权限或磁盘状态后重试。' }
         : summary;
     }
+    case 'usage.today':
     case 'usage.yesterday': {
-      const { day, records, unreadableFiles } = store.readYesterdayUsage();
+      const { day, records, unreadableFiles } = action === 'usage.today' ? store.readTodayUsage() : store.readYesterdayUsage();
       return {
         summary: {
           ...summarizeUsage(records, day),

@@ -139,6 +139,7 @@ export interface UpdateInfo {
   source?: 'github' | 'website';
   releaseUrl?: string;
   assetName?: string;
+  sha256?: string;
 }
 
 export interface LocalAccount {

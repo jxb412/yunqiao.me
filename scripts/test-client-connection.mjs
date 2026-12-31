@@ -22,7 +22,7 @@ const waitUntil = async predicate => {
 };
 const listen = async (server, host = '127.0.0.1') => { servers.push(server); await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, host, resolve); }); return `http://${host === '::1' ? '[::1]' : host}:${server.address().port}`; };
 const json = (res, body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-const modelNames = ['ok', 'slow', 'trickle', 'empty', 'badjson', 'blocked', 'error', 'redirect', 'oversized', 'incomplete', 'budget', 'thought-only', 'thought-and-answer', 'reasoning-budget', 'org/model:1', '通义千问-最新版', 'claude-opus-4.6 [1m]'];
+const modelNames = ['ok', 'slow', 'trickle', 'empty', 'badjson', 'blocked', 'error', 'redirect', 'oversized', 'incomplete', 'filtered', 'budget', 'thought-only', 'thought-and-answer', 'reasoning-budget', 'org/model:1', '通义千问-最新版', 'claude-opus-4.6 [1m]'];
 const mock = http.createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -61,7 +61,7 @@ const mock = http.createServer(async (req, res) => {
     json(res, { candidates: [{ content: { role: 'model', parts: [...thoughts, { text }] }, finishReason: model === 'budget' ? 'MAX_TOKENS' : 'STOP' }],
       usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 1, thoughtsTokenCount: model === 'reasoning-budget' ? 1024 : 0 } });
   } else {
-    json(res, { id: 'chat-mock', model, choices: [{ message: { role: 'assistant', content: text, ...(noAnswer ? { reasoning_content: 'Thinking only' } : {}) }, finish_reason: model === 'budget' ? 'length' : 'stop' }],
+    json(res, { id: 'chat-mock', model, choices: [{ message: { role: 'assistant', content: text, ...(noAnswer ? { reasoning_content: 'Thinking only' } : {}) }, finish_reason: model === 'filtered' ? 'content_filter' : model === 'budget' ? 'length' : 'stop' }],
       usage: { prompt_tokens: 3, completion_tokens: noAnswer ? 1024 : 1, completion_tokens_details: { reasoning_tokens: model === 'reasoning-budget' ? 1024 : 0 } } });
   }
 });
@@ -260,6 +260,8 @@ try {
       if (model === 'blocked' || model === 'badjson') assert.match(result.message, /网页/);
       if (model === 'error') assert.match(result.message, /401.*认证/);
     }
+    const filtered = await call({ providerId: providers['openai-chat'].id, model: 'filtered' });
+    assert.equal(filtered.reason, 'invalid_response'); assertPrivate(filtered);
     const result = await call({ agentId: 'codex-cli', providerId: providers['openai-responses'].id, model: 'incomplete' });
     assert.equal(result.reason, 'invalid_response'); assertPrivate(result);
     assert.equal((await call({ target: 'local', model: 'empty' })).reason, 'no_text_response');

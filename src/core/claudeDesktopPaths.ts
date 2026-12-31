@@ -9,6 +9,8 @@ export interface ClaudeDesktopPathOptions {
   home?: string;
   environment?: Record<string, string | undefined>;
   isolated?: boolean;
+  /** A saved/previewed primary file can only select a freshly enumerated candidate. */
+  selectedFile?: string;
 }
 export interface ClaudeDesktopConfigCandidate {
   root: string;
@@ -83,6 +85,12 @@ export function resolveClaudeDesktopConfig(options: ClaudeDesktopPathOptions = {
     return { status: 'blocked', candidates, reason: 'Claude 桌面配置目录无法安全核对，已停止自动读写：' + String((error as Error).message) };
   }
   const existing = candidates.filter(candidate => candidate.existing);
+  if (options.selectedFile !== undefined) {
+    const selected = existing.find(item => sameConfigPath(claudeDesktopConfigFiles(item.root)[0], options.selectedFile!));
+    if (!selected) return { status: 'blocked', candidates, reason: '所选 Claude 配置目录已变化，请重新检测并预览。' };
+    return { status: 'resolved', root: selected.root, source: selected.source, candidates,
+      reason: '正在使用已选的 Claude 桌面配置目录。请确认它与实际启动的版本一致。' };
+  }
   if (existing.length > 1) return { status: 'ambiguous', candidates, reason: '发现多个 Claude 桌面配置位置（普通版或商店版），无法确认客户端实际使用哪一份。请在 Claude 的第三方模型设置中核对配置目录；云桥未自动写入任何位置。' };
   const selected = existing[0] ?? candidates[0];
   return { status: 'resolved', source: selected.source, root: selected.root, candidates,

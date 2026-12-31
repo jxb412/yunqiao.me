@@ -42,7 +42,7 @@ export type ToolChoice =
   | { type: 'none' }
   | { type: 'tool'; name: string };
 
-export type StopReason = 'end_turn' | 'max_tokens' | 'tool_use' | 'stop_sequence' | 'error';
+export type StopReason = 'end_turn' | 'max_tokens' | 'tool_use' | 'stop_sequence' | 'content_filter' | 'error';
 
 export interface Usage {
   inputTokens: number;

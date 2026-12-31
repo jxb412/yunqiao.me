@@ -13,7 +13,7 @@ let checks = 0, sequence = 0;
 const check = (name, run) => { run(); checks++; console.log(`PASS ${name}`); };
 try {
   const output = path.join(temporary, 'paths.cjs');
-  await build({ stdin: { contents: "export * from './src/core/claudeDesktopPaths.ts'; export { getAdapter } from './src/core/agents/adapters.ts'; export { syncLocalClients } from './src/core/localClients.ts'; export { AuroraStore } from './src/core/store/index.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: output, bundle: true, platform: 'node', format: 'cjs', define: { 'process.platform': '"win32"' }, logLevel: 'silent' });
+  await build({ stdin: { contents: "export * from './src/core/claudeDesktopPaths.ts'; export { runAction } from './src/core/actions.ts'; export { officialSwitch } from './src/core/agents/officialSwitch.ts'; export { getAdapter } from './src/core/agents/adapters.ts'; export { syncLocalClients } from './src/core/localClients.ts'; export { AuroraStore } from './src/core/store/index.ts';", resolveDir: process.cwd(), loader: 'ts' }, outfile: output, bundle: true, platform: 'node', format: 'cjs', define: { 'process.platform': '"win32"' }, logLevel: 'silent' });
   const api = createRequire(import.meta.url)(output);
   const adapter = api.getAdapter('claude-desktop');
   const provider = { id: 'private-fixture', name: 'Fixture', format: 'anthropic', baseUrl: 'https://fixture.invalid', enabled: true, apiKeys: [{ id: 'key', key: 'sk-private-fixture-key', enabled: true }], models: [{ id: 'claude-sonnet-4-6' }] };
@@ -48,6 +48,67 @@ try {
   check('Multiple Store package identities require a clear target instead of newest-directory guessing', () => {
     const f = fixture(); fs.mkdirSync(f.pkg, { recursive: true }); fs.mkdirSync(path.join(f.base, 'Packages', 'Claude_abcdefghijklm'), { recursive: true });
     assert.equal(api.resolveClaudeDesktopConfig(f.options).status, 'ambiguous'); assert.equal(adapter.connect(context).ok, false);
+  });
+  for (const source of ['standard', 'msix']) {
+    const f = fixture();
+    const store = new api.AuroraStore(path.join(f.home, 'store'));
+    store.saveSettings({ gatewayToken: context.token });
+    const saved = store.saveProvider({ ...provider, id: undefined, apiKeys: [{ ...provider.apiKeys[0], weight: 1 }] });
+    const deps = { store, platform: 'win32', dataDir: store.dir, gatewayUrl: () => context.gatewayUrl, gatewayStatus: () => ({running: true}) };
+    const agentId = 'claude-desktop';
+    const act = (action, patch = {}) => api.runAction(deps, 'agent.' + action, { agentId, providerId: saved.id, model: context.model, mode: 'gateway', ...patch });
+    const files = api.claudeDesktopConfigFiles(source === 'standard' ? f.base : f.msix);
+    const untouched = api.claudeDesktopConfigFiles(source === 'standard' ? f.msix : f.base);
+    write(files[0], { keep: 42 });
+    write(untouched[0], { keep: 'unrelated' });
+    const choices = await act('preview');
+    assert.equal(choices.ok, false);
+    assert.equal(choices.claudeLocations.length, 2);
+    const chosen = choices.claudeLocations.find(c => c.source === source);
+    const other = choices.claudeLocations.find(c => c.source !== source);
+    const remote = await api.runAction({ ...deps, platform: 'web' }, 'agent.preview', { agentId, providerId: saved.id, model: context.model, claudeLocation: chosen.id });
+    assert(!remote.ok && !remote.claudeLocations && !JSON.stringify(remote).includes(chosen.root));
+    assert(!JSON.stringify(choices).includes('unrelated'));
+    assert.equal((await act('preview', { claudeLocation: f.home })).ok, false);
+    assert.equal((await act('connect', { claudeLocation: chosen.id })).ok, false);
+    const pre = await act('preview', { claudeLocation: chosen.id });
+    assert(pre.ok, pre.message);
+    assert.deepEqual(pre.files.map(x => x.path), files);
+    assert.equal((await act('connect', { claudeLocation: other.id, revision: pre.revision })).ok, false);
+    const applied = await act('connect', { claudeLocation: chosen.id, revision: pre.revision });
+    assert(applied.ok, applied.message);
+    assert.equal(JSON.parse(fs.readFileSync(files[0])).keep, 42);
+    assert.equal(JSON.parse(fs.readFileSync(files[0])).deploymentMode, '3p');
+    assert.equal(store.listAgents()[agentId].configPath, files[0]);
+    assert((await act('preview')).ok);
+    assert(!(await act('preview', { claudeLocation: other.id })).ok);
+    const report = await api.runAction(deps, 'agent.diagnose', { agentId });
+    assert.equal(report.checks.find(c => c.id === 'location')?.status, 'ok');
+    if (source === 'msix') {
+      const preview = api.officialSwitch(store, {agentId});
+      assert(preview.ok && preview.needsSwitch, preview.message);
+      assert(preview.files.every(file => files.includes(file)));
+      assert(api.officialSwitch(store, {agentId, revision: preview.revision}).ok);
+    } else {
+      const restored = await act('disconnect');
+      assert(restored.ok, restored.message);
+      assert.deepEqual(JSON.parse(fs.readFileSync(files[0])), { keep: 42 });
+    }
+    assert.deepEqual(JSON.parse(fs.readFileSync(untouched[0])), { keep: 'unrelated' });
+    assert(!untouched.slice(1).some(file => fs.existsSync(file)));
+    checks++;
+    console.log('PASS Choosing a verified ' + source + ' location keeps preview, save and restore on that install');
+  }
+  check('A removed selection cannot silently redirect to another installation', () => {
+    const f = fixture();
+    write(profile(f.base), profileValue);
+    fs.mkdirSync(f.pkg, { recursive: true });
+    const scoped = api.getAdapter('claude-desktop',api.claudeDesktopConfigFiles(f.msix)[0]);
+    const pre = scoped.preview(context); assert(pre.ok);
+    fs.rmdirSync(f.pkg);
+    assert(!scoped.connect({ ...context, expectedRevision: pre.revision }).ok);
+    assert(!fs.existsSync(api.claudeDesktopConfigFiles(f.base)[0]));
+    assert(!fs.existsSync(f.msix));
   });
   check('Preview and application use only the Store root and preserve unrelated profiles', () => {
     const f = fixture(); write(profile(f.msix), profileValue); const files = api.claudeDesktopConfigFiles(f.msix);

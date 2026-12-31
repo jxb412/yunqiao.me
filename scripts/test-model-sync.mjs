@@ -73,6 +73,23 @@ try {
     assert.deepEqual(current.models.map(m => m.id), ['existing', 'remove-me', 'good', 'bounded']);
     assert.equal(current.models[2].contextWindow, undefined); assert.equal(current.models[3].contextWindow, 32000);
   }, { data: [null, 5, { id: 12 }, { id: 'bad\nid' }, { id: 'good', context_window: -1 }, { id: 'good' }, { name: 'models/bounded', inputTokenLimit: 32000 }] });
+  await check('Explicit catalog limits also fill existing manual IDs without adding models or replacing prices', () => {}, (result, current) => {
+    assert.equal(result.ok, true); assert.equal(result.added, 0); assert.equal(result.updated, 2);
+    assert.deepEqual(current.models, [
+      { id: 'existing', inputPrice: 2, contextWindow: 128000, maxOutput: 16000, capabilities: { tools: false } },
+      { id: 'remove-me', contextWindow: 64000, maxOutput: 4096, capabilities: { tools: true } },
+    ]);
+  }, { data: [
+    { id: 'existing', context_window: 0, max_input_tokens: 128000, max_output_tokens: 16000, supports_function_calling: false, inputPrice: 8 },
+    { id: 'remove-me', context_length: 64000, output_token_limit: 4096, capabilities: { tools: true }, supports_function_calling: false },
+  ] });
+  await check('Model catalog accepts native Gemini input/output limits and rejects malformed metadata', () => {}, (result, current) => {
+    assert.equal(result.ok, true);
+    assert.deepEqual(current.models.slice(2), [{ id: 'good', contextWindow: 8000, maxOutput: 4000 }, { id: 'bad' }]);
+  }, { models: [
+    { name: 'models/good', inputTokenLimit: 8000, outputTokenLimit: 4000 },
+    { name: 'models/bad', context_length: Number.MAX_SAFE_INTEGER + 1, max_input_tokens: '2048', outputTokenLimit: -1, max_output_tokens: 1.5, capabilities: { tools: 'true' } },
+  ] }, 'gemini');
   await check('显式 reasoning 元数据规范化且不覆盖本地或并发能力设置', p => store.saveProvider({ ...p,
     models: [{ id: 'existing', capabilities: { tools: true, thinking: false } }, { id: 'remove-me' }] }), (result, current) => {
     assert.equal(result.ok, true);
@@ -232,6 +249,13 @@ try {
     } finally { upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve)); }
   }
   const token = 'opaque/+&=?%';
+  await checkPages('openai-responses', page => ({ body: page === 1
+    ? { data: [{ id: 'gpt-6', capabilities: { thinking: false } }], has_more: true, last_id: token }
+    : { data: [{ id: 'gpt-6', max_input_tokens: 64000, max_output_tokens: 4000, capabilities: { thinking: true, tools: true } }] } }),
+  ({ result, saved }) => {
+    assert.equal(result.added, 1);
+    assert.deepEqual(saved[1], { id: 'gpt-6', contextWindow: 64000, maxOutput: 4000, capabilities: { thinking: false, tools: true } });
+  });
   for (const [suffix, expected] of [['/v1beta/openai/v1/', '/relay/v1beta/models'], ['/v1alpha', '/relay/v1alpha/models']]) {
     await checkPages('gemini', () => ({ body: { models: [{ name: 'models/fixture' }] } }), ({ result, pages }) => {
       assert.equal(result.ok, true);
@@ -275,6 +299,7 @@ try {
     [{ body: { data: [] } }, missing, /列表为空/],
     [{ raw: '<html>' + privateMarker }, missing, /网页/],
     [{ body: { error: privateMarker } }, missing, /返回错误/],
+    [{ body: { success: false, msg: privateMarker, data: [{ id: 'stale' }] } }, missing, /返回错误/],
     [{ raw: 'broken' }, missing, /格式/],
     [missing, missing, /404.*手动添加/],
   ]) {
@@ -294,6 +319,11 @@ try {
     incomplete(context);
     assert.equal(context.pages.length, 2);
     assert.match(context.result.message, /第 2 页.*403.*网页/);
+  });
+  await checkPages('gemini', page => page === 1 ? { body: { models: [{ name: 'models/partial' }], nextPageToken: 'next' } }
+    : { body: { success: false, msg: privateMarker, models: [{ name: 'models/stale' }] } }, context => {
+    incomplete(context); assert.equal(context.pages.length, 2);
+    assert.match(context.result.message, /第 2 页.*返回错误/); assert(!JSON.stringify(context.result).includes(privateMarker));
   });
   console.log('PASS Actionable failures, private errors, 404 precedence, alternate path and interrupted pagination');
   await checkPages('gemini', page => ({ body: { models: [{ name: 'models/partial' }], nextPageToken: String(page % 2) } }), context => {

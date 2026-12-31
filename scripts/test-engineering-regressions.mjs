@@ -469,6 +469,9 @@ try {
       store.readYesterdayUsage = () => yesterday;
       const yesterdayResponse = await runAction({ store, dataDir: store.dir }, 'usage.yesterday');
       assert.equal(yesterdayResponse.summary.readIncomplete, true);
+      const todayResponse = await runAction({ store, dataDir: store.dir }, 'usage.today');
+      assert.equal(todayResponse.summary.readIncomplete, true);
+      assert.equal(typeof todayResponse.summary.readWarning, 'string');
     } finally { fs.readFileSync = originalReadFile; fs.openSync = originalOpen; }
   });
   await check('A damaged multi-megabyte log line is skipped without hiding valid earlier requests', () => {
@@ -534,7 +537,7 @@ try {
       if (originalZone === undefined) delete process.env.TZ; else process.env.TZ = originalZone;
     }
   });
-  await check('Yesterday uses local calendar boundaries and one snapshot for totals, charts and recent requests', async () => {
+  await check('Today and yesterday use local calendar boundaries and one snapshot for totals, charts and recent requests', async () => {
     const originalZone = process.env.TZ;
     try {
       for (const [zone, year, month, date, expectedHours] of [
@@ -547,8 +550,10 @@ try {
         assert.equal((end - start) / 3600000, expectedHours);
         const store = fresh(), read = store.readYesterdayUsage.bind(store);
         store.readYesterdayUsage = () => read(end);
+        store.readTodayUsage = store.readTodayUsage.bind(store, start);
         const deps = { store, dataDir: store.dir };
         const noUsage = await runAction(deps, 'usage.yesterday');
+        assert.deepEqual(await runAction(deps, 'usage.today'), noUsage);
         assert.deepEqual(noUsage.summary.byDay, []);
         assert.deepEqual(noUsage.recent, []);
         const event = { agent: 'fixture', providerId: 'p', providerName: 'P', model: 'm',
@@ -563,6 +568,7 @@ try {
         append(end.getTime() - 1, 'last', dayKey(end));
         append(end.getTime(), 'today', dayKey(end));
         const { summary, recent } = await runAction(deps, 'usage.yesterday');
+        assert.deepEqual(await runAction(deps, 'usage.today', { days: 30, now: end.getTime() }), { summary, recent });
         assert.equal(summary.totals.calls, 201);
         assert.equal(summary.totals.cost, 201);
         assert.deepEqual(summary.byDay.map(row => [row.day, row.calls]), [[dayKey(start), 201]]);

@@ -402,44 +402,49 @@ codexDesktop.connect = ctx => {
   return notice ? { ...result, message: `共享编程配置已保存并备份。${notice}` } : result;
 };
 const DESKTOP_PROFILE = CLAUDE_DESKTOP_PROFILE;
-function desktopConfigPaths(): string[] {
-  const selected = resolveClaudeDesktopConfig();
-  return selected.root ? claudeDesktopConfigFiles(selected.root) : [];
+function makeClaudeDesktopAdapter(selectedFile?: string): AgentAdapter {
+  const resolve = () => resolveClaudeDesktopConfig({ selectedFile });
+  const desktopConfigPaths = () => {
+    const selected = resolve();
+    return selected.root ? claudeDesktopConfigFiles(selected.root) : [];
+  };
+  const claudeDesktop = makeAdapter({
+    id: 'claude-desktop', name: 'Claude 桌面版', vendor: 'Anthropic', category: 'desktop', support: 'automatic', protocol: 'anthropic', description: '通过支持第三方配置的 Claude Desktop 版本接入模型网关。',
+    supportNote: '使用 Claude Desktop 的第三方配置，将供应商提供的兼容 Claude 型号写入桌面模型菜单。',
+    docsUrl: 'https://claude.com/docs/third-party/claude-desktop/models', desktop: 'Claude', paths: desktopConfigPaths,
+    warnings: ['仅适用于支持 3P / Gateway 的 Claude Desktop 版本；旧版不会读取此配置。', '模型映射模式使用期间需保持云桥网关运行。客户端功能也取决于上游模型能力。'],
+    plan(ctx) {
+      const selected = resolve();
+      if (!selected.root) throw new Error(selected.reason);
+      const [normal, thirdParty, metaFile, profileFile] = claudeDesktopConfigFiles(selected.root), ep = connectionParameters(ctx, 'anthropic');
+      const normalSnapshot = snapshotConfigText(normal), thirdSnapshot = snapshotConfigText(thirdParty);
+      const metaSnapshot = snapshotConfigText(metaFile), profileSnapshot = snapshotConfigText(profileFile);
+      const merge = (snapshot: typeof normalSnapshot, update: (value: Record<string, any>) => void) =>
+        mergeConfigFile(snapshot, ctx.rebuildConfig, input => {
+          const value = jsonObject(input.path, input);
+          update(value);
+          return plannedJson(input, value);
+        });
+      const deploy = (value: Record<string, any>) => { value.deploymentMode = '3p'; };
+      return [merge(normalSnapshot, deploy), merge(thirdSnapshot, deploy), merge(metaSnapshot, meta => {
+        if (meta.entries && !Array.isArray(meta.entries)) throw new ConfigFormatError('Claude Desktop profile 索引 entries 不是数组');
+        meta.entries = (meta.entries || []).filter((x: any) => x?.id !== DESKTOP_PROFILE);
+        meta.entries.push({ id: DESKTOP_PROFILE, name: '云桥 AI' }); meta.appliedId = DESKTOP_PROFILE;
+      }), merge(profileSnapshot, profile => Object.assign(profile, { inferenceProvider: 'gateway', inferenceGatewayBaseUrl: ctx.mode === 'gateway' ? ep.baseUrl + '/claude-desktop' : ep.baseUrl, inferenceGatewayAuthScheme: 'bearer', inferenceGatewayApiKey: ep.apiKey,
+        inferenceModels: claudeDesktopModels(ctx.provider, ctx.model) }))];
+    },
+  });
+  claudeDesktop.restorePaths = backup => claudeDesktopRestorePaths(backup);
+  claudeDesktop.detect = () => {
+    const selected = resolve(), files = selected.root ? claudeDesktopConfigFiles(selected.root) : [];
+    const command = desktopPath('Claude');
+    return { installed: !!command, configured: files.some(file => fs.existsSync(file)), command, configPath: files[0],
+      evidence: [selected.reason, ...selected.candidates.filter(candidate => candidate.existing).map(candidate => candidate.root)],
+      ...(selected.status !== 'resolved' ? { detectionError: selected.reason } : {}) };
+  };
+  return claudeDesktop;
 }
-const claudeDesktop = makeAdapter({
-  id: 'claude-desktop', name: 'Claude 桌面版', vendor: 'Anthropic', category: 'desktop', support: 'automatic', protocol: 'anthropic', description: '通过支持第三方配置的 Claude Desktop 版本接入模型网关。',
-  supportNote: '使用 Claude Desktop 的第三方配置，将供应商提供的兼容 Claude 型号写入桌面模型菜单。',
-  docsUrl: 'https://claude.com/docs/third-party/claude-desktop/models', desktop: 'Claude', paths: desktopConfigPaths,
-  warnings: ['仅适用于支持 3P / Gateway 的 Claude Desktop 版本；旧版不会读取此配置。', '模型映射模式使用期间需保持云桥网关运行。客户端功能也取决于上游模型能力。'],
-  plan(ctx) {
-    const selected = resolveClaudeDesktopConfig();
-    if (!selected.root) throw new Error(selected.reason);
-    const [normal, thirdParty, metaFile, profileFile] = claudeDesktopConfigFiles(selected.root), ep = connectionParameters(ctx, 'anthropic');
-    const normalSnapshot = snapshotConfigText(normal), thirdSnapshot = snapshotConfigText(thirdParty);
-    const metaSnapshot = snapshotConfigText(metaFile), profileSnapshot = snapshotConfigText(profileFile);
-    const merge = (snapshot: typeof normalSnapshot, update: (value: Record<string, any>) => void) =>
-      mergeConfigFile(snapshot, ctx.rebuildConfig, input => {
-        const value = jsonObject(input.path, input);
-        update(value);
-        return plannedJson(input, value);
-      });
-    const deploy = (value: Record<string, any>) => { value.deploymentMode = '3p'; };
-    return [merge(normalSnapshot, deploy), merge(thirdSnapshot, deploy), merge(metaSnapshot, meta => {
-      if (meta.entries && !Array.isArray(meta.entries)) throw new ConfigFormatError('Claude Desktop profile 索引 entries 不是数组');
-      meta.entries = (meta.entries || []).filter((x: any) => x?.id !== DESKTOP_PROFILE);
-      meta.entries.push({ id: DESKTOP_PROFILE, name: '云桥 AI' }); meta.appliedId = DESKTOP_PROFILE;
-    }), merge(profileSnapshot, profile => Object.assign(profile, { inferenceProvider: 'gateway', inferenceGatewayBaseUrl: ctx.mode === 'gateway' ? ep.baseUrl + '/claude-desktop' : ep.baseUrl, inferenceGatewayAuthScheme: 'bearer', inferenceGatewayApiKey: ep.apiKey,
-      inferenceModels: claudeDesktopModels(ctx.provider, ctx.model) }))];
-  },
-});
-claudeDesktop.restorePaths = backup => claudeDesktopRestorePaths(backup);
-claudeDesktop.detect = () => {
-  const selected = resolveClaudeDesktopConfig(), files = selected.root ? claudeDesktopConfigFiles(selected.root) : [];
-  const command = desktopPath('Claude');
-  return { installed: !!command, configured: files.some(file => fs.existsSync(file)), command, configPath: files[0],
-    evidence: [selected.reason, ...selected.candidates.filter(candidate => candidate.existing).map(candidate => candidate.root)],
-    ...(selected.status !== 'resolved' ? { detectionError: selected.reason } : {}) };
-};
+const claudeDesktop = makeClaudeDesktopAdapter();
 function copilotPaths(): [string, string] {
   return copilotCliPaths(home(), process.env.AURORA_CLIENT_HOME ? {} : process.env);
 }
@@ -525,7 +530,10 @@ const manualSpecs: AdapterSpec[] = [
   { id: 'antigravity-ide', name: 'Antigravity IDE', vendor: 'Google', category: 'desktop', protocol: 'gemini', support: 'unsupported', description: 'Google 的编程编辑器。', supportNote: '支持检测和启动编辑器。第三方模型网关配置尚未验证。', docsUrl: 'https://antigravity.google/' },
 ];
 export const AGENT_ADAPTERS: AgentAdapter[] = [claudeCode, claudeDesktop, codexCli, codexDesktop, geminiCli, copilotCli, ...manualSpecs.map(makeAdapter)];
-export function getAdapter(id: string): AgentAdapter | undefined { return AGENT_ADAPTERS.find(a => a.id === (id === 'codex-desktop' ? 'chatgpt-desktop' : id)); }
+export function getAdapter(id: string, selectedFile?: string): AgentAdapter | undefined {
+  if (id === 'claude-desktop' && selectedFile) return makeClaudeDesktopAdapter(selectedFile);
+  return AGENT_ADAPTERS.find(a => a.id === (id === 'codex-desktop' ? 'chatgpt-desktop' : id));
+}
 let detectCache: { at: number; data: Record<string, AgentDetection> } | null = null;
 let detectionRevision = 0;
 /** Background discovery uses the same trusted selection and invalidation generation. */

@@ -1,11 +1,12 @@
 import https from 'node:https';
 import http from 'node:http';
+import { win32 } from 'node:path';
 import { isValidContextWindow } from './modelContext.js';
 import { createHash } from 'node:crypto';
 import { URL } from 'node:url';
 import type { AuroraStore, Provider, ProviderModel } from './store/index.js';
 import { newId, nowIso } from './util.js';
-import { GITHUB_RELEASE_API, GITHUB_RELEASE_PAGE, OFFICIAL_SITE_ORIGIN, OFFICIAL_UPDATE_URL, RELEASE_REPOSITORY } from './releaseSources.js';
+import { GITHUB_RELEASE_API, GITHUB_RELEASE_PAGE, OFFICIAL_RELEASE_MANIFEST, OFFICIAL_SITE_ORIGIN, OFFICIAL_UPDATE_URL, RELEASE_REPOSITORY } from './releaseSources.js';
 
 /**
  * 云端目录 + 更新检查 + 官方账号导入。
@@ -256,6 +257,7 @@ export interface UpdateInfo {
   fallbackUrl: string;
   releaseUrl: string;
   assetName?: string;
+  sha256?: string;
 }
 
 export type UpdatePlatform = 'win' | 'mac' | 'linux' | 'ios';
@@ -263,6 +265,17 @@ export type UpdateArch = 'x64' | 'arm64' | 'ia32';
 export interface UpdateTarget { platform?: UpdatePlatform; arch?: UpdateArch }
 export interface UpdateCheckOptions extends UpdateTarget { source?: 'website'; minimumVersion?: string }
 type JsonRequest = (url: string) => Promise<any>;
+type UpdateRuntime = Pick<NodeJS.Process, 'platform' | 'execPath' | 'env'>;
+
+// electron-builder's NSIS launcher sets these even when the outer EXE was renamed.
+// Children inherit the variables, so also check our unpacked application path.
+function portableWindowsLaunch({ platform, execPath, env }: UpdateRuntime): boolean {
+  const file = env.PORTABLE_EXECUTABLE_FILE, dir = env.PORTABLE_EXECUTABLE_DIR;
+  return platform === 'win32' && !!file && !!dir && win32.isAbsolute(file) && win32.isAbsolute(dir)
+    && win32.extname(file).toLowerCase() === '.exe' && win32.relative(dir, win32.dirname(file)) === ''
+    && /^(?:yunqiao-ai-toolbox|YunQiaoAI)$/i.test(env.PORTABLE_EXECUTABLE_APP_FILENAME ?? '')
+    && win32.basename(execPath).toLowerCase() === 'yunqiaoai.exe' && win32.basename(win32.dirname(execPath)).toLowerCase() === 'app';
+}
 
 function releaseVersion(value: unknown, stable = false): { text: string; core: number[]; pre: string[] } {
   if (typeof value !== 'string' || value.length > 100 || value.trim() !== value) throw new Error('版本号格式无效');
@@ -336,16 +349,19 @@ function result(current: string, version: string, url: string, source: UpdateInf
   return { current, version, notes: typeof notes === 'string' ? notes.slice(0, 50000) : '', mandatory: hasUpdate && mandatory, hasUpdate, url: hasUpdate ? url : '', source, fallbackUrl: source === 'website' && hasUpdate ? url : '', releaseUrl, assetName, publishedAt: publishedAt(date) };
 }
 
-export function githubUpdate(data: any, current: string, target: Required<UpdateTarget>): UpdateInfo {
+export function githubUpdate(data: any, current: string, target: Required<UpdateTarget>, portable = false): UpdateInfo {
   if (!data || data.draft !== false || data.prerelease !== false || !Array.isArray(data.assets) || data.assets.length > 1000) throw new Error('GitHub 未提供正式发布信息');
   const version = releaseVersion(data.tag_name, true).text, releaseUrl = githubReleasePage(data.html_url, data.tag_name);
   const candidates = data.assets.flatMap((asset: any) => {
     if (!asset || typeof asset.name !== 'string' || asset.state !== 'uploaded' || !Number.isSafeInteger(asset.size) || asset.size <= 0) return [];
     const rank = clientAssetRank(asset.name, version, target); if (rank < 0) return [];
-    try { return [{ rank, name: asset.name, url: githubAssetUrl(asset.browser_download_url, data.tag_name, asset.name) }]; } catch { return []; }
+    if (portable && !/-portable\.exe$/i.test(asset.name)) return [];
+    const sha256 = typeof asset.digest === 'string' ? /^sha256:([a-f0-9]{64})$/i.exec(asset.digest)?.[1].toLowerCase() : undefined;
+    try { return [{ rank, name: asset.name, sha256, url: githubAssetUrl(asset.browser_download_url, data.tag_name, asset.name) }]; } catch { return []; }
   }).sort((a: any, b: any) => a.rank - b.rank || a.name.localeCompare(b.name));
   if (!candidates.length) throw new Error('GitHub 正式发布暂未提供当前平台的客户端安装包');
-  const selected = candidates[0]; return result(current, version, selected.url, 'github', data.body, data.published_at, releaseUrl, selected.name);
+  const selected = candidates[0];
+  return { ...result(current, version, selected.url, 'github', data.body, data.published_at, releaseUrl, selected.name), sha256: selected.sha256 };
 }
 
 export function websiteUpdate(data: any, current: string, target: Required<UpdateTarget>): UpdateInfo {
@@ -368,16 +384,40 @@ export function websiteUpdate(data: any, current: string, target: Required<Updat
   return result(current, version, url.href, 'website', data.notes, data.publishedAt, GITHUB_RELEASE_PAGE, assetName, data.mandatory === true);
 }
 
-export async function checkUpdate(current: string, target: UpdateCheckOptions = {}, request: JsonRequest = getJson): Promise<UpdateInfo> {
+// The website update API points to the installer. Only use a portable sibling
+// when the published installer and release manifest describe the same build.
+function portableWebsiteUpdate(info: UpdateInfo, data: any, manifest: any, arch: UpdateArch): UpdateInfo {
+  const base = `${OFFICIAL_SITE_ORIGIN}/releases/`;
+  const prefix = `YunQiaoAI-${info.version}-win-${arch}-`;
+  const name = prefix + 'portable.exe';
+  const mismatch = new Error('官网便携版与当前发布信息不匹配，请稍后重试或查看 GitHub 发布页');
+  if (manifest?.version !== info.version || !Array.isArray(manifest.files) || manifest.files.length > 1000
+    || data.platform !== 'win' || data.arch !== arch || data.hasUpdate !== true
+    || (info.assetName !== prefix + 'setup.exe' && info.assetName !== name) || info.url !== base + info.assetName) throw mismatch;
+  function digest(filename: string): string {
+    const records = manifest.files.filter((file: any) => file?.file === filename);
+    const record = records[0];
+    if (records.length !== 1 || !Number.isSafeInteger(record.bytes) || record.bytes <= 0
+      || typeof record.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(record.sha256)) throw mismatch;
+    return record.sha256.toLowerCase();
+  }
+  if (typeof data.sha256 !== 'string' || digest(info.assetName) !== data.sha256.toLowerCase()) throw mismatch;
+  return { ...info, assetName: name, url: base + name, fallbackUrl: base + name, sha256: digest(name) };
+}
+
+export async function checkUpdate(current: string, target: UpdateCheckOptions = {}, request: JsonRequest = getJson, runtime: UpdateRuntime = process): Promise<UpdateInfo> {
   const normalized = releaseVersion(current).text, selected = updateTarget(target);
+  const portable = selected.platform === 'win' && portableWindowsLaunch(runtime);
   if (target.source !== undefined && target.source !== 'website') throw new Error('未知更新来源');
   const minimum = target.minimumVersion === undefined ? undefined : releaseVersion(target.minimumVersion, true).text;
-  if (target.source !== 'website') try { return githubUpdate(await request(GITHUB_RELEASE_API), normalized, selected); } catch { /* Network, rate limits, malformed metadata or missing platform assets use the official fallback. */ }
+  if (target.source !== 'website') try { return githubUpdate(await request(GITHUB_RELEASE_API), normalized, selected, portable); } catch { /* Network, rate limits, malformed metadata or missing platform assets use the official fallback. */ }
   const endpoint = new URL(OFFICIAL_UPDATE_URL); endpoint.searchParams.set('platform', selected.platform); endpoint.searchParams.set('arch', selected.arch); endpoint.searchParams.set('current', normalized);
   try {
-    const info = websiteUpdate(await request(endpoint.href), normalized, selected);
+    const data = await request(endpoint.href);
+    const info = websiteUpdate(data, normalized, selected);
     if (minimum && compareReleaseVersions(info.version, minimum) < 0) throw new Error(`官网备用包尚未同步到 ${minimum}，请使用 GitHub 下载或稍后重试`);
     if (target.source === 'website' && compareReleaseVersions(info.version, normalized) < 0) throw new Error('官网备用包版本低于当前客户端，已阻止下载');
+    if (portable && info.hasUpdate) return portableWebsiteUpdate(info, data, await request(OFFICIAL_RELEASE_MANIFEST), selected.arch);
     return info;
   } catch (error) { throw new Error(`${target.source === 'website' ? '官网备用检查未完成' : 'GitHub 暂不可用或缺少匹配安装包；官网备用检查未完成'}：${(error as Error).message}`); }
 }

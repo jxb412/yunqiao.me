@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
-import * as zlib from 'node:zlib';
+import { GatewayRequestError } from './requestBody.js';
 import { parse } from 'smol-toml';
 import { codexHome } from '../codex.js';
 import { configuredProviderKeys } from '../providerCredentials.js';
@@ -45,31 +45,8 @@ export type CodexCoexistPlan = {
   kind: 'gateway'; path: '/v1/responses'; headers: Record<string, string>; body: Record<string, any>; model: string;
   historyTarget?: CodexHistoryTarget;
 };
-export class CodexCoexistError extends Error {
-  constructor(public readonly status: number, message: string) { super(message); this.name = 'CodexCoexistError'; }
-}
-
-/** Modern native Codex sends zstd. Decode before JSON parsing, with both compressed and expanded bounds. */
-export async function readCodexCoexistBody(req: IncomingMessage): Promise<unknown> {
-  const encoding = String(req.headers['content-encoding'] || 'identity').trim().toLowerCase();
-  if (!['identity', 'zstd', 'gzip'].includes(encoding)) throw new CodexCoexistError(415, '共存接口不支持此请求压缩格式');
-  const chunks: Buffer[] = []; let bytes = 0; const limit = 32 * 1024 * 1024;
-  for await (const chunk of req) {
-    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    bytes += data.length;
-    if (bytes > limit) throw new CodexCoexistError(413, '共存请求体超过32MB');
-    chunks.push(data);
-  }
-  let body: Buffer<ArrayBufferLike> = Buffer.concat(chunks);
-  if (encoding !== 'identity') {
-    const decompress = encoding === 'gzip' ? zlib.gunzip : (zlib as any).zstdDecompress;
-    if (!decompress) throw new CodexCoexistError(415, '当前运行环境不支持此请求压缩，请更新桌面运行环境');
-    try {
-      body = await new Promise<Buffer>((resolve, reject) => decompress(body, { maxOutputLength: limit }, (error: Error | null, value: Buffer) => error ? reject(error) : resolve(value)));
-    } catch { throw new CodexCoexistError(400, '压缩请求无效或解压后超过32MB'); }
-  }
-  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)); }
-  catch { throw new CodexCoexistError(400, '请求体不是合法 UTF-8 JSON'); }
+export class CodexCoexistError extends GatewayRequestError {
+  constructor(status: number, message: string) { super(status, message); this.name = 'CodexCoexistError'; }
 }
 
 function boundedJson(file: string, limit: number): any {

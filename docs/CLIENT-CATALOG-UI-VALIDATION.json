@@ -1,9 +1,11 @@
 {
   "passed": true,
-  "count": 18,
+  "count": 21,
   "checks": [
     "A provider created from a nonempty preset synchronizes upstream models and preserves the selected preset model",
     "Pending client preview locks model edits; failed application requires a fresh reviewed selection and revision",
+    "Manual model ID shows matching preset metadata after blur with no writes before preview",
+    "A different endpoint does not inherit preset-specific limits or prices from the original provider",
     "unavailable model discovery keeps the saved provider usable; manual IDs are saved before preview without duplicate providers",
     "reject model discovery keeps the saved provider usable; manual IDs are saved before preview without duplicate providers",
     "Official-account models stay restricted to the verified native model catalog",
@@ -19,6 +21,7 @@
     "Real directory keeps OpenAI, Anthropic and Gemini first, then international/domestic/relay/local groups across reordered remote updates; filters and selection survive",
     "Shared client/provider preset picker uses the same priority and finds the OpenAI preset by ChatGPT alias",
     "Cloud-import chooser presents the same international-first order without changing imported data",
+    "Relay shortcut keeps the last provider, mode and editable Claude roles, requires review, and hides missing or inactive choices",
     "No renderer exceptions or real client/configuration/network actions occurred"
   ],
   "scope": "Real React components with controlled IPC; no real client, provider or published catalog changes"

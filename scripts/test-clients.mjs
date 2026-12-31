@@ -38,6 +38,25 @@ try {
   check('Generated Codex config parses independently as valid TOML', () => { assert.equal(toml.status, 0, toml.stderr); const value = JSON.parse(toml.stdout); assert.equal(value.model, 'prov_test/model-one'); assert.equal(value.model_provider, 'yunqiao'); assert.equal(value.model_providers.yunqiao.requires_openai_auth, false); assert.equal(typeof value.model_providers.yunqiao.stream_idle_timeout_ms, 'number'); assert.equal(value.projects['D:/important'].model, 'project-model'); });
   const second = codex.connect({ ...context, model: 'model-two', previousBackup: connected.backup });
   check('Repeated switches restore the first original configuration', () => { assert(second.ok, second.message); assert(api.getAdapter('codex-desktop').disconnect(second.backup).ok); assert.equal(read(codexFile), original); });
+  check('Empty transport placeholders are replaced exactly once, preserving unrelated keys and hooks', () => {
+    const body = 'model_provider = "yunqiao"\n[model_providers.yunqiao]\nbase_url = ""\nwire_api = \'\' # placeholder\ncustom = true\n'
+      + '[[hooks.Stop]]\nmatcher = ".*"\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo fixture"\n';
+    write(codexFile, body);
+    const preview = codex.preview(context);
+    assert(preview.ok, preview.message);
+    const applied = codex.connect({ ...context, expectedRevision: preview.revision });
+    assert(applied.ok, applied.message);
+    const parser = spawnSync('python', ['-c', 'import sys,tomllib,json; print(json.dumps(tomllib.loads(sys.stdin.read())))'], { input: read(codexFile), encoding: 'utf8' });
+    assert.equal(parser.status, 0, parser.stderr);
+    const parsed = JSON.parse(parser.stdout);
+    assert.equal(parsed.model_providers.yunqiao.base_url, context.gatewayUrl + '/v1');
+    assert.equal(parsed.model_providers.yunqiao.wire_api, 'responses');
+    assert.equal(parsed.model_providers.yunqiao.custom, true);
+    assert.equal(parsed.hooks.Stop[0].hooks[0].command, 'echo fixture');
+    assert(codex.disconnect(applied.backup).ok);
+    assert.equal(read(codexFile), body);
+    write(codexFile, original);
+  });
   for (const providers of [
     'model_providers = { old = { name = "other #1", base_url = "https://other.invalid/v1", timeout = 7 } } # keep inline',
     '[model_providers]\nyunqiao = { name = "old", env_key = "OLD_KEY", custom = "keep" } # keep inline',

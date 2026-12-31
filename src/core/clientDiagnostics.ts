@@ -35,11 +35,13 @@ export function diagnoseClient(deps: ActionDeps, payload: unknown): ClientDiagno
 function inspectClient(deps: ActionDeps, payload: unknown): ClientDiagnosticReport | { ok: false; message: string } {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload) || Object.keys(payload).some(key => key !== 'agentId') || typeof (payload as any).agentId !== 'string')
     return { ok: false, message: '请选择要诊断的客户端' };
-  const adapter = getAdapter((payload as { agentId: string }).agentId);
+  const states = deps.store.listAgents();
+  const id = (payload as { agentId: string }).agentId;
+  const bound = states['claude-desktop'];
+  const adapter = getAdapter(id, id === 'claude-desktop' && bound?.connected && !bound.pendingReapply ? bound.configPath : undefined);
   if (!adapter) return { ok: false, message: '未知客户端' };
   const checks: ClientDiagnosticCheck[] = [];
   const add = (id: string, status: ClientDiagnosticCheck['status'], title: string, detail: string) => checks.push({ id, status, title, detail });
-  const states = deps.store.listAgents();
   const shared = ['codex-cli', 'chatgpt-desktop'].includes(adapter.id);
   const state = states[adapter.id] || (shared ? states['codex-cli'] || states['chatgpt-desktop'] || states['codex-desktop'] : undefined);
   let paths: string[] = [], automatic = false;

@@ -9,6 +9,7 @@ import { persistProviderView, providerBalanceFacts, readProviderView, type Balan
 import { catalogSearchText, sortCatalogEntries } from '../lib/catalogPresentation';
 import '../styles/providers.css';
 import { applyContextDefaults, DEFAULT_CHATGPT_CONTEXT_WINDOW, isChatgptTextModel, isValidContextWindow } from '../../../src/core/modelContext';
+import { fillModelMetadata, matchingPreset } from '../../../src/core/modelMetadata';
 import { providerOrigin } from '../../../src/core/providerBalanceValidation';
 import ContextCompactHint from '../components/ContextCompactHint';
 import { LocalIdentityCard, LocalScanDetails, localTime, useLocalClientScan } from '../components/LocalClients';
@@ -166,9 +167,9 @@ export default function Providers({ state, reload, go }: PageProps) {
       try {
         const r = await call('provider.models', { providerId: saved.id });
         if (!r.ok) throw new Error(r.message || '无法读取模型列表，请稍后重试');
-        if (r.added > 0) {
+        if (r.added > 0 || r.updated > 0) {
           await reload();
-          toast.push(`已自动同步 ${r.added} 个模型`, 'ok');
+          toast.push(r.added ? `已自动同步 ${r.added} 个模型` : `已补齐 ${r.updated} 个模型的参数`, 'ok');
         }
       } catch (e: any) {
         setModelSyncErrors(errors => ({ ...errors, [saved.id]: `供应商已保存，但模型同步失败：${e.message || '请稍后重试'}` }));
@@ -515,10 +516,6 @@ function ProviderCardDetails({ compact, name, children }: { compact: boolean; na
   return compact ? <details className="provider-list-details"><summary aria-label={`查看 ${name} 的模型与各 Key 余额`}>模型与各 Key 余额</summary>{content}</details> : content;
 }
 
-function initialContextDrafts(models: ProviderModel[]) {
-  return Object.fromEntries(models.map((model, index) => [index, String(applyContextDefaults(model).contextWindow ?? '')]));
-}
-
 function parseContextDraft(raw: string): { value?: number; error?: string } {
   const text = raw.trim();
   if (!text) return {};
@@ -557,7 +554,9 @@ function ProviderEditor({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [balanceError, setBalanceError] = useState('');
-  const [contextDrafts, setContextDrafts] = useState<Record<number, string>>(() => initialContextDrafts(value.models ?? []));
+  const [contextDrafts, setContextDrafts] = useState<Record<number, string>>({});
+  const [idDraft, setIdDraft] = useState<{ index: number; text: string }>();
+  const [typedIds, setTypedIds] = useState<Record<number, string>>({});
   const [contextErrors, setContextErrors] = useState<Record<number, string>>({});
   const contextInputs = useRef<Record<number, HTMLInputElement | null>>({});
   const [batchOpen, setBatchOpen] = useState(false);
@@ -573,7 +572,17 @@ function ProviderEditor({
   const onToast = useToast().push;
   const keys = value.apiKeys ?? [];
   const models = value.models ?? [];
-  const contextDraft = (model: ProviderModel, index: number) => contextDrafts[index] ?? String(model.contextWindow ?? '');
+  const knownModels = useMemo(() => {
+    const preset = matchingPreset(value, state.presets);
+    const known = new Map(preset?.models.map(m => [m.id, m]));
+    const saved = state.providers.find(p => p.id === value.id && p.format === value.format && p.baseUrl === value.baseUrl);
+    for (const model of saved?.models ?? []) known.set(model.id, fillModelMetadata(model, known.get(model.id)));
+    return known;
+  }, [value.id, value.format, value.baseUrl, value.presetId, state.providers, state.presets]);
+  // Suggestions are derived from the committed ID. They never become overrides when the ID or endpoint changes.
+  const suggested = (model: ProviderModel, index: number) => typedIds[index] === model.id
+    ? fillModelMetadata(model, knownModels.get(model.id)) : model;
+  const contextDraft = (model: ProviderModel, index: number) => contextDrafts[index] ?? String(applyContextDefaults(suggested(model, index)).contextWindow ?? '');
   const contextForCompactHint = (model: ProviderModel, index: number) => {
     const raw = contextDraft(model, index);
     return !raw.trim() && isChatgptTextModel(model.id) ? DEFAULT_CHATGPT_CONTEXT_WINDOW : parseContextDraft(raw).value;
@@ -581,8 +590,18 @@ function ProviderEditor({
   const batchMatches = (model: ProviderModel, index: number) => (batchScope === 'all' || isChatgptTextModel(model.id)) && (batchMode === 'overwrite' || !contextDraft(model, index).trim());
   const batchCount = models.filter(batchMatches).length;
 
-  function resetContextDrafts(next: ProviderModel[]) {
-    setContextDrafts(initialContextDrafts(next)); setContextErrors({}); setBatchResult('');
+  function resetContextDrafts() {
+    setContextDrafts({}); setContextErrors({}); setBatchResult(''); setTypedIds({}); setIdDraft(undefined);
+  }
+
+  function commitId(index: number, text: string) {
+    if (idDraft?.index !== index) return;
+    setIdDraft(undefined);
+    const id = text.trim();
+    if (id === models[index].id) return;
+    setTypedIds(previous => ({ ...previous, [index]: id }));
+    setBatchResult('');
+    set({ models: models.map((model, i) => i === index ? { ...model, id } : model) });
   }
 
   function validateModels(): ProviderModel[] | undefined {
@@ -590,7 +609,7 @@ function ProviderEditor({
     const next = models.map((model, index) => {
       const result = parseContextDraft(contextDraft(model, index));
       if (result.error) errors[index] = result.error;
-      return { ...model, contextWindow: result.value };
+      return { ...suggested(model, index), contextWindow: result.value };
     });
     setContextErrors(errors);
     if (Object.keys(errors).length) {
@@ -602,6 +621,7 @@ function ProviderEditor({
   }
 
   function commitContext(index: number) {
+    if (contextDrafts[index] === undefined) return;
     const result = parseContextDraft(contextDraft(models[index], index));
     setContextErrors(previous => { const next = { ...previous }; if (result.error) next[index] = result.error; else delete next[index]; return next; });
     if (!result.error) set({ models: models.map((model, i) => i === index ? { ...model, contextWindow: result.value } : model) });
@@ -609,7 +629,7 @@ function ProviderEditor({
 
   function removeModel(index: number) {
     const shift = (items: Record<number, string>) => Object.fromEntries(Object.entries(items).filter(([key]) => Number(key) !== index).map(([key, item]) => [Number(key) > index ? Number(key) - 1 : Number(key), item]));
-    setContextDrafts(shift(contextDrafts)); setContextErrors(shift(contextErrors)); setBatchResult('');
+    setContextDrafts(shift(contextDrafts)); setContextErrors(shift(contextErrors)); setTypedIds(shift(typedIds)); setBatchResult('');
     set({ models: models.filter((_, i) => i !== index) });
   }
 
@@ -627,7 +647,7 @@ function ProviderEditor({
   }
 
   function applyPreset(p: Preset) {
-    resetContextDrafts(p.models);
+    resetContextDrafts();
     setEndpoint(p.baseUrl, {
       presetId: p.id,
       name: p.nameZh || p.name,
@@ -671,7 +691,7 @@ function ProviderEditor({
       {loginTab ? <OfficialAccountPanel state={state} reload={reload} kind={presetAccount(value.presetId)} showAll onBusy={setLoginBusy} /> : <>
       {error && <div className="notice warning" role="alert">{error}</div>}
       <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
-      <Field label="官方厂商目录" hint="启动时自动同步并缓存，与客户端接入共用同一份目录。"><PresetPicker presets={presets} value={value.presetId} onChange={p => { if (p) applyPreset(p); else { resetContextDrafts([]); onChange({ ...EMPTY_PROVIDER(), id: value.id }); } }} /></Field>
+      <Field label="官方厂商目录" hint="启动时自动同步并缓存，与客户端接入共用同一份目录。"><PresetPicker presets={presets} value={value.presetId} onChange={p => { if (p) applyPreset(p); else { resetContextDrafts(); onChange({ ...EMPTY_PROVIDER(), id: value.id }); } }} /></Field>
 
       <div className="grid cols-2">
         <Field label="显示名称">
@@ -788,6 +808,7 @@ function ProviderEditor({
       </div>
 
       <Field label={`模型列表（${(value.models ?? []).length}）`}>
+        <p className="provider-context-hint">改完模型 ID 并离开输入框后，会按当前供应商的已知信息补齐空缺的上下文、最大输出和模型能力。已有设置与价格保持不变。</p>
         <p className="provider-context-hint" id="provider-context-help">上下文窗口可直接输入正整数 tokens，空白也可以编辑。GPT/Codex 文本模型留空时，保存会采用推荐值 {DEFAULT_CHATGPT_CONTEXT_WINDOW}；其他模型留空表示未设置。推荐值不改变模型的真实能力，以上游限制为准。</p>
         <p className="provider-context-hint">修改后，已接入的 ChatGPT/Codex 请到“客户端接入”重新预览并应用，再重启客户端；应用时按上下文的 90% 同步自动压缩阈值。保存不会自动覆盖正在使用的客户端配置。</p>
         <div className="provider-context-tools">
@@ -818,12 +839,9 @@ function ProviderEditor({
                 className="input mono"
                 placeholder="模型 API ID"
                 aria-label={`第 ${i + 1} 行模型 ID`}
-                value={m.id}
-                onChange={(e) => {
-                  const next = [...(value.models ?? [])];
-                  next[i] = { ...m, id: e.target.value };
-                  set({ models: next });
-                }}
+                value={idDraft?.index === i ? idDraft.text : m.id}
+                onChange={e => setIdDraft({ index: i, text: e.target.value })}
+                onBlur={e => commitId(i, e.currentTarget.value)}
               />
               <div className="provider-context-cell">
                 <input
@@ -846,7 +864,8 @@ function ProviderEditor({
               <input
                 className="input"
                 type="number"
-                step="0.01"
+                min={0}
+                step="any"
                 placeholder="待确认"
                 title="输入价：每百万 token 多少美元"
                 value={m.inputPrice ?? ''}
@@ -859,7 +878,8 @@ function ProviderEditor({
               <input
                 className="input"
                 type="number"
-                step="0.01"
+                min={0}
+                step="any"
                 placeholder="待确认"
                 title="输出价：每百万 token 多少美元"
                 value={m.outputPrice ?? ''}
@@ -886,7 +906,7 @@ function ProviderEditor({
               onClick={() => {
                 const n = (value.models ?? []).length;
                 if (!n) return;
-                if (confirm(`清空 ${n} 个模型？清空后可以点「从上游拉取」重新获取`)) { resetContextDrafts([]); set({ models: [] }); }
+                if (confirm(`清空 ${n} 个模型？清空后可以点「从上游拉取」重新获取`)) { resetContextDrafts(); set({ models: [] }); }
               }}
             >
               清空
@@ -901,7 +921,7 @@ function ProviderEditor({
                 running.current = true; setFetching(true); setError('');
                 try {
                   const r = await onFetchModels({ ...value, models });
-                  if (r?.ok && Array.isArray(r.models)) { resetContextDrafts(r.models); set({ ...(r.providerId ? { id: r.providerId } : {}), models: r.models }); }
+                  if (r?.ok && Array.isArray(r.models)) { resetContextDrafts(); set({ ...(r.providerId ? { id: r.providerId } : {}), models: r.models }); }
                   else if (r?.providerId) set({ id: r.providerId, models });
                   if (!r?.ok) setError(`供应商已保存，但模型同步失败：${r?.message || '请稍后重试'}`);
                   onToast(r?.ok ? `已拉取 ${r.models.length} 个模型` : (r?.message ?? "这家没有公开模型列表"), r?.ok ? "ok" : "bad");

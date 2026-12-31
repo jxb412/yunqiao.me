@@ -1,13 +1,45 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { UsageRange } from '../../../src/core/codexLocalUsage';
 import type { PageProps } from '../App';
 import { Btn, Empty, Ico, Stat } from '../components/ui';
 import { UsageRecord, UsageSummary, call, fmtCost, fmtNum, fmtTime } from '../lib/api';
 import { CodexLocalUsagePanel } from './CodexLocalUsagePanel';
 
+const ranges = ['today', 'yesterday', 7, 14, 30] as const;
+const rangeKey = 'yunqiao.usage.range';
+function initialRange(): UsageRange {
+  try {
+    const saved = localStorage.getItem(rangeKey);
+    return ranges.find(value => String(value) === saved) ?? 14;
+  } catch { return 14; }
+}
+
+// Local Codex scans are manual, except that a calendar rollover invalidates the
+// displayed period. Recheck after sleep without polling or rescanning on each focus.
+function useCalendarDay() {
+  const [day, setDay] = useState(() => new Date().toDateString());
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    function schedule() {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      const now = new Date();
+      setDay(now.toDateString());
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      timer = setTimeout(schedule, midnight.getTime() - now.getTime() + 100);
+    }
+    schedule();
+    document.addEventListener('visibilitychange', schedule);
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', schedule); };
+  }, []);
+  return day;
+}
+
 export default function Usage({ state }: PageProps) {
   const [summary, setSummary] = useState<UsageSummary | null>(null);
   const [recent, setRecent] = useState<UsageRecord[]>([]);
-  const [range, setRange] = useState<7 | 14 | 30 | 'yesterday'>(14);
+  const [range, setRange] = useState<UsageRange>(initialRange);
+  const calendarDay = useCalendarDay();
   const [local, setLocal] = useState(false);
   const [tab, setTab] = useState<'overview' | 'requests'>('overview');
   const [live, setLive] = useState<any[]>([]);
@@ -22,9 +54,9 @@ export default function Usage({ state }: PageProps) {
     if (summaryFlight.current) return summaryFlight.current;
     const sequence = ++loadSequence.current;
     const flight = (async () => {
-      if (range === 'yesterday') {
+      if (range === 'today' || range === 'yesterday') {
         try {
-          const result = await call<{ summary: UsageSummary; recent: UsageRecord[] }>('usage.yesterday');
+          const result = await call<{ summary: UsageSummary; recent: UsageRecord[] }>(`usage.${range}`);
           if (sequence === loadSequence.current) {
             setSummary(result.summary);
             setRecent(result.recent);
@@ -34,7 +66,7 @@ export default function Usage({ state }: PageProps) {
         } catch (error: any) {
           if (sequence === loadSequence.current) {
             setRecentStatus('incomplete');
-            setSummaryError(`昨日用量读取失败：${error.message || error}`);
+            setSummaryError(`${range === 'today' ? '今日' : '昨日'}用量读取失败：${error.message || error}`);
           }
         }
         return;
@@ -69,7 +101,7 @@ export default function Usage({ state }: PageProps) {
     const off = window.aurora?.onUsage(() => { if (!document.hidden) void load(); });
     document.addEventListener('visibilitychange', refreshVisible);
     return () => { alive = false; mounted.current = false; loadSequence.current++; summaryFlight.current = null; off?.(); clearInterval(liveTimer); clearInterval(summaryTimer); document.removeEventListener('visibilitychange', refreshVisible); };
-  }, [load, range, local]);
+  }, [load, range, local, calendarDay]);
 
   const maxCost = Math.max(0.01, ...(summary?.byDay ?? []).map((d) => d.cost));
   const summaryComplete = !!summary && !summary.readIncomplete;
@@ -85,9 +117,12 @@ export default function Usage({ state }: PageProps) {
         </div>
         <div className="actions">
           <div className="seg">
-            {(['yesterday', 7, 14, 30] as const).map((value) => (
-              <button key={value} className={range === value ? 'on' : ''} aria-pressed={range === value} onClick={() => setRange(value)}>
-                {value === 'yesterday' ? '昨天' : `${value} 天`}
+            {ranges.map((value) => (
+              <button key={value} className={range === value ? 'on' : ''} aria-pressed={range === value} onClick={() => {
+                setRange(value);
+                try { localStorage.setItem(rangeKey, String(value)); } catch { /* Storage can be disabled. */ }
+              }}>
+                {value === 'today' ? '今天' : value === 'yesterday' ? '昨天' : `${value} 天`}
               </button>
             ))}
           </div>
@@ -101,7 +136,7 @@ export default function Usage({ state }: PageProps) {
         <button className={!local ? 'on' : ''} aria-pressed={!local} onClick={() => setLocal(false)}>网关请求</button>
         <button className={local ? 'on' : ''} aria-pressed={local} onClick={() => setLocal(true)}>本机 Codex</button>
       </div>}
-      {local ? <CodexLocalUsagePanel key={range} days={range} /> : <>
+      {local ? <CodexLocalUsagePanel key={`${calendarDay}:${range}`} days={range} /> : <>
       {(summaryError || liveError) && <div className="notice warning" role="alert">{[summaryError, liveError].filter(Boolean).join('；')}</div>}
       {range !== 'yesterday' && (
       <div className="card" style={{ marginBottom: 16 }}><div className="card-title"><span className={`dot ${live.length ? 'on' : 'off'}`} />实时请求<span className="sub">每 1.5 秒更新 · {live.length} 个进行中</span></div>{!live.length ? <p className="hint">正在等待经过云桥网关的请求。直连请求不经过网关，不会显示在这里。</p> : <div className="list">{live.map(r => <div className="list-row" key={r.id}><div className="grow"><b>{r.model}</b><p className="hint">{r.agent} · {r.providerName || '等待路由'} · {r.phase === 'streaming' ? '生成中' : r.phase === 'retrying' ? '正在重试' : '连接中'} · {Math.max(0, Math.round((Date.now() - r.startedAtMs) / 1000))} 秒{r.threadId ? ` · 会话 ${r.threadId.slice(0, 12)}` : ''}</p></div><div className="tag-list"><span className="chip">输入 {r.inputTokens == null ? '待返回' : fmtNum(r.inputTokens)}</span><span className="chip">输出 {r.outputTokens == null ? r.estimatedOutputTokens == null ? '待返回' : `约 ${fmtNum(r.estimatedOutputTokens)}` : fmtNum(r.outputTokens)}</span><span className="chip">缓存读 {r.cacheRead == null ? '未提供' : fmtNum(r.cacheRead)}</span><span className="chip">缓存写 {r.cacheWrite == null ? '未提供' : fmtNum(r.cacheWrite)}</span></div></div>)}</div>}</div>
@@ -138,7 +173,7 @@ export default function Usage({ state }: PageProps) {
         <div className="grid cols-2">
           <div className="card">
             <div className="card-title">
-              每日已知价格估算 <span className="sub">{range === 'yesterday' ? '本地日期 · 美元' : '美元'}</span>
+              每日已知价格估算 <span className="sub">{typeof range === 'string' ? '本地日期 · 美元' : '美元'}</span>
             </div>
             <div className="bars">
               {(summaryComplete ? summary!.byDay : []).map((d) => (
@@ -206,7 +241,7 @@ export default function Usage({ state }: PageProps) {
           {recentStatus === 'pending' ? (
             <p className="hint" role="status" style={{ padding: 16 }}>正在读取请求记录…</p>
           ) : recent.length === 0 ? (
-            <Empty icon="📊" title={recentIncomplete ? '请求记录读取不完整' : range === 'yesterday' ? '昨天没有网关请求记录' : '还没有网关请求记录'} hint={recentIncomplete ? '部分用量日志无法读取，请查看上方提示后重试。' : range === 'yesterday' ? '按运行云桥的电脑的本地日期统计，仅包含经过网关的请求，不包含直连请求。' : '这里只记录经过云桥网关的请求，不包含直连请求。查看 Codex 直连用量，请在云桥桌面端切换到「本机 Codex」。'} />
+            <Empty icon="📊" title={recentIncomplete ? '请求记录读取不完整' : range === 'today' ? '今天没有网关请求记录' : range === 'yesterday' ? '昨天没有网关请求记录' : '还没有网关请求记录'} hint={recentIncomplete ? '部分用量日志无法读取，请查看上方提示后重试。' : typeof range === 'string' ? '按运行云桥的电脑的本地日期统计，仅包含经过网关的请求，不包含直连请求。' : '这里只记录经过云桥网关的请求，不包含直连请求。查看 Codex 直连用量，请在云桥桌面端切换到「本机 Codex」。'} />
           ) : (
             <table className="tbl">
               {recent.length >= 200 && <caption className="hint" style={{ padding: 10 }}>仅显示所选时间范围内最近 200 条请求。</caption>}

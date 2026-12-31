@@ -51,7 +51,13 @@ app.once('browser-window-created', (_event, win) => {
       checks.push('Close-to-tray hides without quitting and activation restores the window');
       if (process.platform === 'darwin') {
         const saved = await win.webContents.executeJavaScript('window.aurora.invoke("settings.save",{closeToTray:false})'); assert(!saved.error);
-        win.close(); await delay(200); assert(win.isDestroyed());
+        // The macOS close animation can take longer than 200ms. Wait for the actual
+        // native lifecycle event, then verify that the old window is gone.
+        const closed = new Promise(resolve => win.once('closed', resolve));
+        win.close();
+        await Promise.race([closed, delay(5000)]);
+        assert(win.isDestroyed(), 'Window did not close within five seconds');
+        assert.equal(BrowserWindow.getAllWindows().length, 0);
         app.emit('activate'); await delay(200); assert.equal(BrowserWindow.getAllWindows().length, 1);
         checks.push('macOS closes the window without quitting and Dock activation recreates it');
       }

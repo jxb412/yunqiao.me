@@ -244,10 +244,12 @@ try {
     process.env.AURORA_CLIENT_HOME = tempHome;
     try {
       assert.equal(api.REMOTE_ACTIONS.has('usage.codexLocal'), false);
+      assert(api.REMOTE_ACTIONS.has('usage.today') && api.REMOTE_ACTIONS.has('usage.yesterday'));
       const request = days => api.runAction(deps, 'usage.codexLocal', { days, dir: untrusted, storeDir: untrusted });
       const [short, yesterday, fallback] = await Promise.all([request(7), request('yesterday'), request({ days: 7 })]);
       assert.equal(short.totals.inputTokens, 4);
       assert.equal(yesterday.totals.inputTokens, 4);
+      assert.equal((await request('today')).totals.inputTokens, 0);
       assert.equal(fallback.totals.inputTokens, 12);
       assert.equal(fallback.readIncomplete, false);
       assert.doesNotMatch(JSON.stringify(fallback), /private-|PRIVATE_PATH|jsonl|codex-instances/);

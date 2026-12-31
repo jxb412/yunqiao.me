@@ -27,6 +27,9 @@ FIXTURE = """() => {
    }
    if(action==='agent.test.cancel')return {ok:true,canceled:true};
    if(action==='agent.preview'){
+     if(payload.agentId==='claude-desktop' && window.multipleClaude && !payload.claudeLocation)
+       return {ok:false,message:'发现多个 Claude 桌面配置目录',claudeLocations:[
+         {id:'regular',source:'standard',root:'C:/Local'},{id:'packaged',source:'msix',root:'C:/Local/Packages/Claude_test/LocalCache/Local'}]};
      if(window.malformedConfig){
        if(payload.backupRecoveryToken!=='review-rebuild')return {ok:false,canRebuildConfig:true,message:'无法合并原配置',backupRecoveryToken:'review-rebuild'};
        return {ok:true,revision:'reviewed-rebuild',files:[{path:'C:/Fixture/.codex/config.toml',existed:true,rebuilt:true,before:'旧配置已隐藏',after:'new'}],warnings:[],requiresRestart:true};
@@ -297,6 +300,23 @@ window.renderAgents();"""
             expect(dialog.get_by_role('alert')).to_contain_text('Claude Desktop 需要包含 Claude 型号')
             assert count('provider.save') == 0
             passed('Claude Desktop permits actual Claude models and blocks unsupported manual defaults before any write')
+
+            dialog = open_wizard(setup=claude_setup + ';window.multipleClaude=true', selected_model='claude-sonnet-4-5')
+            dialog.get_by_role('button', name='预览配置 →', exact=True).click()
+            location = dialog.get_by_role('combobox', name='Claude 配置位置', exact=True)
+            expect(location).to_have_value('')
+            assert count('agent.connect') == 0
+            location.select_option('packaged')
+            dialog.get_by_role('button', name='预览配置 →', exact=True).click()
+            assert last_payload('agent.preview')['claudeLocation'] == 'packaged'
+            dialog.get_by_role('button', name='上一步', exact=True).click()
+            location.select_option('regular')
+            dialog.get_by_role('button', name='预览配置 →', exact=True).click()
+            dialog.get_by_role('button', name='保存配置', exact=True).click()
+            assert last_payload('agent.connect')['claudeLocation'] == 'regular'
+            assert 'C:/Local' not in str(last_payload('agent.connect'))
+            page.evaluate('window.multipleClaude=false')
+            passed('Claude Desktop asks for the actual install and saves only the newly reviewed location ID')
 
             dialog = open_wizard(setup="window.state.detected['chatgpt-desktop'].configured=false;window.state.codexCoexist.identity.available=true;window.state.codexCoexist.models=[{official:true,upstreamModel:'gpt-official',displayName:'官方模型'}]")
             dialog.get_by_role('button', name='上一步', exact=True).click()

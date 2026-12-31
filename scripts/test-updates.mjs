@@ -14,6 +14,14 @@ const asset = (name, changes = {}) => ({ name, state: 'uploaded', size: 50_000_0
 const setup = `YunQiaoAI-${version}-win-x64-setup.exe`, portable = `YunQiaoAI-${version}-win-x64-portable.exe`;
 const release = (changes = {}) => ({ tag_name: `v${version}`, html_url: `https://github.com/jxb412/yunqiao.me/releases/tag/v${version}`, draft: false, prerelease: false, body: '正式版说明', published_at: '2026-11-15T00:00:00Z', assets: [asset(portable), asset(setup)], ...changes });
 const website = (changes = {}) => ({ version, platform: 'win', arch: 'x64', url: `https://ai.haowucm.cn/releases/${setup}`, notes: '官网正式版', mandatory: false, hasUpdate: true, ...changes });
+const launch = { platform: 'win32', execPath: 'C:/Temp/ns123/app/YunQiaoAI.exe', env: {
+  PORTABLE_EXECUTABLE_FILE: 'D:/便携 工具/renamed.exe', PORTABLE_EXECUTABLE_DIR: 'D:/便携 工具',
+  PORTABLE_EXECUTABLE_APP_FILENAME: 'yunqiao-ai-toolbox',
+} };
+const setupHash = 'a'.repeat(64), portableHash = 'b'.repeat(64);
+const setupRecord = { file: setup, bytes: 100, sha256: setupHash };
+const portableRecord = { file: portable, bytes: 200, sha256: portableHash };
+const manifest = { version, files: [setupRecord, portableRecord] };
 let passed = 0;
 async function test(name, fn) { await fn(); passed++; console.log(`PASS ${name}`); }
 async function expectFallback(github, official = website(), target = win) {
@@ -30,6 +38,55 @@ try {
     assert.deepEqual(urls, [m.GITHUB_RELEASE_API]); assert.equal(r.source, 'github'); assert.equal(r.assetName, setup); assert.equal(r.hasUpdate, true); assert.equal(r.fallbackUrl, ''); assert.equal(r.releaseUrl, release().html_url);
   });
   await test('Windows portable remains available when no setup exists', () => assert.equal(m.githubUpdate(release({ assets: [asset(portable)] }), '0.6.0', win).assetName, portable));
+  await test('A renamed NSIS portable launcher selects its own release even when setup is listed first', async () => {
+    const github = release({ assets: [asset(setup), asset(portable, { digest: 'sha256:' + portableHash })] });
+    const r = await m.checkUpdate('0.6.0', win, async () => github, launch);
+    assert.equal(r.assetName, portable); assert.equal(r.sha256, portableHash);
+    assert.equal(r.url, asset(portable).browser_download_url);
+    assert(!JSON.stringify(r).includes('renamed.exe'));
+    for (const patch of [{ execPath: 'D:/Programs/YunQiaoAI.exe' }, { env: {} },
+      { env: { ...launch.env, PORTABLE_EXECUTABLE_DIR: 'C:/wrong' } },
+      { env: { ...launch.env, PORTABLE_EXECUTABLE_APP_FILENAME: 'AnotherApplication' } }]) {
+      assert.equal((await m.checkUpdate('0.6.0', win, async () => github, { ...launch, ...patch })).assetName, setup);
+    }
+  });
+  await test('Portable manual and automatic website fallback use a build matching the published setup SHA-256', async () => {
+    for (const source of [undefined, 'website']) {
+      const calls = [];
+      const r = await m.checkUpdate('0.6.0', { ...win, source, minimumVersion: version }, async url => {
+        calls.push(url);
+        if (url === m.GITHUB_RELEASE_API) return release({ assets: [asset(setup), asset(portable, { state: 'starter' })] });
+        if (url === m.OFFICIAL_RELEASE_MANIFEST) return manifest;
+        return website({ sha256: setupHash.toUpperCase() });
+      }, launch);
+      assert.equal(calls.length, source ? 2 : 3);
+      assert.equal(calls.at(-1), 'https://ai.haowucm.cn/releases/BUILD-MANIFEST.json');
+      assert.equal(r.url, 'https://ai.haowucm.cn/releases/' + portable); assert.equal(r.fallbackUrl, r.url);
+      assert.equal(r.assetName, portable); assert.equal(r.sha256, portableHash);
+    }
+  });
+  await test('Portable updates fail closed on incomplete, duplicate, cross-architecture and out-of-sync manifests', async () => {
+    const target = { ...win, source: 'website' };
+    for (const malformed of [null, { ...manifest, version: '0.6.9' }, { files: manifest.files },
+      ...[[setupRecord], [portableRecord], [setupRecord, setupRecord, portableRecord], [...manifest.files, portableRecord],
+        [{ ...setupRecord, sha256: portableHash }, portableRecord],
+        [setupRecord, { ...portableRecord, bytes: 0 }], [setupRecord, { ...portableRecord, sha256: 'invalid' }],
+        [setupRecord, { ...portableRecord, file: portable.replace('x64', 'arm64') }]].map(files => ({ version, files }))]) {
+      await assert.rejects(() => m.checkUpdate('0.6.0', target, async url =>
+        url === m.OFFICIAL_RELEASE_MANIFEST ? malformed : website({ sha256: setupHash }), launch), /官网便携版/);
+    }
+    for (const patch of [{ sha256: '' }, { platform: undefined }, { hasUpdate: false },
+      { url: website().url.replace('/releases/', '/releases/unknown/') }]) {
+      await assert.rejects(() => m.checkUpdate('0.6.0', target, async url =>
+        url === m.OFFICIAL_RELEASE_MANIFEST ? manifest : website({ sha256: setupHash, ...patch }), launch), /官网便携版/);
+    }
+  });
+  await test('A portable client already up to date needs no website manifest or download', async () => {
+    const r = await m.checkUpdate(version, { ...win, source: 'website' }, async url => {
+      assert(url.startsWith(m.OFFICIAL_UPDATE_URL)); return website({ hasUpdate: false });
+    }, launch);
+    assert(!r.hasUpdate && !r.url && !r.fallbackUrl);
+  });
   await test('CPU architecture is matched exactly', () => {
     const arm = `YunQiaoAI-${version}-win-arm64-setup.exe`;
     assert.equal(m.githubUpdate(release({ assets: [asset(setup), asset(arm)] }), '0.6.0', { platform: 'win', arch: 'arm64' }).assetName, arm);

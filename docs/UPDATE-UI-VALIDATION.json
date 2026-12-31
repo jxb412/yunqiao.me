@@ -1,9 +1,10 @@
 {
   "passed": true,
-  "count": 18,
+  "count": 19,
   "checks": [
     "All Settings tabs hide directory address, model-sync switch, and update-source URL",
     "Manual checks ignore legacy URL settings and only an explicit GitHub download opens a link",
+    "Windows portable downloads reject setup and conflicting same-version hashes on website fallback",
     "Website fallback passes source and minimumVersion and opens only the validated returned URL",
     "Older website release remains visible without navigation and can recover on retry",
     "Missing platform package remains visible without navigation and can recover on retry",

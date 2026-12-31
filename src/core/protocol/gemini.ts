@@ -268,12 +268,23 @@ export function withoutTruncatedGeminiTools(json: any) {
   return json;
 }
 
+function geminiStop(reason: unknown, hasTools: boolean): IRResponse['stopReason'] {
+  if (reason === 'MAX_TOKENS') return 'max_tokens';
+  if (typeof reason === 'string' && ['SAFETY', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'RECITATION', 'IMAGE_SAFETY', 'IMAGE_PROHIBITED_CONTENT', 'IMAGE_RECITATION'].includes(reason))
+    return 'content_filter';
+  return hasTools ? 'tool_use' : 'end_turn';
+}
+
+function geminiFinish(stop: IRResponse['stopReason']): string {
+  return stop === 'content_filter' ? 'SAFETY' : stop === 'max_tokens' ? 'MAX_TOKENS' : 'STOP';
+}
+
 export function parseGeminiResponse(json: any): IRResponse {
   const cand = json?.candidates?.[0] ?? {};
   const blocks: Block[] = [];
   for (const p of cand.content?.parts ?? []) {
     if (typeof p.text === 'string' && p.text) blocks.push({ type: p.thought ? 'thinking' : 'text', text: p.text });
-    else if (p.functionCall && cand.finishReason !== 'MAX_TOKENS')
+    else if (p.functionCall && geminiStop(cand.finishReason, true) === 'tool_use')
       blocks.push({
         type: 'tool_use',
         id: p.functionCall.id ?? openaiToolCallId(),
@@ -289,8 +300,7 @@ export function parseGeminiResponse(json: any): IRResponse {
     id: json?.responseId ?? msgId(),
     model: json?.modelVersion ?? '',
     blocks,
-    stopReason: cand.finishReason === 'MAX_TOKENS' ? 'max_tokens'
-      : blocks.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn',
+    stopReason: geminiStop(cand.finishReason, blocks.some((b) => b.type === 'tool_use')),
     usage: {
       ...usage, inputTokens: usage.inputTokens ?? 0, outputTokens: usage.outputTokens ?? 0,
     },
@@ -366,7 +376,7 @@ export class GeminiStreamDecoder {
     const cand = j.candidates?.[0];
     for (const p of cand?.content?.parts ?? []) {
       if (typeof p.text === 'string' && p.text) out.push({ type: p.thought ? 'thinking_delta' : 'text_delta', index: p.thought ? 0 : this.textIdx, text: p.text });
-      else if (p.functionCall) {
+      else if (p.functionCall && geminiStop(cand.finishReason, true) === 'tool_use') {
         const idx = this.toolIdx++;
         out.push({
           type: 'tool_start',
@@ -383,12 +393,7 @@ export class GeminiStreamDecoder {
     }
     if (j.usageMetadata) out.push({ type: 'usage', usage: this.counters.read(j.usageMetadata) });
     if (cand?.finishReason) {
-      const r = cand.finishReason;
-      out.push({
-        type: 'stop',
-        stopReason:
-          r === 'MAX_TOKENS' ? 'max_tokens' : this.sentTool ? 'tool_use' : 'end_turn',
-      });
+      out.push({ type: 'stop', stopReason: geminiStop(cand.finishReason, this.sentTool) });
     }
     return out;
   }
@@ -421,7 +426,7 @@ export class GeminiStreamEncoder {
         this.usage = mergeUsage(this.usage, e.usage);
         return '';
       case 'stop':
-        this.finish = e.stopReason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP';
+        this.finish = geminiFinish(e.stopReason);
         return '';
       case 'error':
         this.completed = true;
@@ -444,7 +449,7 @@ export class GeminiStreamEncoder {
     this.completed = true;
     let out = '';
     const parts: any[] = [];
-    if (this.finish === 'MAX_TOKENS') this.toolParts.clear();
+    if (this.finish !== 'STOP') this.toolParts.clear();
     for (const tool of this.toolParts.values()) {
       try {
         parts.push({
@@ -475,7 +480,7 @@ export function buildGeminiResponse(res: IRResponse): any {
   const parts: any[] = [];
   for (const b of res.blocks) {
     if (b.type === 'text') parts.push({ text: b.text });
-    else if (b.type === 'tool_use' && res.stopReason !== 'max_tokens') parts.push({
+    else if (b.type === 'tool_use' && geminiFinish(res.stopReason) === 'STOP') parts.push({
       functionCall: { id: b.id, name: b.name, args: b.input ?? {} },
       ...(b.thoughtSignature ? { thoughtSignature: b.thoughtSignature } : {}),
     });
@@ -484,7 +489,7 @@ export function buildGeminiResponse(res: IRResponse): any {
     candidates: [
       {
         content: { role: 'model', parts: parts.length ? parts : [{ text: '' }] },
-        finishReason: res.stopReason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP',
+        finishReason: geminiFinish(res.stopReason),
         index: 0,
       },
     ],

@@ -15,6 +15,7 @@ export interface CodexUsageCounts {
 }
 
 type Role = 'main' | 'subagent';
+export type UsageRange = 'today' | 'yesterday' | 7 | 14 | 30;
 export interface CodexLocalUsage {
   totals: CodexUsageCounts;
   byDay: (CodexUsageCounts & { day: string })[];
@@ -324,7 +325,7 @@ function add(counts: CodexUsageCounts, sample: Tokens) {
 /** Synchronous by design. Run in the read-only worker, with a trusted application store directory. */
 export function codexLocalUsage(storeDir: string, days: unknown = 14, now = new Date()): CodexLocalUsage {
   const year = now.getFullYear(), month = now.getMonth(), date = now.getDate();
-  const span = days === 7 || days === 30 ? days : 14;
+  const span = days === 'today' ? 1 : days === 7 || days === 30 ? days : 14;
   const start = new Date(year, month, date + (days === 'yesterday' ? -1 : 1 - span)).getTime();
   const end = new Date(year, month, date + (days === 'yesterday' ? 0 : 1)).getTime();
   const budget: Budget = { bytes: 768 * MiB, events: 0, entries: 30_000, deadline: performance.now() + 20_000, warnings: new Set() };

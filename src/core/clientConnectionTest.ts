@@ -182,6 +182,8 @@ async function performTest(base: ClientConnectionTestResult, request: ClientConn
       : parsed.blocks.some(block => block.type === 'text' && typeof block.text === 'string' && block.text.trim());
     const reasoningTokens = Number(parsed.usage.reasoningTokens) || 0;
     const tokensUsed = Number(parsed.usage.outputTokens) || 0;
+    if (parsed.stopReason === 'content_filter')
+      return result(false, 'invalid_response', '接口已响应，但测试内容被上游过滤，尚未验证完整输出。请在原客户端核对。');
     const exhausted = parsed.stopReason === 'max_tokens'
       || (base.protocol === 'openai-responses' && json.status === 'incomplete' && json.incomplete_details?.reason === 'max_output_tokens')
       || (!hasText && reasoningTokens > 0 && Math.max(tokensUsed, reasoningTokens) >= TEST_OUTPUT_TOKENS);

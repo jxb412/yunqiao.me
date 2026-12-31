@@ -273,7 +273,7 @@ export function officialSwitch(store: AuroraStore, payload: unknown): OfficialSw
     const snapshot = store.readAgentSnapshot();
     const states = ids.map(id => snapshot.states[id]).filter(state => state?.connected || state?.pendingReapply);
     const state = states[0];
-    const paths = getAdapter(canonical)!.configPaths();
+    const paths = getAdapter(canonical, state?.connected && !state.pendingReapply ? state.configPath : undefined)!.configPaths();
     if (!paths.length || states.some(entry => entry.configPath && !sameConfigPath(entry.configPath, paths[0]))) {
       throw new SwitchIssue('客户端配置目录已变化或存在多个候选目录。请先确认当前配置位置并重新检测。');
     }

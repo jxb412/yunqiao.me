@@ -3,7 +3,7 @@ import { Worker } from 'node:worker_threads';
 import type { SessionMessage } from './sessions.js';
 import type { SessionSummary } from './store/types.js';
 import type { CodexAsset } from './codex.js';
-import type { CodexLocalUsage } from './codexLocalUsage.js';
+import type { CodexLocalUsage, UsageRange } from './codexLocalUsage.js';
 import type { CodingDesktopDetection } from './desktopDetection.js';
 
 interface ReadJobs {
@@ -11,7 +11,7 @@ interface ReadJobs {
   'sessions.read': { input: { path: string }; result: SessionMessage[] };
   'sessions.export': { input: { summary?: SessionSummary; path?: string }; result: string };
   'codex.assets': { input: undefined; result: CodexAsset[] };
-  'usage.codexLocal': { input: { storeDir: string; days: 7 | 14 | 30 | 'yesterday' }; result: CodexLocalUsage };
+  'usage.codexLocal': { input: { storeDir: string; days: UsageRange; localMidnight: number }; result: CodexLocalUsage };
   'desktop.detect': { input: { exePath?: string }; result: CodingDesktopDetection };
 }
 type ReadJob = keyof ReadJobs;
@@ -105,6 +105,8 @@ export const readSessionAsync = (file: string) => scheduler.run('sessions.read',
 export const exportSessionAsync = (input: { summary?: SessionSummary; path?: string }) => scheduler.run('sessions.export', input);
 export const listCodexAssetsAsync = () => scheduler.run('codex.assets', undefined);
 export const codexLocalUsageAsync = (storeDir: string, days: unknown) => scheduler.run('usage.codexLocal', {
-  storeDir, days: days === 7 || days === 30 || days === 'yesterday' ? days : 14,
+  storeDir, days: days === 7 || days === 30 || days === 'today' || days === 'yesterday' ? days : 14,
+  // Two scans separated by midnight must not share the previous day's pending worker.
+  localMidnight: new Date().setHours(0, 0, 0, 0),
 });
 export const inspectDesktopAsync = (exePath?: string) => scheduler.run('desktop.detect', { exePath });

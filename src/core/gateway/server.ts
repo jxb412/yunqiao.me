@@ -26,6 +26,7 @@ import { claudeDesktopModels, claudeDesktopTarget } from '../agents/claudeDeskto
 import { trackRequest, updateRequest, finishRequest } from './liveUsage.js';
 import { fillResponsePhases, ResponsePhaseStream } from './responsePhase.js';
 import { openUpstream, readAll } from './upstream.js';
+import { GatewayRequestError, readGatewayJson, SHORTEN_REQUEST } from './requestBody.js';
 import { applyMiddleware } from '../plugins/middleware.js';
 import { Masker } from '../plugins/masking.js';
 import { dayKey, estimateTokens, newId, nowIso, SseParser } from '../util.js';
@@ -34,7 +35,7 @@ import { compactionSettings, noteCompaction, reasoningHeader } from './compactio
 import type { UsageRecord } from '../store/types.js';
 import { allowedHost, allowedOrigin, validGatewayToken, REMOTE_ACTIONS, redactRemoteResult } from './security.js';
 import { CODEX_COEXIST_BASE_PATH, authorizeCodexCoexistRequest, codexCoexistEndpoint, getCoexistCatalog,
-  prepareCodexCoexistRequest, readCodexCoexistBody, CodexCoexistError, type CodexCoexistPlan } from './coexist.js';
+  prepareCodexCoexistRequest, CodexCoexistError, type CodexCoexistPlan } from './coexist.js';
 import { CODEX_HISTORY_PREFIX, CODEX_COEXIST_HISTORY_PREFIX, parseCodexHistoryRoute, type CodexHistoryTarget } from './historyRoute.js';
 
 export interface GatewayStatus {
@@ -216,13 +217,12 @@ export class GatewayServer {
 
     // Web 控制台 / 手机端的统一入口：和桌面端 IPC 走同一套动作
     if (path === '/api/rpc' && req.method === 'POST') {
-      const bodyText = await readAll(req, 4 * 1024 * 1024);
       let body: any;
       try {
-        body = JSON.parse(bodyText || '{}');
-      } catch {
-        res.writeHead(400, { 'content-type': 'application/json', ...CORS });
-        res.end(JSON.stringify({ error: '请求体不是合法 JSON' }));
+        body = await readGatewayJson(req, 'rpc');
+      } catch (error) {
+        res.writeHead(error instanceof GatewayRequestError ? error.status : 400, { 'content-type': 'application/json', ...CORS });
+        res.end(JSON.stringify({ error: error instanceof GatewayRequestError ? error.message : '无法读取请求体' }));
         return;
       }
       if (!this.deps.actions) {
@@ -301,11 +301,12 @@ export class GatewayServer {
       const proto = this.detectProtocol(path);
       let body: any;
       try {
-        body = proto === 'openai-responses' && req.headers['content-encoding']
-          ? await readCodexCoexistBody(req) : JSON.parse((await readAll(req, 32 * 1024 * 1024)) || '{}');
+        body = await readGatewayJson(req);
       } catch (error) {
-        res.writeHead(error instanceof CodexCoexistError ? error.status : 400, { 'content-type': 'application/json', ...CORS });
-        res.end(JSON.stringify({ error: { message: '请求体不是合法 JSON', type: 'invalid_request_error' } }));
+        const status = error instanceof GatewayRequestError ? error.status : 400;
+        res.writeHead(status, { 'content-type': 'application/json', ...CORS });
+        res.end(JSON.stringify({ error: { message: error instanceof GatewayRequestError ? error.message : '无法读取请求体',
+          type: status === 413 ? 'request_too_large' : 'invalid_request_error' } }));
         return;
       }
       if (!proto) {
@@ -383,12 +384,12 @@ export class GatewayServer {
     if (route.endpoint === 'responses' && req.method === 'GET') { fail(426, '历史兼容连接使用 HTTP Responses；请让客户端回退到 HTTP'); return; }
     if (route.endpoint !== 'responses' || req.method !== 'POST') { fail(405, '此历史兼容接口不支持该请求方法'); return; }
     try {
-      const body = await readCodexCoexistBody(req);
+      const body = await readGatewayJson(req);
       if (!body || typeof body !== 'object' || Array.isArray(body)) { fail(400, 'Responses 请求必须是 JSON 对象'); return; }
       await this.proxy('openai-responses', { ...body, model: route.target }, req, res, '/v1/responses', route);
     } catch (error) {
-      fail(error instanceof CodexCoexistError ? error.status : 502,
-        error instanceof CodexCoexistError ? error.message : '历史兼容请求未能完成，请检查所选供应商及本地网关');
+      fail(error instanceof GatewayRequestError ? error.status : 502,
+        error instanceof GatewayRequestError ? error.message : '历史兼容请求未能完成，请检查所选供应商及本地网关');
     }
   }
 
@@ -416,7 +417,7 @@ export class GatewayServer {
     if (endpoint === 'responses' && req.method === 'GET') { fail(426, '共存网关使用 HTTP Responses；请让客户端回退到 HTTP'); return; }
     if (req.method !== 'POST' || endpoint === 'models') { fail(405, '此共存接口不支持该请求方法'); return; }
     try {
-      let body = await readCodexCoexistBody(req);
+      let body = await readGatewayJson(req);
       try { body = expandLocalCheckpoints(body); }
       catch { fail(400, '无法读取云桥会话摘要，请重新压缩'); return; }
       const turnMetadata = req.headers['x-codex-turn-metadata'];
@@ -430,8 +431,8 @@ export class GatewayServer {
         await this.proxyOfficialCodex(plan, history ? { ...(body as Record<string, any>), model: history.target } : body as Record<string, any>, req, res);
       }
     } catch (error) {
-      fail(error instanceof CodexCoexistError ? error.status : 502,
-        error instanceof CodexCoexistError ? error.message : '共存请求未能完成，请检查客户端登录及本地网关状态');
+      fail(error instanceof GatewayRequestError ? error.status : 502,
+        error instanceof GatewayRequestError ? error.message : '共存请求未能完成，请检查客户端登录及本地网关状态');
     }
   }
 
@@ -460,6 +461,7 @@ export class GatewayServer {
       if (upstream.status < 200 || upstream.status >= 300) {
         (upstream.stream as any).destroy?.();
         const status = upstream.status >= 400 ? upstream.status : 502;
+        if (status === 413) throw new CodexCoexistError(413, '官方服务拒绝了过大的请求。' + SHORTEN_REQUEST);
         throw new CodexCoexistError(status, upstream.status === 401
           ? '官方登录已失效，请在官方客户端刷新或重新登录；未向第三方供应商重试'
           : `官方服务返回 HTTP ${upstream.status}；未向第三方供应商重试`);
@@ -646,9 +648,10 @@ export class GatewayServer {
     res.once('close', () => finishRequest(store, requestId));
     let attempt = 0;
     let lastCandidate = resolved.candidates[0];
-    let lastErr: { status: number; message: string; retryAfter?: string } | null = null;
+    let lastErr: { status: number; message: string; retryAfter?: string; type?: 'content_filter' | 'request_too_large' } | null = null;
     const maxAttempts = Math.min(resolved.candidates.length, 1 + Math.max(0, resolved.retries ?? settings.maxRetries));
     const attemptedProviders = new Set<string>();
+    const oversizedProviders = new Set<string>();
     const compact = proto === 'openai-responses' ? compactionSettings(store) : undefined;
     const originator = nativeOriginator ?? req.headers.originator;
     const applyReasoningHeader = (headers: IncomingMessage['headers']) => {
@@ -698,6 +701,7 @@ export class GatewayServer {
     const pinSource = nativeState || (mode === 'inline' && compact?.sourceId === first.provider.id && compact.sourceModel === first.model);
     for (const cand of this.router.attemptCandidates(resolved.candidates)) {
       if (pinSource && (cand.provider.id !== first.provider.id || cand.model !== first.model)) continue;
+      if (oversizedProviders.has(cand.provider.id)) continue;
       if (attempt >= maxAttempts) break;
       if (controller.signal.aborted || res.destroyed) { finishRequest(store, requestId); return; }
       attempt++;
@@ -754,6 +758,19 @@ export class GatewayServer {
 
         if (upstream.status < 200 || upstream.status >= 300) {
           const text = await readAll(upstream.stream, 1024 * 256).catch(() => '');
+          // A policy refusal belongs to this request. Do not replay it on another account
+          // or count it against the availability of the provider or API key.
+          if (upstream.status === 400 && isContentRefusal(text)) {
+            lastErr = { status: 400, type: 'content_filter', message: '上游明确拒绝了本次内容，已停止重试。请检查输入内容或附件。' };
+            break;
+          }
+          if (upstream.status === 413) {
+            // Different endpoints may allow larger requests. Rotating the key at the
+            // same provider does not change its upload limit.
+            oversizedProviders.add(cand.provider.id);
+            lastErr = { status: 413, type: 'request_too_large', message: '请求超过上游的大小限制。' + SHORTEN_REQUEST };
+            continue;
+          }
           lastErr = { status: upstream.status >= 400 ? upstream.status : 502, message: this.redactError(extractError(text)) || `上游返回 ${upstream.status}` };
           if (upstream.status === 401 || upstream.status === 403 || upstream.status === 429) {
             const retry = upstream.status === 429 ? rateLimitRetry(upstream.headers['retry-after']) : undefined;
@@ -785,8 +802,9 @@ export class GatewayServer {
           if (complete) this.router.markKeySuccess(cand.provider.id, cand.key.id, cand.key.key);
           else this.router.markProviderFailure(cand.provider.id);
         } else {
-          await this.pipeJson(upstream.stream, proto, ir, cand, requestId, res, startedAt, attempt, agent, masker, native, remember);
-          this.router.markKeySuccess(cand.provider.id, cand.key.id, cand.key.key);
+          const complete = await this.pipeJson(upstream.stream, proto, ir, cand, requestId, res, startedAt, attempt, agent, masker, native, remember);
+          if (complete) this.router.markKeySuccess(cand.provider.id, cand.key.id, cand.key.key);
+          else this.router.markProviderFailure(cand.provider.id);
         }
         return;
       } catch (e: any) {
@@ -810,8 +828,8 @@ export class GatewayServer {
     this.status.lastError = lastErr?.message ?? '未知错误';
     const payload = {
       error: {
-        type: 'upstream_error',
-        message:
+        type: lastErr?.type ?? 'upstream_error',
+        message: lastErr?.type ? lastErr.message :
           `所有候选供应商都失败了（尝试 ${attempt} 次）。最后一次：${lastErr?.message ?? '未知'}\n` +
           `路由：${resolved.reason}。建议到「用量 → 请求」查看详细日志，或在供应商详情点「测试」。`,
       },
@@ -867,7 +885,7 @@ export class GatewayServer {
     masker: Masker,
     native = false,
     onComplete?: () => void,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const text = await readAll(stream, 64 * 1024 * 1024);
     let json: any;
     try {
@@ -886,6 +904,8 @@ export class GatewayServer {
     }
     if (native && proto === 'gemini') withoutTruncatedGeminiTools(json);
     const irRes = parseUpstreamJson(cand.provider.format, json);
+    const invalidTool = !native && irRes.stopReason === 'error';
+    if (invalidTool && proto !== 'openai-responses') throw new Error('上游未返回完整的工具参数');
     const customToolNames = proto === 'openai-responses' && cand.provider.format !== 'openai-responses'
       ? ir.tools.filter((tool) => !!tool.responsesCustomFormat).map((tool) => tool.name) : undefined;
     // The Responses encoder validates custom wrappers before we send HTTP 200.
@@ -898,10 +918,15 @@ export class GatewayServer {
     });
     const phaseEnabled = proto === 'openai-responses' && /codex|chatgpt/i.test(agent) && this.deps.store.readExtra<any>('extensions.json', {})?.entries?.['builtin:reasoning-collapse']?.enabled;
     const body = JSON.stringify(masker.unmaskValue(phaseEnabled ? fillResponsePhases(out) : out));
-    res.writeHead(200, { 'content-type': 'application/json', ...CORS });
+    const toolError = invalidTool ? out.error.message : undefined;
+    if (invalidTool) {
+      this.status.errors++;
+      this.status.lastError = toolError;
+    }
+    res.writeHead(invalidTool ? 502 : 200, { 'content-type': 'application/json', ...CORS });
     const delivered = !res.destroyed;
     res.end(body);
-    if (delivered && irRes.stopReason !== 'max_tokens' && irRes.stopReason !== 'error' &&
+    if (delivered && irRes.stopReason !== 'max_tokens' && irRes.stopReason !== 'error' && irRes.stopReason !== 'content_filter' &&
         (cand.provider.format !== 'openai-responses' || !json.status || json.status === 'completed')) onComplete?.();
 
     const usage = irRes.usage;
@@ -916,7 +941,8 @@ export class GatewayServer {
       reasoningEffort: ir.reasoning,
       protocol: proto,
       stream: false,
-      status: 200,
+      status: invalidTool ? 502 : 200,
+      ...(invalidTool ? { error: toolError } : {}),
       inputTokens,
       outputTokens: usage.outputTokens,
       reasoningTokens: openAIReasoningTokens(usage, cand.provider.format),
@@ -935,6 +961,7 @@ export class GatewayServer {
       attempts: attempt,
       requestId,
     });
+    return !invalidTool;
   }
 
   private async pipeStream(
@@ -1005,6 +1032,19 @@ export class GatewayServer {
     const processChunk = (chunk: string) => {
       if (native && !nativeGemini) write(chunk);
       for (const evt of parser.push(chunk)) {
+        // Some relays set only the SSE event name. Treat it as terminal even
+        // when the body is plain text or has no JSON type discriminator.
+        if (evt.event === 'error') {
+          if (!streamError) {
+            terminal = true;
+            completeTurn = false;
+            streamError = this.redactError(extractError(evt.data) || '上游返回流式错误', extraSecrets);
+            flushChannels();
+            if (!native || nativeGemini) write(encoder.push({ type: 'error', message: streamError }));
+          }
+          continue;
+        }
+        if (streamError) continue;
         if (nativeGemini) {
           frameFields = evt.fields ?? '';
           if (!evt.data) { write(frameFields + '\n'); continue; }
@@ -1028,10 +1068,15 @@ export class GatewayServer {
           }
           if (e.type === 'stop') {
             terminal = true;
-            completeTurn = e.stopReason !== 'max_tokens' && e.stopReason !== 'error';
+            completeTurn = e.stopReason !== 'max_tokens' && e.stopReason !== 'error' && e.stopReason !== 'content_filter';
             flushChannels();
           }
-          if (e.type === 'error') { terminal = true; streamError = this.redactError(e.message, extraSecrets); e = { ...e, message: streamError }; }
+          if (e.type === 'error') {
+            terminal = true;
+            streamError = this.redactError(String(e.message || '上游返回流式错误'), extraSecrets);
+            flushChannels();
+            e = { ...e, message: streamError };
+          }
           if (native) continue;
           if (e.type === 'block_stop') flushChannels(e.index);
           if (e.type === 'text_delta' || e.type === 'thinking_delta' || e.type === 'tool_delta') {
@@ -1065,7 +1110,9 @@ export class GatewayServer {
         resolve();
       });
     }).catch((e) => {
+      if (streamError) return;
       streamError = this.redactError(String(e?.message ?? e), extraSecrets);
+      flushChannels();
       write(encoder.push({ type: 'error', message: streamError }));
     });
 
@@ -1141,6 +1188,20 @@ export class GatewayServer {
   }
 }
 
+/** Only explicit policy refusals qualify. A 400 mentioning an unsupported field
+ * such as "content_filter" must still allow normal protocol failover. */
+function isContentRefusal(text: string): boolean {
+  let body: any;
+  try { body = JSON.parse(text); } catch { return false; }
+  const error = body?.error ?? body;
+  if (!error || typeof error !== 'object') return false;
+  const markers = ['content_filter', 'content_policy_violation', 'responsibleaipolicyviolation'];
+  return [error.code, error.type, error.innererror?.code].some(value =>
+    typeof value === 'string' && markers.includes(value.trim().toLowerCase())) ||
+    error.fail === 'refused' || body.fail === 'refused' ||
+    (typeof error.message === 'string' && /^safety filter:\s*content_filter\b/i.test(error.message.trim()));
+}
+
 /** Only positive, exact evidence scopes a 429. A model mentioned in an account error isn't enough. */
 function isModelRateLimit(text: string, model: string): boolean {
   let error: any;
@@ -1190,7 +1251,7 @@ function extractError(text: string): string {
       j?.error?.message ??
       j?.message ??
       j?.error?.error?.message ??
-      (typeof j?.error === 'string' ? j.error : '') ??
+      (typeof j?.error === 'string' ? j.error : undefined) ??
       j?.detail ??
       '';
     if (m) return String(m);

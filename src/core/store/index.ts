@@ -20,6 +20,7 @@ import { validatePluginConfiguration, clearMiddlewareStatus, clearAllMiddlewareS
 import { validateBalanceQuery } from '../providerBalanceValidation.js';
 import { isolateProviderCredentials } from '../providerCredentials.js';
 import { applyContextDefaults, isValidContextWindow } from '../modelContext.js';
+import { fillModelMetadata, matchingPreset } from '../modelMetadata.js';
 
 export * from './types.js';
 export { JsonFile, JsonLines } from './jsonFile.js';
@@ -225,7 +226,9 @@ export class AuroraStore {
     if (!provider.enabled) throw new Error('供应商已停用，请重新选择');
     if (provider.models.some(model => model.id === modelId)) return;
     const updated = [...list];
-    updated[index] = validateProvider({ ...provider, updatedAt: nowIso(), models: [...provider.models, { id: modelId }] });
+    const known = provider.presetId ? matchingPreset(provider, catalogPresets(this))?.models.find(m => m.id === modelId) : undefined;
+    const model = fillModelMetadata({ id: modelId }, known);
+    updated[index] = validateProvider({ ...provider, updatedAt: nowIso(), models: [...provider.models, model] });
     this.providers.writeIfUnchanged(updated, revision);
   }
 
@@ -490,10 +493,14 @@ export class AuroraStore {
     return this.readUsageWithStatus(days).records;
   }
 
-  readYesterdayUsage(now = new Date()) {
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
-    const start = yesterday.getTime(), end = today.getTime();
+  readTodayUsage(now = new Date()) { return this.readCalendarDay(now, 0); }
+  readYesterdayUsage(now = new Date()) { return this.readCalendarDay(now, 1); }
+
+  private readCalendarDay(now: Date, daysAgo: 0 | 1) {
+    // Construct both midnights independently. DST days can last 23 or 25 hours.
+    const year = now.getFullYear(), month = now.getMonth(), date = now.getDate() - daysAgo;
+    const day = new Date(year, month, date);
+    const start = day.getTime(), end = new Date(year, month, date + 1).getTime();
     // Daily filenames use the local zone at write time. Also cover profiles moved
     // between time zones (UTC-12 through UTC+14), then select by the record instant.
     const first = new Date(start - 12 * 3600000);
@@ -509,7 +516,7 @@ export class AuroraStore {
         if (instant >= start && instant < end) records.push(record);
       }
     }
-    return { day: dayKey(yesterday), records, unreadableFiles };
+    return { day: dayKey(day), records, unreadableFiles };
   }
 
   recentRequestsWithStatus(limit = 200, days: unknown = 7): { records: UsageRecord[]; unreadableFiles: number } {

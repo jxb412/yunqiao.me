@@ -121,6 +121,34 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
             assert page.evaluate("window.calls.filter(c=>c.action==='agent.connect').at(-1).payload.revision") == 'fixture-preview'
             checks.append('Pending client preview locks model edits; failed application requires a fresh reviewed selection and revision')
 
+            reset()
+            page.evaluate("""() => {
+              window.state.presets[0].models.push({id:'another',contextWindow:96000,maxOutput:8192,capabilities:{tools:true,vision:false}});
+              window.state.providers=[{...window.state.presets[0],id:'saved',presetId:'fixture',enabled:true,apiKeys:[],models:[{id:'existing',contextWindow:64000}]}];
+              window.renderPage();
+            }""")
+            dialog = wizard()
+            dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+            dialog.get_by_role('button', name='手动输入其他模型 ID', exact=True).click()
+            manual = dialog.get_by_label('手动模型 ID', exact=True)
+            manual.fill('another')
+            expect(dialog.locator('#client-context-compact-hint')).to_have_count(0)
+            manual.blur()
+            expect(dialog.locator('#client-context-compact-hint')).to_have_text('自动压缩：86400 tokens（90%）')
+            expect(dialog.locator('.model-feature-row')).to_contain_text('工具调用')
+            expect(dialog.locator('.model-feature-row')).not_to_contain_text('视觉理解')
+            assert not page.evaluate("window.calls.some(c=>c.action==='provider.model.add')")
+            checks.append('Manual model ID shows matching preset metadata after blur with no writes before preview')
+
+            reset()
+            dialog = wizard()
+            dialog.get_by_title('测试预设 · Fixture', exact=True).click()
+            dialog.get_by_label('API 地址', exact=True).fill('https://fixture.invalid/v1/another')
+            dialog.get_by_role('button', name='保存并选模型 →', exact=True).click()
+            expect(dialog.get_by_label('选择模型', exact=True)).to_be_visible()
+            assert page.evaluate("window.calls.find(c=>c.action==='provider.save').payload.models") == [{'id': 'preset-model'}]
+            checks.append('A different endpoint does not inherit preset-specific limits or prices from the original provider')
+
             for failure in ['unavailable', 'reject']:
                 reset(); page.evaluate('value=>window.discovery=value', failure); dialog = wizard(); fill_new(dialog)
                 expect(dialog.get_by_label('选择模型', exact=True)).to_be_visible()

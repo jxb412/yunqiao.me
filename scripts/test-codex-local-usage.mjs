@@ -65,6 +65,8 @@ try {
   assert.deepEqual(result.byDay.map(row => [row.day, row.calls]), [['2026-12-25', 2], ['2026-12-26', 2]]);
   assert.deepEqual(result.byModel.map(row => [row.model, row.inputTokens]), [['gpt-primary', 40], ['org/second', 35]]);
   assert.equal(scan('yesterday').totals.inputTokens, 40);
+  assert.equal(scan('today').totals.inputTokens, 35);
+  assert.deepEqual(scan('today').byDay.map(row => [row.day, row.calls]), [['2026-12-26', 2]]);
   assert.equal(scan(7, isolated).totals.inputTokens, 55);
   console.log('PASS local midnight, repeated cumulative snapshots, compressed archives and cross-instance backups');
 
@@ -89,7 +91,7 @@ try {
   write(home, 'sessions/old.jsonl', [meta('old'), turn('old-model'), count(at(-4), usage(1, 1)),
     count(at(-3), usage(10, 1), usage(11, 2)), count(at(13), usage(20, 1), usage(31, 3)),
     count(at(20, 0), undefined, usage(71, 5)), count(at(27, 0), usage(100, 4), usage(171, 9))]);
-  for (const [days, expected] of [[7, 40], [14, 60], [30, 70], ['yesterday', 0], [{ days: 30 }, 60]]) {
+  for (const [days, expected] of [[7, 40], [14, 60], [30, 70], ['today', 0], ['yesterday', 0], [{ days: 30 }, 60]]) {
     assert.equal(scan(days).byModel.find(row => row.model === 'old-model')?.inputTokens ?? 0, expected);
   }
   console.log('PASS 7/14/30 local calendar windows use the preceding observation as a baseline');

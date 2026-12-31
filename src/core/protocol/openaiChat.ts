@@ -10,6 +10,8 @@ import type { Block, IRRequest, IRResponse, Message, ProtocolName, StreamEvent, 
 import { blocksToText, msgId, openaiToolCallId, stableHash } from '../util.js';
 import { isChatgptTextModel } from '../modelContext.js';
 import { mergeUsage, openAIUsage, OpenAIUsageStream, readOpenAIUsage } from './openaiUsage.js';
+import { completeToolArguments, functionDescription } from './toolArguments.js';
+import { openAIReasoning, requiresReasoning } from './reasoning.js';
 
 /* ============================ 入站解析 ============================ */
 
@@ -95,10 +97,7 @@ export function parseOpenAIChatRequest(body: any): IRRequest {
     topP: raw.top_p,
     stop: typeof raw.stop === 'string' ? [raw.stop] : raw.stop,
     stream: !!raw.stream,
-    reasoning:
-      raw.reasoning_effort ??
-      (raw.reasoning?.effort as any) ??
-      (raw.enable_thinking ? 'medium' : undefined),
+    reasoning: openAIReasoning(raw, 'openai-chat'),
     raw,
     sessionKey: raw.user ?? raw.metadata?.user_id ?? hashFirst(messages),
   };
@@ -274,7 +273,7 @@ export function encodeOpenAIChatRequest(ir: IRRequest, opt: ChatEncodeOptions): 
       type: 'function',
       function: {
         name: t.name,
-        description: t.description ?? '',
+        description: functionDescription(t),
         parameters: t.parameters ?? { type: 'object', properties: {} },
       },
     }));
@@ -295,7 +294,8 @@ export function encodeOpenAIChatRequest(ir: IRRequest, opt: ChatEncodeOptions): 
   }
   if (ir.reasoning && ir.reasoning !== 'off') {
     if (opt.thinkingField === 'enable_thinking') body.enable_thinking = ir.reasoning !== 'none';
-    else if (opt.thinkingField !== 'none') body.reasoning_effort = ir.reasoning;
+    else if (opt.thinkingField !== 'none' && (ir.reasoning !== 'none' || !requiresReasoning(opt.model)))
+      body.reasoning_effort = ir.reasoning;
   }
   return normalizeChatCompletionLimit(body);
 }
@@ -309,35 +309,38 @@ export function parseOpenAIChatResponse(json: any): IRResponse {
   const reasoning = reasoningText(msg);
   if (reasoning) blocks.push({ type: 'thinking', text: reasoning });
   if (msg.content) blocks.push({ type: 'text', text: contentToText(msg.content) });
-  for (const tc of msg.tool_calls ?? [])
+  const interrupted = choice.finish_reason === 'length' || choice.finish_reason === 'content_filter';
+  let invalidTool = false;
+  for (const tc of msg.tool_calls ?? []) {
+    const args = tc?.function?.arguments;
+    const input = !interrupted && (args === undefined || args === '') ? {} : completeToolArguments(args);
+    if (input === undefined) { invalidTool = true; continue; }
     blocks.push({
       type: 'tool_use',
       id: tc.id ?? openaiToolCallId(),
       name: tc.function?.name ?? 'unknown',
-      input: safeParse(tc.function?.arguments),
+      input,
     });
+  }
   return {
     id: json?.id ?? msgId(),
     model: json?.model ?? '',
     blocks,
-    stopReason: mapFinish(choice.finish_reason, blocks),
+    stopReason: invalidTool && !interrupted ? 'error' : mapFinish(choice.finish_reason, blocks),
     usage: readOpenAIUsage(json?.usage, 'openai-chat'),
   };
 }
 
-function safeParse(s: any): unknown {
-  if (typeof s !== 'string') return s ?? {};
-  try {
-    return JSON.parse(s);
-  } catch {
-    return { _raw: s };
-  }
-}
-
 function mapFinish(f: string | undefined, blocks: Block[]): IRResponse['stopReason'] {
   if (f === 'length') return 'max_tokens';
+  if (f === 'content_filter') return 'content_filter';
   if (f === 'tool_calls' || blocks.some((b) => b.type === 'tool_use')) return 'tool_use';
   return 'end_turn';
+}
+
+function chatFinish(reason: IRResponse['stopReason']): string {
+  if (reason === 'content_filter') return 'content_filter';
+  return reason === 'tool_use' ? 'tool_calls' : reason === 'max_tokens' ? 'length' : 'stop';
 }
 
 /* ============================ 流式解码 ============================ */
@@ -359,7 +362,12 @@ export class OpenAIChatStreamDecoder {
       return [];
     }
     const out: StreamEvent[] = [];
-    if (j.error) return [{ type: 'error', message: j.error.message ?? '上游返回流式错误' }];
+    if (j.error) {
+      const usage = this.usage.read(j.usage);
+      if (usage) out.push({ type: 'usage', usage });
+      out.push({ type: 'error', message: j.error.message ?? '上游返回流式错误' });
+      return out;
+    }
     if (!this.started) {
       this.started = true;
       out.push({ type: 'start', id: j.id ?? msgId(), model: j.model ?? '' });
@@ -390,16 +398,7 @@ export class OpenAIChatStreamDecoder {
 
     const usage = this.usage.read(j.usage);
     if (usage) out.push({ type: 'usage', usage });
-    if (choice?.finish_reason)
-      out.push({
-        type: 'stop',
-        stopReason:
-          choice.finish_reason === 'length'
-            ? 'max_tokens'
-            : choice.finish_reason === 'tool_calls'
-              ? 'tool_use'
-              : 'end_turn',
-      });
+    if (choice?.finish_reason) out.push({ type: 'stop', stopReason: mapFinish(choice.finish_reason, []) });
     return out;
   }
 
@@ -472,8 +471,7 @@ export class OpenAIChatStreamEncoder {
         this.usage = mergeUsage(this.usage, e.usage);
         return '';
       case 'stop':
-        this.finish =
-          e.stopReason === 'tool_use' ? 'tool_calls' : e.stopReason === 'max_tokens' ? 'length' : 'stop';
+        this.finish = chatFinish(e.stopReason);
         return '';
       case 'error':
         return `data: ${JSON.stringify({ error: { message: e.message, type: 'upstream_error' } })}\n\n`;
@@ -513,7 +511,7 @@ export function buildOpenAIChatResponse(res: IRResponse, ctx: { requestId: strin
           ...(thinking ? { reasoning_content: thinking } : {}),
           ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
         },
-        finish_reason: res.stopReason === 'tool_use' ? 'tool_calls' : res.stopReason === 'max_tokens' ? 'length' : 'stop',
+        finish_reason: chatFinish(res.stopReason),
       },
     ],
     usage: openAIUsage(res.usage, ctx.upstreamFormat, 'openai-chat'),

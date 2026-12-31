@@ -102,7 +102,7 @@ function parseReply(raw: string, format: ProtocolName, stream: boolean) {
         if (part.type === 'error' || part.type === 'tool_start') throw new Error();
         if (part.type === 'stop') {
           terminal = true;
-          incomplete ||= part.stopReason === 'max_tokens' || part.stopReason === 'error';
+          incomplete ||= part.stopReason === 'max_tokens' || part.stopReason === 'content_filter' || part.stopReason === 'error';
         }
       }
     }
@@ -113,7 +113,8 @@ function parseReply(raw: string, format: ProtocolName, stream: boolean) {
     if (result.blocks.some(b => b.type === 'tool_use')) throw new Error();
     text = result.blocks.map(b => b.type === 'text' ? b.text : '').join('');
     model = result.model;
-    incomplete = result.stopReason === 'max_tokens' || format === 'openai-responses' && json.status != null && json.status !== 'completed'
+    incomplete = result.stopReason === 'max_tokens' || result.stopReason === 'content_filter' || result.stopReason === 'error'
+      || format === 'openai-responses' && json.status != null && json.status !== 'completed'
       || format === 'openai-chat' && json.choices[0]?.finish_reason === 'content_filter'
       || format === 'anthropic' && ['refusal', 'pause_turn'].includes(json.stop_reason)
       || format === 'gemini' && json.candidates[0]?.finishReason != null && json.candidates[0].finishReason !== 'STOP';

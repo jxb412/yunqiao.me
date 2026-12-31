@@ -15,7 +15,7 @@ if (parentPort) {
       case 'sessions.read': value = readSession(input.path); break;
       case 'sessions.export': value = exportSessionMarkdown(input.summary ?? input.path); break;
       case 'codex.assets': value = listCodexAssets(); break;
-      case 'usage.codexLocal': value = codexLocalUsage(input.storeDir, input.days); break;
+      case 'usage.codexLocal': value = codexLocalUsage(input.storeDir, input.days, new Date(input.localMidnight)); break;
       case 'desktop.detect': value = detectCodingDesktop(input?.exePath); break;
       default: throw new Error('不支持的只读扫描任务');
     }

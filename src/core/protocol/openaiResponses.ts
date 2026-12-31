@@ -10,6 +10,8 @@ import type { Block, IRRequest, IRResponse, Message, ProtocolName, StreamEvent, 
 import { CODEX_REASONING_EFFORTS } from '../types.js';
 import { blocksToText, msgId, responsesCallId, stableHash, newId } from '../util.js';
 import { mergeUsage, openAIUsage, OpenAIUsageStream, readOpenAIUsage } from './openaiUsage.js';
+import { completeToolArguments, functionDescription } from './toolArguments.js';
+import { openAIReasoning, requiresReasoning } from './reasoning.js';
 
 /* ============================ 入站解析 ============================ */
 
@@ -18,7 +20,7 @@ export function parseResponsesRequest(body: any): IRRequest {
   const messages: Message[] = [];
   const customByCallId = new Map<string, boolean>();
   const input = raw.input;
-  let reasoning = raw.reasoning?.effort ?? undefined;
+  let reasoning = openAIReasoning(raw, 'openai-responses');
   const pendingAssistant: Block[] = [];
   const flushAssistant = () => {
     if (pendingAssistant.length) {
@@ -251,7 +253,7 @@ export function encodeResponsesRequest(
   if (ir.tools.length)
     body.tools = ir.tools.map((t) => t.responsesCustomFormat
       ? { type: 'custom', name: t.name, description: t.description ?? '', format: t.responsesCustomFormat }
-      : { type: 'function', name: t.name, description: t.description ?? '',
+      : { type: 'function', name: t.name, description: functionDescription(t),
         parameters: t.parameters ?? { type: 'object', properties: {} }, strict: false });
   if (ir.toolChoice.type === 'none') body.tool_choice = 'none';
   else if (ir.toolChoice.type === 'any') body.tool_choice = 'required';
@@ -264,8 +266,10 @@ export function encodeResponsesRequest(
   if (typeof ir.topP === 'number') body.top_p = ir.topP;
   const max = opt.maxTokens ?? ir.maxTokens;
   if (max) body.max_output_tokens = max;
-  if (ir.reasoning && ir.reasoning !== 'off' && opt.supportReasoning !== false)
-    body.reasoning = { effort: ir.reasoning, summary: 'auto' };
+  if (ir.reasoning && ir.reasoning !== 'off' && opt.supportReasoning !== false) {
+    if (ir.reasoning !== 'none') body.reasoning = { effort: ir.reasoning, summary: 'auto' };
+    else if (!requiresReasoning(opt.model)) body.reasoning = { effort: 'none' };
+  }
   if (ir.sessionKey) body.prompt_cache_key = ir.sessionKey;
   return body;
 }
@@ -274,6 +278,7 @@ export function encodeResponsesRequest(
 
 export function parseResponsesResponse(json: any): IRResponse {
   const blocks: Block[] = [];
+  const incomplete = json?.status === 'incomplete';
   for (const item of json?.output ?? []) {
     if (item.type === 'message') {
       const text = (item.content ?? [])
@@ -281,12 +286,16 @@ export function parseResponsesResponse(json: any): IRResponse {
         .join('');
       if (text) blocks.push({ type: 'text', text });
     } else if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+      if (item.status && item.status !== 'completed') continue;
       const custom = item.type === 'custom_tool_call';
+      if (incomplete && custom && item.status !== 'completed') continue;
+      const input = custom ? item.input ?? '' : incomplete ? completeToolArguments(item.arguments) : safeParse(item.arguments);
+      if (input === undefined) continue;
       blocks.push({
         type: 'tool_use',
         id: item.call_id ?? item.id,
         name: item.name,
-        input: custom ? item.input ?? '' : safeParse(item.arguments),
+        input,
         ...(custom ? { responsesCustom: true as const } : {}),
       });
     } else if (item.type === 'reasoning') {
@@ -295,7 +304,9 @@ export function parseResponsesResponse(json: any): IRResponse {
     }
   }
   let stopReason: IRResponse['stopReason'] = blocks.some((b) => b.type === 'tool_use') ? 'tool_use' : 'end_turn';
-  if (json?.status === 'incomplete' && json.incomplete_details?.reason === 'max_output_tokens') stopReason = 'max_tokens';
+  // An incomplete JSON response without a reason is not proof of exhaustion.
+  // Keep the existing stop inference; the caller also checks the wire status.
+  if (incomplete) stopReason = incompleteStop(json, stopReason);
   return {
     id: json?.id ?? msgId(),
     model: json?.model ?? '',
@@ -303,6 +314,16 @@ export function parseResponsesResponse(json: any): IRResponse {
     stopReason,
     usage: readOpenAIUsage(json?.usage, 'openai-responses'),
   };
+}
+
+function incompleteStop(response: any, fallback: IRResponse['stopReason']): IRResponse['stopReason'] {
+  if (response.incomplete_details?.reason === 'content_filter') return 'content_filter';
+  if (response.incomplete_details?.reason === 'max_output_tokens') return 'max_tokens';
+  return fallback;
+}
+
+function incompleteReason(stop?: IRResponse['stopReason']) {
+  return stop === 'content_filter' ? 'content_filter' : stop === 'max_tokens' ? 'max_output_tokens' : undefined;
 }
 
 /* ============================ 流式解码 ============================ */
@@ -416,6 +437,7 @@ export class ResponsesStreamDecoder {
       case 'response.output_item.done': {
         const item = j.item ?? {};
         if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+          if (item.status === 'incomplete') break;
           out.push(...this.readToolEvent(j));
         } else if (item.type === 'message') {
           out.push(...this.readMessage(j));
@@ -451,14 +473,18 @@ export class ResponsesStreamDecoder {
       case 'response.completed':
       case 'response.incomplete': {
         const r = j.response ?? {};
+        const incomplete = t === 'response.incomplete' || r.status === 'incomplete';
         if (Array.isArray(r.output)) {
           for (const [index, item] of r.output.entries()) {
             if (item?.type === 'message') out.push(...this.readMessage({ type: t, output_index: index, item }));
-            else if (t === 'response.completed' && item?.status !== 'incomplete' && (item?.type === 'function_call' || item?.type === 'custom_tool_call'))
+            else if (item?.type === 'function_call' || item?.type === 'custom_tool_call') {
+              if (item.status && item.status !== 'completed') continue;
+              if (incomplete && (item.type === 'custom_tool_call' ? item.status !== 'completed' : !completeToolArguments(item.arguments))) continue;
               out.push(...this.readToolEvent({ type: t, output_index: index, item }));
+            }
           }
         }
-        out.push({ type: 'stop', stopReason: t === 'response.incomplete' ? 'max_tokens' : this.hasTools ? 'tool_use' : 'end_turn' });
+        out.push({ type: 'stop', stopReason: incomplete ? incompleteStop(r, 'max_tokens') : this.hasTools ? 'tool_use' : 'end_turn' });
         break;
       }
       case 'response.failed':
@@ -484,7 +510,8 @@ export class ResponsesStreamEncoder {
   private textItem: { id: string; outputIndex: number; buf: string } | null = null;
   private completed = false;
   private started = false;
-  private incomplete = false;
+  private sawStop = false;
+  private incomplete?: ReturnType<typeof incompleteReason>;
   private usage?: Partial<Usage>;
 
   constructor(private ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName; customToolNames?: string[] }) {}
@@ -509,6 +536,7 @@ export class ResponsesStreamEncoder {
   }
 
   push(e: StreamEvent): string {
+    if (this.completed) return '';
     switch (e.type) {
       case 'start':
         if (this.started) return '';
@@ -594,25 +622,52 @@ export class ResponsesStreamEncoder {
         this.usage = mergeUsage(this.usage, e.usage);
         return '';
       case 'stop':
-        this.incomplete = e.stopReason === 'max_tokens';
+        this.sawStop = true;
+        if (e.stopReason === 'error') {
+          this.error = '上游未完成响应';
+          return this.finish({ code: 'upstream_error', message: this.error });
+        }
+        this.incomplete ??= incompleteReason(e.stopReason);
         return '';
       case 'error':
-        this.completed = true;
-        return this.ev({ type: 'response.failed', response: { ...this.responseObject('failed'), error: { code: e.code || 'upstream_error', message: e.message } } });
+        return this.finish({ code: e.code || 'upstream_error', message: e.message });
       default:
         return '';
     }
   }
 
   end(): string {
+    return this.finish();
+  }
+
+  private finish(failure?: { code: string; message: string }): string {
     if (this.completed) return '';
     this.completed = true;
+    // A finish_reason cannot certify malformed JSON. Preserve no-argument
+    // tools on a clean stop, but require explicit arguments on interruption.
+    if (!failure && !this.incomplete) {
+      for (const rec of this.itemByIndex.values()) {
+        if (this.sawStop && rec.buf === '') continue;
+        if (this.output[rec.outputIndex].type !== 'function_call' || completeToolArguments(rec.buf)) continue;
+        this.error = '上游流结束前未返回完整的工具参数';
+        failure = { code: 'invalid_tool_arguments', message: this.error };
+        break;
+      }
+    }
+    const interrupted = !!failure || !!this.incomplete;
     // Validate every wrapper before completing any tool in a parallel group.
-    for (const rec of this.itemByIndex.values()) {
-      if (!rec.wrapped) continue;
-      let input: string | undefined;
-      try { input = wrappedCustomInput(JSON.parse(rec.buf)); } catch { /* Do not echo private tool arguments. */ }
+    for (const [index, rec] of this.itemByIndex) {
+      if (!rec.wrapped && !interrupted) continue;
+      const args = completeToolArguments(rec.buf);
+      if (!rec.wrapped) {
+        // A plain custom input has no grammar boundary. It cannot be proven
+        // complete after an interruption, even if its last bytes look like JSON.
+        if (!args || this.output[rec.outputIndex].type === 'custom_tool_call') this.itemByIndex.delete(index);
+        continue;
+      }
+      const input = wrappedCustomInput(args);
       if (input === undefined) {
+        if (interrupted) { this.itemByIndex.delete(index); continue; }
         this.error = INVALID_CUSTOM_INPUT;
         return this.ev({ type: 'response.failed', response: { ...this.responseObject('failed'), output: [],
           error: { code: 'invalid_tool_arguments', message: this.error } } });
@@ -624,7 +679,7 @@ export class ResponsesStreamEncoder {
       const finalItem = {
         id: this.textItem.id,
         type: 'message',
-        status: 'completed',
+        status: interrupted ? 'incomplete' : 'completed',
         role: 'assistant',
         content: [{ type: 'output_text', text: this.textItem.buf, annotations: [] }],
       };
@@ -666,7 +721,11 @@ export class ResponsesStreamEncoder {
       });
       this.output[rec.outputIndex] = finalItem;
     }
-    if (!this.textItem && this.itemByIndex.size === 0) {
+    // Keep original output_index values for live events. Only compact the final
+    // snapshot, after every complete sibling has emitted its own done event.
+    if (interrupted) this.output = this.output.filter(item => item.status !== 'in_progress');
+    if (failure) return out + this.ev({ type: 'response.failed', response: { ...this.responseObject('failed'), error: failure } });
+    if (!interrupted && !this.textItem && this.itemByIndex.size === 0) {
       const item = { id: msgId(), type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: '', annotations: [] }] };
       this.output.push(item);
       out += this.ev({ type: 'response.output_item.added', output_index: 0, item });
@@ -674,7 +733,7 @@ export class ResponsesStreamEncoder {
     }
     out += this.ev({ type: this.incomplete ? 'response.incomplete' : 'response.completed',
       response: { ...this.responseObject(this.incomplete ? 'incomplete' : 'completed'),
-        ...(this.incomplete ? { incomplete_details: { reason: 'max_output_tokens' } } : {}) } });
+        ...(this.incomplete ? { incomplete_details: { reason: this.incomplete } } : {}) } });
     return out;
   }
 }
@@ -684,12 +743,14 @@ export function buildResponsesResponse(
   ctx: { requestId: string; model: string; clientModel: string; upstreamFormat?: ProtocolName; customToolNames?: string[] },
 ): any {
   const output: any[] = [];
+  const incomplete = incompleteReason(res.stopReason);
+  const failed = res.stopReason === 'error';
   for (const b of res.blocks) {
     if (b.type === 'text')
       output.push({
         id: msgId(),
         type: 'message',
-        status: 'completed',
+        status: incomplete || failed ? 'incomplete' : 'completed',
         role: 'assistant',
         content: [{ type: 'output_text', text: b.text, annotations: [] }],
       });
@@ -697,6 +758,7 @@ export function buildResponsesResponse(
       const custom = b.responsesCustom || ctx.customToolNames?.includes(b.name) === true;
       const wrapped = custom && !b.responsesCustom && ctx.upstreamFormat !== 'openai-responses';
       const input = wrapped ? wrappedCustomInput(b.input) : undefined;
+      if (incomplete && (custom ? input === undefined : !completeToolArguments(b.input))) continue;
       if (wrapped && input === undefined) throw new Error(INVALID_CUSTOM_INPUT);
       output.push({
         id: newId('fc_', 24),
@@ -713,8 +775,9 @@ export function buildResponsesResponse(
     id: ctx.requestId,
     object: 'response',
     created_at: Math.floor(Date.now() / 1000),
-    status: res.stopReason === 'max_tokens' ? 'incomplete' : 'completed',
-    ...(res.stopReason === 'max_tokens' ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
+    status: failed ? 'failed' : incomplete ? 'incomplete' : 'completed',
+    ...(failed ? { error: { code: 'invalid_tool_arguments', message: '上游返回的工具输入（input）不是完整的 JSON 对象' } } : {}),
+    ...(incomplete ? { incomplete_details: { reason: incomplete } } : {}),
     model: ctx.clientModel || ctx.model,
     output,
     usage: openAIUsage(res.usage, ctx.upstreamFormat, 'openai-responses'),

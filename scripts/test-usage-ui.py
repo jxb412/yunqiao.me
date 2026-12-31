@@ -4,6 +4,7 @@ Requires Python Playwright + Chromium. Compiles only this component to a tempora
 directory; never builds or launches the application or reads a real data profile.
 """
 import json
+from datetime import datetime
 from pathlib import Path
 import subprocess
 import tempfile
@@ -15,12 +16,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_external_cleanup(browser, bundle):
     """Exercise the real component timers with an isolated clock and RPC fixture."""
-    page = browser.new_page()
+    page = browser.new_page(timezone_id='Asia/Shanghai')
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     # Install before the component registers its actual 8-second interval. Advancing
     # this clock exercises the timer; the test never clicks Refresh or sends onUsage.
-    page.clock.install()
+    page.clock.install(time=datetime.fromisoformat('2026-12-25T12:00:00+08:00'))
     page.set_content('<div id="root"></div>')
     page.evaluate("""() => {
       window.hiddenFixture=false;
@@ -193,7 +194,7 @@ def test_local_usage(page):
     page.clock.run_for(100)
     assert page.evaluate('({...window.calls})') == before
     assert page.evaluate('window.localRequests.map(r=>r.payload)') == [{'days': 14}, {'days': 7}]
-    print('PASS Local view pauses gateway polling, ignores late date replies and never rescans on timers or visibility events', flush=True)
+    print('PASS Local view pauses gateway polling, ignores late date replies and avoids repeated scans within the same day', flush=True)
 
     button('30 天').click()
     expect(button('扫描中…')).to_be_disabled()
@@ -229,6 +230,70 @@ def test_local_usage(page):
     print('PASS Manual refresh preserves prior local results on failure, partial scans never appear empty and gateway polling resumes', flush=True)
 
 
+def test_calendar_rollover(browser, bundle):
+    """Both sources keep the same selected range and discard old readings on the next local date."""
+    page = browser.new_page(timezone_id='Asia/Shanghai')
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.clock.install(time=datetime.fromisoformat('2026-12-31T23:58:00+08:00'))
+    page.route('https://usage.fixture.test/', lambda route: route.fulfill(content_type='text/html', body='<div id="root"></div>'))
+    page.goto('https://usage.fixture.test/')
+    page.evaluate("""() => {
+      localStorage.setItem('yunqiao.usage.range','not-a-range');
+      window.dailyCalls=0; window.localCalls=[]; window.failToday=true;
+      const summary=calls=>({totals:{calls,cost:0,inputTokens:1,outputTokens:1,errors:0},
+        byDay:[],byProvider:[],byModel:[],byAgent:[]});
+      window.aurora={
+        invoke:async(action,payload)=>{
+          if(action==='usage.today'){
+            window.dailyCalls++;
+            if(window.failToday)throw new Error('模拟失败');
+            return {summary:summary(new Date().getDate()), recent:[]};
+          }
+          if(action==='usage.summary')return summary(payload.days);
+          if(action==='usage.live'||action==='usage.recent')return [];
+          if(action==='usage.codexLocal')return new Promise(resolve=>window.localCalls.push({days:payload.days,resolve}));
+          throw new Error('Unexpected action '+action);
+        },onUsage:()=>()=>{}
+      };
+    }""")
+    page.add_script_tag(path=bundle)
+    button = lambda name: page.get_by_role('button', name=name, exact=True)
+    try:
+        expect(button('14 天')).to_have_attribute('aria-pressed', 'true')
+        button('今天').click()
+        expect(page.get_by_role('alert')).to_contain_text('今日用量读取失败')
+        page.evaluate('window.failToday=false')
+        button('刷新').click()
+        expect(page.locator('.stat').nth(2)).to_have_text('调用次数31')
+        button('请求日志 (0)').click()
+        expect(page.get_by_text('今天没有网关请求记录', exact=True)).to_be_visible()
+        expect(page.locator('.card-title').filter(has_text='实时请求')).to_be_visible()
+        page.evaluate('window.remountUsage()')
+        expect(button('今天')).to_have_attribute('aria-pressed', 'true')
+        expect(page.locator('.stat').nth(2)).to_have_text('调用次数31')
+        page.clock.fast_forward(125_000)
+        expect(page.locator('.stat').nth(2)).to_have_text('调用次数1')
+        print('PASS Today preserves the explicit period, handles failed reads and refreshes gateway statistics at local midnight', flush=True)
+
+        button('本机 Codex').click()
+        page.wait_for_function('window.localCalls.length===1')
+        page.clock.fast_forward(86_400_000)
+        page.wait_for_function('window.localCalls.length===2')
+        assert page.evaluate('window.localCalls.map(r=>r.days)') == ['today', 'today']
+        page.evaluate("""() => {
+          const result={totals:{calls:0},byRole:[],byModel:[],byDay:[],readIncomplete:false,scannedFiles:1};
+          window.localCalls[1].resolve(result);
+          window.localCalls[0].resolve({...result,scannedFiles:99});
+        }""")
+        expect(page.get_by_text('已扫描 1 个文件', exact=False)).to_be_visible()
+        expect(page.get_by_text('已扫描 99 个文件', exact=False)).to_have_count(0)
+        assert errors == [], errors
+        print('PASS Local Codex refreshes on the next day and rejects the previous day’s delayed scan', flush=True)
+    finally:
+        page.close()
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='yunqiao-usage-ui-') as temporary:
         bundle = str(Path(temporary) / 'usage.js')
@@ -236,7 +301,9 @@ def main():
 import {createRoot} from 'react-dom/client';
 import Usage from './ui/src/pages/Usage.tsx';
 window.usageRoot=createRoot(document.getElementById('root'));
-window.usageRoot.render(<Usage state={{}}/>);"""
+let generation=0;
+window.remountUsage=()=>window.usageRoot.render(<Usage key={++generation} state={{}}/>);
+window.remountUsage();"""
         build = "require('esbuild').buildSync(" + json.dumps({
             'stdin': {'contents': source, 'resolveDir': str(ROOT), 'loader': 'tsx'},
             'bundle': True, 'platform': 'browser', 'format': 'iife', 'outfile': bundle,
@@ -324,7 +391,7 @@ window.usageRoot.render(<Usage state={{}}/>);"""
             expect(page.get_by_text('昨天没有网关请求记录', exact=True)).to_be_visible()
             expect(page.get_by_text('仅包含经过网关的请求，不包含直连请求。')).to_be_visible()
             expect(page.get_by_role('button', name='请求日志 (0)', exact=True)).to_be_visible()
-            expect(page.get_by_text('实时请求', exact=True)).to_have_count(0)
+            expect(page.locator('.card-title').filter(has_text='实时请求')).to_have_count(0)
             print('PASS Yesterday shows its own totals and replaces the previous recent requests', flush=True)
             page.get_by_role('button', name='7 天', exact=True).click()
             page.evaluate('window.pending.at(-1).resolve(window.summaryFixture(7))')
@@ -342,8 +409,9 @@ window.usageRoot.render(<Usage state={{}}/>);"""
             assert errors == [], errors
             page.close()
             test_external_cleanup(browser, bundle)
+            test_calendar_rollover(browser, bundle)
             browser.close()
-            print('17 usage-page browser checks passed.', flush=True)
+            print('All usage-page browser checks passed.', flush=True)
 
 
 if __name__ == '__main__':

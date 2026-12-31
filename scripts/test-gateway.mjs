@@ -1213,8 +1213,8 @@ try {
         assert.equal(message.content[0].text, 'unfinished');
         assert.equal(chat.choices[0].message.content, 'unfinished');
       } else {
-        assert.equal(message.content[0].name, 'lookup');
-        assert.equal(chat.choices[0].message.tool_calls[0].function.name, 'lookup');
+        assert.deepEqual(message.content, []);
+        assert.equal(chat.choices[0].message.tool_calls, undefined);
       }
       const terminal = { type: 'response.incomplete', response };
       const events = createDecoder('openai-responses').decode({ data: JSON.stringify(terminal) });

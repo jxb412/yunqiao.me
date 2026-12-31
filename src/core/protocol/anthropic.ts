@@ -26,6 +26,7 @@ import {
   stableHash,
   tokenCount,
 } from '../util.js';
+import { completeToolArguments } from './toolArguments.js';
 
 /* ============================ 入站解析 ============================ */
 
@@ -66,9 +67,8 @@ export function parseAnthropicRequest(body: any): IRRequest {
     topP: raw.top_p,
     stop: raw.stop_sequences,
     stream: !!raw.stream,
-    reasoning: raw.thinking?.type === 'enabled'
-      ? budgetToLevel(raw.thinking.budget_tokens)
-      : undefined,
+    reasoning: raw.thinking?.type === 'enabled' ? budgetToLevel(raw.thinking.budget_tokens)
+      : raw.thinking?.type === 'disabled' ? 'none' : undefined,
     raw,
     sessionKey:
       raw.metadata?.user_id ??
@@ -215,6 +215,7 @@ export function encodeAnthropicRequest(ir: IRRequest, opt: EncodeTargetOptions):
   if (typeof ir.topP === 'number') body.top_p = ir.topP;
   if (ir.stop?.length) body.stop_sequences = ir.stop;
   if (ir.stream) body.stream = true;
+  if (ir.reasoning === 'none' && opt.supportThinking === true) body.thinking = { type: 'disabled' };
   if (ir.reasoning && ir.reasoning !== 'off' && ir.reasoning !== 'none' && opt.supportThinking !== false) {
     // Anthropic requires at least 1024 thinking tokens and room for the answer.
     const budget = Math.min(levelToBudget(ir.reasoning), body.max_tokens - 1);
@@ -273,10 +274,13 @@ export function encodeAnthropicContent(blocks: Block[], role: string, supportsIm
 
 export function parseAnthropicResponse(json: any): IRResponse {
   const blocks: Block[] = [];
+  const stopReason = mapStop(json?.stop_reason);
   for (const b of json?.content ?? []) {
     if (b.type === 'text') blocks.push({ type: 'text', text: b.text ?? '' });
-    else if (b.type === 'tool_use')
-      blocks.push({ type: 'tool_use', id: b.id, name: b.name, input: b.input ?? {} });
+    else if (b.type === 'tool_use') {
+      const input = stopReason === 'max_tokens' || stopReason === 'content_filter' ? completeToolArguments(b.input) : b.input ?? {};
+      if (input !== undefined) blocks.push({ type: 'tool_use', id: b.id, name: b.name, input });
+    }
     else if (b.type === 'thinking')
       blocks.push({ type: 'thinking', text: b.thinking ?? '', signature: b.signature });
     else if (b.type === 'redacted_thinking')
@@ -287,7 +291,7 @@ export function parseAnthropicResponse(json: any): IRResponse {
     id: json?.id ?? msgId(),
     model: json?.model ?? '',
     blocks,
-    stopReason: mapStop(json?.stop_reason),
+    stopReason,
     usage: {
       inputTokens: tokenCount(u.input_tokens) ?? 0,
       outputTokens: tokenCount(u.output_tokens) ?? 0,
@@ -299,6 +303,10 @@ export function parseAnthropicResponse(json: any): IRResponse {
 
 function mapStop(s?: string): IRResponse['stopReason'] {
   switch (s) {
+    case 'refusal':
+      return 'content_filter';
+    case 'model_context_window_exceeded':
+      return 'max_tokens';
     case 'max_tokens':
     case 'tool_use':
     case 'stop_sequence':
@@ -533,7 +541,7 @@ export class AnthropicStreamEncoder {
     if (!this.started) out += this.push({ type: 'start', id: this.ctx.requestId, model: this.ctx.model });
     out += this.ev('message_delta', {
       type: 'message_delta',
-      delta: { stop_reason: this.stopReason, stop_sequence: null },
+      delta: { stop_reason: this.stopReason === 'content_filter' ? 'refusal' : this.stopReason, stop_sequence: null },
       usage: encodeAnthropicUsage(this.usage, this.ctx.upstreamFormat),
     });
     out += this.ev('message_stop', { type: 'message_stop' });

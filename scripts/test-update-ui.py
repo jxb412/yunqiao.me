@@ -134,6 +134,7 @@ def main():
             def explicit_download():
                 update_tab(); check_update()
                 expect(page.get_by_text('发现新版本 v0.7.0', exact=True)).to_be_visible()
+                expect(page.get_by_text('Windows 安装版', exact=True)).to_be_visible()
                 expect(page.get_by_role('button', name='GitHub 下载', exact=True)).to_be_visible()
                 no_navigation()
                 assert page.evaluate("window.calls.find(x=>x.action==='update.check').payload") == {}
@@ -141,6 +142,28 @@ def main():
                 page.wait_for_function('window.opened.length===1')
                 assert page.evaluate('window.opened[0]') == page.evaluate('window.latest.url')
             run('Manual checks ignore legacy URL settings and only an explicit GitHub download opens a link', explicit_download)
+
+            def portable_download():
+                update_tab()
+                page.evaluate("""() => {
+                  const assetName=window.latest.assetName.replace('-setup.exe','-portable.exe');
+                  window.manual={...window.latest,assetName,sha256:'b'.repeat(64),url:window.latest.url.replace(window.latest.assetName,assetName)};
+                }""")
+                check_update()
+                expect(page.get_by_text('Windows 便携版', exact=True)).to_be_visible()
+                expect(page.get_by_text('下载后先从托盘退出旧版，再运行新的便携版。', exact=True)).to_be_visible()
+                fallback = page.get_by_role('button', name='官网备用', exact=True)
+                for variant in ['setup', 'different-hash']:
+                    if variant == 'different-hash':
+                        page.evaluate("window.website={...window.manual,source:'website',sha256:'c'.repeat(64),url:'https://ai.haowucm.cn/releases/'+window.manual.assetName}")
+                    fallback.click()
+                    expect(page.get_by_role('alert')).to_contain_text('官网便携版与 GitHub 发布信息不一致')
+                    no_navigation()
+                page.evaluate('window.website.sha256=window.manual.sha256')
+                fallback.click()
+                page.wait_for_function('window.opened.length===1')
+                assert page.evaluate('window.opened[0]') == 'https://ai.haowucm.cn/releases/YunQiaoAI-0.7.0-win-x64-portable.exe'
+            run('Windows portable downloads reject setup and conflicting same-version hashes on website fallback', portable_download)
 
             def fallback_payload():
                 update_tab(); check_update()
