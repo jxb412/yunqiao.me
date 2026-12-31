@@ -22,7 +22,7 @@ const waitUntil = async predicate => {
 };
 const listen = async (server, host = '127.0.0.1') => { servers.push(server); await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, host, resolve); }); return `http://${host === '::1' ? '[::1]' : host}:${server.address().port}`; };
 const json = (res, body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-const modelNames = ['ok', 'slow', 'trickle', 'empty', 'badjson', 'error', 'redirect', 'oversized', 'incomplete', 'budget', 'thought-only', 'thought-and-answer', 'reasoning-budget', 'org/model:1', '通义千问-最新版', 'claude-opus-4.6 [1m]'];
+const modelNames = ['ok', 'slow', 'trickle', 'empty', 'badjson', 'blocked', 'error', 'redirect', 'oversized', 'incomplete', 'budget', 'thought-only', 'thought-and-answer', 'reasoning-budget', 'org/model:1', '通义千问-最新版', 'claude-opus-4.6 [1m]'];
 const mock = http.createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -43,6 +43,7 @@ const mock = http.createServer(async (req, res) => {
     res.once('close', () => clearInterval(timer)); return;
   }
   if (model === 'badjson') { res.end(`<html>${secrets.join(' ')}</html>`); return; }
+  if (model === 'blocked') { res.writeHead(403); res.end(`<html>${secrets.join(' ')}</html>`); return; }
   if (model === 'error') { json(res, { error: { message: secrets.join(' ') } }, 401); return; }
   if (model === 'redirect') { res.writeHead(302, { location: 'https://must-never-follow.invalid/' }); res.end(); return; }
   if (model === 'oversized') { res.end(' '.repeat(512 * 1024 + 1)); return; }
@@ -254,8 +255,10 @@ try {
     } finally { fs.readFileSync = read; }
   });
   await check('empty, HTML, API errors, redirects, oversized and incomplete responses fail without private output', async () => {
-    for (const model of ['empty', 'badjson', 'error', 'redirect', 'oversized']) {
+    for (const model of ['empty', 'badjson', 'blocked', 'error', 'redirect', 'oversized']) {
       const result = await call({ model }); assert.equal(result.ok, false, model); assertPrivate(result);
+      if (model === 'blocked' || model === 'badjson') assert.match(result.message, /网页/);
+      if (model === 'error') assert.match(result.message, /401.*认证/);
     }
     const result = await call({ agentId: 'codex-cli', providerId: providers['openai-responses'].id, model: 'incomplete' });
     assert.equal(result.reason, 'invalid_response'); assertPrivate(result);

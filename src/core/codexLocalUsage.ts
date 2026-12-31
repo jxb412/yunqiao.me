@@ -70,6 +70,7 @@ function thread(meta: any): Thread | undefined {
 }
 
 interface Tokens { input: number; output: number; cached?: number; reasoning?: number }
+const safeUsage = (usage: Tokens) => Math.max(usage.input, usage.output) <= Number.MAX_SAFE_INTEGER / maxEvents;
 function tokens(raw: any): Tokens | undefined {
   if (!validNumber(raw?.input_tokens) || !validNumber(raw?.output_tokens)) return;
   const cached = raw.cached_input_tokens ?? raw.cache_read_input_tokens;
@@ -200,11 +201,21 @@ function readRollout(file: string, budget: Budget, start: number, end: number) {
   let previousTotal: number | undefined, previousDay = '', turnId = '';
   let broken = false;
   const samples: Sample[] = [];
+  const responses = new Set<string>();
+  // New rollouts record each response before the next cumulative token_count.
+  // Keep only totals here. A compacted snapshot can repeat the response verbatim.
+  let pending: Tokens | undefined, lastResponse: Tokens | undefined;
+  function inScope(row: any, thread: Thread, at: number) {
+    if (at < start || at >= end || (thread.parent && at < thread.start)) return false;
+    if (!thread.inheritedUntil) return true;
+    if (!validNumber(row.ordinal)) { budget.warnings.add(invalid); return false; }
+    return row.ordinal >= thread.inheritedUntil;
+  }
   readLines(file, budget, line => {
     if (broken || !line.trim()) return;
     let row;
     try { row = JSON.parse(line.replace(/^\uFEFF/, '')); }
-    catch { budget.warnings.add(invalid); previous = undefined; previousTotal = undefined; return; }
+    catch { budget.warnings.add(invalid); previous = undefined; previousTotal = undefined; pending = lastResponse = undefined; return; }
     const p = row?.payload;
     if (row?.type === 'session_meta') {
       if (meta && p?.id === meta.parent) return; // Legacy copied prefix.
@@ -221,6 +232,34 @@ function readRollout(file: string, budget: Budget, start: number, end: number) {
     if (row?.type === 'event_msg' && (p?.type === 'task_started' || p?.type === 'turn_started')) {
       turnId = identifier(p.turn_id);
     }
+    if (row?.type === 'event_msg' && p?.type === 'thread_settings_applied') {
+      const selected = p.thread_settings?.model;
+      if (typeof selected === 'string' && selected.trim()) model = modelName(selected.trim());
+    }
+    const record = row?.type === 'token_usage_record' ? p : row?.type === 'compacted' ? p?.latest_token_usage_record : undefined;
+    if (record) {
+      const id = identifier(record.response_id);
+      if (row.type === 'compacted' && (!id || id !== p.compaction_response_id)) return;
+      if (responses.has(id)) return;
+      const usage = tokens(record.usage), at = stamp(row.timestamp);
+      if (!meta || !id || !usage || !safeUsage(usage) || !Number.isFinite(at)) { budget.warnings.add(invalid); return; }
+      if (!usage.input && !usage.output) return;
+      // A response completed before midnight may be followed by its snapshot
+      // just inside the requested day. It is still the previous day's usage.
+      lastResponse = usage;
+      if (responses.size >= maxEvents) { budget.warnings.add(limit); return; }
+      responses.add(id);
+      if (!inScope(row, meta, at)) return;
+      const reported = typeof record.model === 'string' ? record.model.trim() : '';
+      samples.push({ signature: 'response:' + id, day: localDay(new Date(at)), model: reported ? modelName(reported) : model, usage });
+      budget.events++;
+      pending = pending ? {
+        input: pending.input + usage.input, output: pending.output + usage.output,
+        cached: pending.cached !== undefined && usage.cached !== undefined ? pending.cached + usage.cached : undefined,
+        reasoning: pending.reasoning !== undefined && usage.reasoning !== undefined ? pending.reasoning + usage.reasoning : undefined,
+      } : usage;
+      return;
+    }
     if (row?.type !== 'event_msg' || p?.type !== 'token_count' || !p.info) return;
     if (!meta) { budget.warnings.add(invalid); return; }
     const last = tokens(p.info.last_token_usage), total = tokens(p.info.total_token_usage);
@@ -228,27 +267,36 @@ function readRollout(file: string, budget: Budget, start: number, end: number) {
     previous = total;
     previousTotal = validNumber(p.info.total_token_usage?.total_tokens) ? p.info.total_token_usage.total_tokens : undefined;
     // Codex also emits the previous snapshot when updating rate limits or starting a turn.
-    if (total && prior && total.input === prior.input && total.output === prior.output) return;
-    if (!total && previousTotal !== undefined && previousTotal === priorTotal) return;
+    if ((total && prior && total.input === prior.input && total.output === prior.output)
+      || (!total && previousTotal !== undefined && previousTotal === priorTotal)) {
+      // Remote compaction can leave cumulative counters unchanged and emit
+      // an explicit empty last snapshot. It finishes the pending response.
+      if (last && !last.input && !last.output) pending = lastResponse = undefined;
+      return;
+    }
+    const covered = pending;
+    const reportedLast = last && lastResponse && last.input === lastResponse.input && last.output === lastResponse.output;
+    pending = lastResponse = undefined;
     const at = stamp(row.timestamp);
     if (!Number.isFinite(at)) { budget.warnings.add(invalid); return; }
     const day = previousDay = localDay(new Date(at));
-    if (at < start || at >= end || (meta.parent && at < meta.start)) return;
-    if (meta.inheritedUntil) {
-      if (!validNumber(row.ordinal)) { budget.warnings.add(invalid); return; }
-      if (row.ordinal < meta.inheritedUntil) return;
-    }
+    if (!inScope(row, meta, at)) return;
     // Never assign a lifetime count to the first day of a scan or to a newly forked thread.
     const delta = total && prior && total.input >= prior.input && total.output >= prior.output
       ? difference(total, prior) : undefined;
     // A batch may contain several completions. Keep the last observation if a gap
     // crosses midnight so yesterday's missing calls are not moved into today.
-    const usage = delta && (priorDay === day || !last) ? delta : last;
-    if (!usage || Math.max(usage.input, usage.output) > Number.MAX_SAFE_INTEGER / maxEvents) {
+    let usage = delta && (priorDay === day || !last) ? delta : last;
+    if (!usage || !safeUsage(usage)) {
       budget.warnings.add(invalid); return;
     }
+    // A snapshot either covers a batch (delta) or just its last response.
+    // Preserve any unreported remainder of a mixed legacy/modern batch.
+    if (covered && usage === delta && usage.input >= covered.input && usage.output >= covered.output)
+      usage = difference(usage, covered);
+    else if (reportedLast) return;
     if (!usage.input && !usage.output) return;
-    if (last && last.input === usage.input && last.output === usage.output) {
+    if (!reportedLast && last && last.input === usage.input && last.output === usage.output) {
       usage.cached ??= last.cached;
       usage.reasoning ??= last.reasoning;
     }

@@ -41,8 +41,8 @@ function usesHistoryRoute(table: unknown, id: string): boolean {
   });
 }
 
-// Only clients using a model-qualified gateway carry the binding in the file
-// itself. Claude Desktop, for example, still needs the active store record.
+// Reconcile the CLI files with the stored binding when configuration writes
+// succeeded but saving the new connection record did not.
 function cliReferences(store: AuroraStore, state: AgentState, provider: Provider): boolean | undefined {
   if ((state.id !== 'claude-code' && state.id !== 'gemini-cli') || !state.configPath) return;
   try {
@@ -52,7 +52,7 @@ function cliReferences(store: AuroraStore, state: AgentState, provider: Provider
     const snapshot = snapshotConfigText(file);
     if (!snapshot.existed) return;
     const detached = state.pendingReapply ? undefined : false;
-    let base: unknown, token: unknown, models: unknown[];
+    let base: unknown, token: unknown, apiVersion: string | undefined, models: unknown[];
     if (state.id === 'claude-code') {
       const config = jsonObject(file, snapshot);
       const env = config.env ?? {};
@@ -67,16 +67,32 @@ function cliReferences(store: AuroraStore, state: AgentState, provider: Provider
       const env = parseEnv(snapshotConfigText(envFile).before);
       base = env.GOOGLE_GEMINI_BASE_URL;
       token = env.GEMINI_API_KEY;
+      apiVersion = env.GOOGLE_GENAI_API_VERSION;
       const auth = config.security?.auth?.selectedType;
       models = [config.model?.name, env.GEMINI_MODEL];
       if (auth === 'oauth-personal' && !base && !token && !env.GEMINI_MODEL) return detached;
       if (auth !== 'gemini-api-key') return;
     }
-    if (typeof base !== 'string' || !token || token !== store.settings.read().gatewayToken) return;
+    if (typeof base !== 'string' || typeof token !== 'string' || !token.trim()) return;
+    const providers = store.listProviders();
+    if (token !== store.settings.read().gatewayToken) {
+      // Direct models have no supplier prefix. Match the exact native endpoint,
+      // SDK version and key together; neither a shared key nor a model proves ownership.
+      const protocol = state.id === 'claude-code' ? 'anthropic' : 'gemini';
+      const matches = providers.filter(p => {
+        if (p.format !== protocol || !p.apiKeys.some(slot => slot.key === token)) return false;
+        try {
+          const native = nativeDirectParameters(p.baseUrl, protocol);
+          return base === native.baseUrl && apiVersion === native.apiVersion;
+        } catch { return false; }
+      });
+      if (matches.length !== 1) return;
+      if (matches[0].id === provider.id) return true;
+      return matches[0].enabled ? detached : undefined;
+    }
     const url = new URL(base);
     if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
       || url.username || url.password || url.search || url.hash || url.pathname !== '/') return;
-    const providers = store.listProviders();
     const targets = models.map(model => relayModelProvider(providers, model) ?? (typeof model === 'string'
       ? providers.find(p => model.startsWith(p.id + '/') && model.length > p.id.length + 1) : undefined));
     if (targets.some(target => target?.id === provider.id)) return true;

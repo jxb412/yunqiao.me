@@ -126,6 +126,76 @@ try {
   assert.equal(nativeScan.totals.cacheRead, 29);
   assert.equal(nativeScan.totals.reasoningTokens, 6);
   console.log('PASS batched totals, context-fill resets, partial legacy counters and re-timestamped fork copies');
+
+  process.env.AURORA_CLIENT_HOME = path.join(root, 'responses');
+  const current = path.join(process.env.AURORA_CLIENT_HOME, '.codex');
+  const settings = model => ({ type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: { model } } });
+  const record = (response_id, model, usage, timestamp = at(26, 8)) => ({
+    timestamp, type: 'token_usage_record', payload: { response_id, turn_id: 'turn-1', model, usage },
+  });
+  const compact = event => ({ timestamp: event.timestamp, type: 'compacted', payload: {
+    compaction_response_id: event.payload.response_id, latest_token_usage_record: event.payload,
+  } });
+  const luna = record('resp-luna-private', 'gpt-luna', usage(300, 10, 0, 2));
+  const rows = [meta('response-main'), settings('gpt-luna'), settings('gpt-astra'), luna, compact(luna),
+    turn('gpt-luna'), settings('gpt-astra'), count(at(26, 8), usage(0, 0)), count(at(26, 9), usage(11, 3, 5, 1))];
+  write(current, 'sessions/compaction.jsonl', rows);
+  write(current, 'archived_sessions/compaction.jsonl.zst', rows);
+  const responseScan = () => scan(7, isolated);
+  const compressed = responseScan();
+  assert.equal(compressed.readIncomplete, false);
+  assert.deepEqual(compressed.byModel.map(row => [row.model, row.calls, row.inputTokens, row.cacheReports]),
+    [['gpt-luna', 1, 300, 1], ['gpt-astra', 1, 11, 1]]);
+  assert.deepEqual(responseScan(), compressed);
+  assert.doesNotMatch(JSON.stringify(compressed), /resp-luna-private|turn-1/);
+  console.log('PASS compaction uses the original response model once, then honors the next thread settings');
+
+  const answer = record('resp-click', 'original', usage(9, 3, 5, 1));
+  const nextAnswer = record('resp-next', '   ', usage(9, 3, 4, 2));
+  write(current, 'sessions/answers.jsonl', [meta('answers'), settings('fallback'), answer, settings('changed'),
+    count(at(26, 8), answer.payload.usage), answer, count(at(26, 8), answer.payload.usage),
+    nextAnswer, count(at(26, 9), nextAnswer.payload.usage, usage(18, 6, 9, 3)),
+    record('resp-end', 'standalone', usage(4, 3))]);
+  const mixed = responseScan();
+  assert.equal(mixed.readIncomplete, false);
+  assert.deepEqual(mixed.byModel.slice(2).map(row => [row.model, row.calls, row.inputTokens, row.cacheRead]),
+    [['original', 1, 9, 5], ['changed', 1, 9, 4], ['standalone', 1, 4, 0]]);
+  assert.equal(mixed.totals.calls, compressed.totals.calls + 3);
+  console.log('PASS response-only records, empty model fallback, replay and matching cumulative token_count snapshots');
+
+  const nested = record('resp-nested', 'compact-only', usage(50, 5, 10, 1));
+  write(current, 'sessions/batch.jsonl', [meta('mixed-batch'), turn('before-batch'),
+    count(at(26, 7), usage(6, 2, 1, 1)), compact(nested), record('resp-b', 'second-model', usage(10, 3, 5, 0)),
+    count(at(26, 9), usage(10, 3, 5, 0), usage(66, 10, 16, 2)), count(at(26, 10), null, usage(70, 12, 16, 3))]);
+  const batched = responseScan();
+  assert.equal(batched.readIncomplete, false);
+  assert.equal(batched.totals.inputTokens - mixed.totals.inputTokens, 70);
+  assert.equal(batched.totals.outputTokens - mixed.totals.outputTokens, 12);
+  assert.equal(batched.totals.cacheRead - mixed.totals.cacheRead, 16);
+  assert.equal(batched.totals.calls - mixed.totals.calls, 4);
+  assert.equal(batched.byModel.find(row => row.model === 'compact-only').inputTokens, 50);
+  console.log('PASS embedded usage and batched response records do not double count the next cumulative delta');
+
+  const midnight = record('resp-midnight', 'late-response', usage(15, 2), at(19, 23, 59));
+  write(current, 'sessions/boundary.jsonl', [meta('boundary'), turn('new-day'), midnight,
+    { ...compact(midnight), timestamp: at(20, 0) }, count(at(20, 0), midnight.payload.usage),
+    count(at(20, 1), usage(6, 2), usage(21, 4)), record('resp-extra', 'extra', usage(10, 3), at(20, 2)),
+    count(at(20, 3), usage(3, 1), usage(34, 8))]);
+  write(current, 'sessions/unmatched.jsonl', [meta('unmatched'), turn('small'),
+    record('resp-large', 'large', usage(300, 40)), count(at(26, 9), usage(2, 1))]);
+  const boundary = responseScan();
+  assert.equal(boundary.readIncomplete, false);
+  assert.equal(boundary.byModel.find(row => row.model === 'new-day').inputTokens, 9);
+  assert.equal(boundary.byModel.find(row => row.model === 'small').inputTokens, 2);
+  assert.equal(boundary.byModel.some(row => row.model === 'late-response'), false);
+  assert.equal(scan(14, isolated).byModel.find(row => row.model === 'late-response').inputTokens, 15);
+  console.log('PASS midnight response, mixed batch remainder and unrelated smaller legacy observation');
+
+  write(current, 'sessions/reset.jsonl', [meta('compaction-reset'), turn('after-reset'),
+    count(at(26, 7), usage(0, 0)), record('resp-reset', 'reset-model', usage(7, 1)),
+    count(at(26, 8), usage(0, 0)), count(at(26, 9), usage(14, 3))]);
+  assert.equal(responseScan().byModel.find(row => row.model === 'after-reset').inputTokens, 14);
+  console.log('PASS a repeated zero compaction snapshot cannot consume the following legacy request');
 } finally {
   for (const [key, value] of Object.entries(previous)) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;

@@ -1,7 +1,7 @@
 import type { ActionDeps } from './actions.js';
 import { getAdapter } from './agents/adapters.js';
 import { buildUpstreamHttp, parseClientRequest, parseUpstreamJson } from './protocol/index.js';
-import { openUpstream, readAll } from './gateway/upstream.js';
+import { isWebPage, openUpstream, readAll, upstreamFailure } from './gateway/upstream.js';
 import { Router } from './gateway/router.js';
 import { preferredProviderKey } from './providerCredentials.js';
 import type { ProtocolName } from './types.js';
@@ -157,16 +157,17 @@ async function performTest(base: ClientConnectionTestResult, request: ClientConn
     if (entry.controller.signal.aborted) { response.raw.destroy(); throw new Error(); }
     status = response.status;
     if (status < 200 || status >= 300) {
+      let text = '';
+      if (status === 401 || status === 403) {
+        try { text = await readAll(response.stream, MAX_BODY_BYTES); }
+        catch { if (entry.controller.signal.aborted) throw new Error(); }
+      }
       response.raw.destroy();
-      const detail = status === 401 || status === 403 ? '认证失败，请检查 API Key 或网关令牌'
-        : status === 404 ? '接口或模型不存在，请核对 API 地址、协议和模型 ID'
-        : status === 429 ? '请求限流或额度不足，请检查供应商状态后重试'
-        : status >= 300 && status < 400 ? '接口返回了重定向，请填写最终 API 地址'
-        : '接口未能完成模型请求，请检查供应商和网关状态';
-      return result(false, 'http_error', `${detail}（HTTP ${status}）`);
+      return result(false, 'http_error', upstreamFailure(status, isWebPage(text, response.headers['content-type'])));
     }
     const body = await readAll(response.stream, MAX_BODY_BYTES);
     if (entry.controller.signal.aborted) throw new Error();
+    if (isWebPage(body, response.headers['content-type'])) return result(false, 'invalid_response', upstreamFailure(status, true));
     if (request.target === 'local' && (response.headers['x-aurora-provider'] !== encodeURIComponent(provider.name)
       || response.headers['x-aurora-model'] !== encodeURIComponent(request.model)))
       return result(false, 'route_mismatch', '本地网关响应未确认所选供应商和模型，请检查路由设置');

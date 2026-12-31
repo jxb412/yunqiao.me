@@ -33,6 +33,10 @@ window.render=()=>root.render(<ToastHost>{window.visible?<DesktopExtensions key=
               window.ext={ok:true,upstream:{repository:'fixture',version:'1',revision:'1',license:'MIT'},
                 client:{installed:true,running:true,compatible:true,version:'1',message:'检测通过'},connection:{port:9222},runtime:{connected:true,errors:[],applied:['p0']},
                 items:Array.from({length:6000},(_,i)=>({id:'p'+i,name:'插件 '+i,description:'搜索测试 '+i,source:'builtin',installed:true,enabled:i===0,status:i===0?'active':'installed',config:{privateSetting:'memory-only'}}))};
+              window.ext.items[5000].id='builtin:plugin-market-unlock';
+              Object.assign(window.ext.items[5998],{source:'public',installed:false,status:'available'});
+              window.ext.items[5999].source='public';
+              window.tagReads=0;
               window.pendingFor=kind=>window.pending.filter(p=>p.kind===kind&&!p.done);
               window.finish=(kind,index=0,error)=>{const p=window.pendingFor(kind)[index];if(!p)throw Error('No pending '+kind);p.done=true;error?p.reject(Error(error)):p.resolve(p.value);};
               window.makeTransport=()=>({invoke:async(action,payload={})=>{
@@ -41,6 +45,9 @@ window.render=()=>root.render(<ToastHost>{window.visible?<DesktopExtensions key=
                 let value;
                 if(action==='extension.list'){
                   value=structuredClone(window.ext);
+                  if(value.items[5998])Object.defineProperty(value.items[5998],'tags',{get(){
+                    window.tagReads++;return [kind==='local'?'LocalOnly':'ProbedOnly'];
+                  }});
                   if(kind==='local'){value.client={installed:false,running:false,compatible:false,detecting:true,message:'尚未找到客户端'};value.runtime={connected:false,checking:true,applied:[],errors:[]};for(const item of value.items)item.status=item.enabled?'needs-connection':'installed';}
                   if(window.unknown)value={ok:false,message:'未确认的列表失败'};
                 }else value={ok:true,results:[{source:'public',ok:true,sourceType:'remote'},{source:'full',ok:true,sourceType:'remote'}]};
@@ -77,15 +84,40 @@ window.render=()=>root.render(<ToastHost>{window.visible?<DesktopExtensions key=
             expect(page.get_by_role('region', name='桌面插件连接处理')).to_have_count(0)
             expect(page.get_by_text('已生效', exact=True)).to_have_count(0)
             expect(page.locator('.desktop-connection').get_by_role('button', name='正在检测连接')).to_be_disabled()
+            headings = page.locator('.extension-card h3')
+            expect(headings.first).to_have_text('插件 5000')
+            expect(headings.nth(1)).to_have_text('插件 0')
+            assert page.evaluate('window.tagReads') == 0, 'An empty query must not build search text for hidden cards'
             page.get_by_label('搜索桌面插件').fill('搜索测试 5999')
             expect(page.locator('.extension-card')).to_have_count(1)
             expect(page.get_by_role('heading', name='插件 5999', exact=True)).to_be_visible()
+            search = page.get_by_label('搜索桌面插件')
+            search.fill('  LOCALonly  ')
+            expect(headings).to_have_text(['插件 5998'])
+            page.get_by_role('button', name='已安装 5999', exact=True).click()
+            expect(headings).to_have_count(0)
+            page.get_by_role('button', name='公开市场 2', exact=True).click()
+            expect(headings).to_have_text(['插件 5998'])
+            search.fill('  ')
+            expect(headings).to_have_text(['插件 5998', '插件 5999'])
+            page.get_by_role('button', name='全部插件', exact=True).click()
+            expect(headings.first).to_have_text('插件 5000')
+            assert page.evaluate('window.tagReads') == 1, 'Typing and filtering must reuse search text within a snapshot'
             page.get_by_label('搜索桌面插件').fill('')
             navigate(False)
             navigate(True)
             assert count('local') == count('probe') == 1
+            search.fill('localonly')
+            expect(headings).to_have_text(['插件 5998'])
+            assert page.evaluate('window.tagReads') == 1
             finish('probe')
             expect(page.get_by_text('已连接桌面', exact=True)).to_be_visible()
+            expect(headings).to_have_count(0)
+            search.fill('probedonly')
+            expect(headings).to_have_text(['插件 5998'])
+            assert page.evaluate('window.tagReads') == 2, 'The new probe must replace stale search text even for matching item IDs'
+            search.fill('')
+            checks.append('Search indexes only queried items, reuses work on return, respects source filters and pinned order, and resets with fresh snapshots')
             navigate(False)
             navigate(True)
             assert count('local') == count('probe') == 1

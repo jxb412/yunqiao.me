@@ -216,9 +216,10 @@ try {
     const upstream = http.createServer((request, response) => {
       const url = new URL(request.url, 'http://localhost');
       pages.push({ path: url.pathname, query: Object.fromEntries(url.searchParams), headers: request.headers });
-      const { body, status = 200 } = pageResponse(pages.length);
-      response.writeHead(status, { 'content-type': 'application/json' });
-      response.end(JSON.stringify(body));
+      const { body, status = 200, raw, type = 'application/json', disconnect } = pageResponse(pages.length);
+      if (disconnect) return response.destroy();
+      response.writeHead(status, { 'content-type': type });
+      response.end(raw ?? JSON.stringify(body));
     });
     await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
     try {
@@ -260,6 +261,41 @@ try {
   function incomplete({ result, saved }) {
     assert.equal(result.ok, false); assert.match(result.message, /模型列表/); assert.deepEqual(saved, [{ id: 'kept', inputPrice: 3 }]); assert.deepEqual(result.models, saved);
   }
+  const privateMarker = 'private-upstream-fixture';
+  const denied = { status: 403, raw: ' <!DOCTYPE html><title>' + privateMarker + '</title>' };
+  const missing = { status: 404, body: { message: 'missing' } };
+  for (const [first, second, message] of [
+    [denied, missing, /403.*网页/],
+    [missing, { ...denied, status: 401, type: 'text/html' }, /401.*网页/],
+    [{ status: 401, body: { error: { message: privateMarker } } }, missing, /401.*认证/],
+    [{ status: 403, body: { error: privateMarker } }, missing, /403.*权限/],
+    [{ status: 429, body: {} }, missing, /429.*限流/],
+    [{ status: 503, body: {} }, missing, /503.*服务/],
+    [{ disconnect: true }, missing, /网络/],
+    [{ body: { data: [] } }, missing, /列表为空/],
+    [{ raw: '<html>' + privateMarker }, missing, /网页/],
+    [{ body: { error: privateMarker } }, missing, /返回错误/],
+    [{ raw: 'broken' }, missing, /格式/],
+    [missing, missing, /404.*手动添加/],
+  ]) {
+    await checkPages('openai-chat', page => page === 1 ? first : second, context => {
+      incomplete(context);
+      assert.equal(context.pages.length, 2);
+      assert.match(context.result.message, message);
+      assert.doesNotMatch(JSON.stringify(context.result), /private-upstream-fixture|paging-fixture|<html|127\.0\.0\.1/);
+    });
+  }
+  await checkPages('openai-chat', page => page === 1 ? denied : { body: { data: [{ id: 'fallback-chat' }] } }, ({ result, saved }) => {
+    assert.equal(result.ok, true);
+    assert.deepEqual(saved.map(m => m.id), ['kept', 'fallback-chat']);
+  });
+  await checkPages('anthropic', page => page === 1 ? { body: { data: [{ id: 'partial' }], has_more: true, last_id: 'continue' } }
+    : denied, context => {
+    incomplete(context);
+    assert.equal(context.pages.length, 2);
+    assert.match(context.result.message, /第 2 页.*403.*网页/);
+  });
+  console.log('PASS Actionable failures, private errors, 404 precedence, alternate path and interrupted pagination');
   await checkPages('gemini', page => ({ body: { models: [{ name: 'models/partial' }], nextPageToken: String(page % 2) } }), context => {
     incomplete(context); assert.equal(context.pages.length, 3);
   });

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isUtf8 } from 'node:buffer';
+import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomBytes } from 'node:crypto';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import { parseTree, getNodeValue, type ParseError } from 'jsonc-parser/lib/esm/main.js';
@@ -567,9 +568,42 @@ export function tomlLineScanner() {
       } else if (c === '[' || c === '{') depth++;
       else if (c === ']' || c === '}') depth--;
     }
-    return { table, array, key, continues: !!multiline || depth > 0 };
+    return { table, array, key, continuation, continues: !!multiline || depth > 0 };
   };
 }
+// TOML forbids extending an inline table with a section header. Only expand a
+// direct ancestor of the target, and verify the whole document before editing it.
+function expandInlineAncestor(src: string, target: string): string | undefined {
+  const parts: string[] = JSON.parse(target);
+  const scan = tomlLineScanner(), lines = src.replace(/^\uFEFF/, '').split(/\r?\n/);
+  // The parser's Date representation can lose fractional seconds when serialized.
+  const containsDate = (node: unknown): boolean => node instanceof Date
+    || (!!node && typeof node === 'object' && Object.values(node).some(containsDate));
+  let parent: string[] | undefined = [];
+  for (const [i, line] of lines.entries()) {
+    const { table, array, continuation, continues } = scan(line);
+    if (table !== undefined) parent = array ? undefined : JSON.parse(table);
+    if (!parent || continuation || continues || table !== undefined || parent.length >= parts.length
+      || !parent.every((part, index) => parts[index] === part) || !/=\s*\{/.test(line)) continue;
+    const unquoted = line.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, match => ' '.repeat(match.length));
+    const equal = unquoted.indexOf('='), comment = unquoted.indexOf('#');
+    if (equal < 0 || (comment >= 0 && comment < equal) || !/^\s*\{/.test(unquoted.slice(equal + 1))) continue;
+    const keyPath: string[] = JSON.parse(tableIdentity(line.slice(0, equal).trim()));
+    const remaining = parts.slice(parent.length);
+    if (!keyPath.every((part, index) => remaining[index] === part)) continue;
+    const options = { integersAsBigInt: true } as const;
+    const inline = parseToml(line, options);
+    if (containsDate(inline)) return;
+    let nested = inline;
+    for (const part of parent.slice().reverse()) nested = { [part]: nested };
+    const expanded = stringifyToml(nested, { numbersAsFloat: true });
+    lines[i] = comment < 0 ? '' : line.slice(comment);
+    const result = lines.join('\n') + '\n' + expanded;
+    if (isDeepStrictEqual(parseToml(src.replace(/^\uFEFF/, ''), options), parseToml(result, options))) return result;
+    return;
+  }
+}
+
 /** Edits only the named table; unrelated tables and comments retain their original text. */
 export function patchToml(src: string, section: string, values: Record<string, TomlValue>): string {
   try { parseToml(src.replace(/^\uFEFF/, '')); } catch { throw new Error('原配置不是有效的 TOML，已停止修改'); }
@@ -603,7 +637,15 @@ export function patchToml(src: string, section: string, values: Record<string, T
   if (current === target) appendMissing();
   if (!found) { out.push('', `[${section}]`); appendMissing(); }
   const result = out.join('\n').trimEnd() + '\n';
-  try { parseToml(result); } catch { throw new Error('此 TOML 结构无法安全修改，原配置已保留，请检查内联表或重复键'); }
+  try { parseToml(result); } catch {
+    let expanded: string | undefined;
+    if (!found && target) {
+      try { expanded = expandInlineAncestor(src, target); }
+      catch { /* Unsupported representations must not be rewritten. */ }
+    }
+    if (expanded) return patchToml(expanded, section, values);
+    throw new Error('此 TOML 结构无法安全修改，原配置已保留，请检查内联表或重复键');
+  }
   return result;
 }
 

@@ -29,6 +29,40 @@ function syncMessage(value: unknown): string {
   return message || '暂时无法更新插件市场，请稍后重试。';
 }
 
+// Each IPC result owns a new item array. Reuse derived data across navigation
+// without retaining old snapshots or sharing text between similarly named plugins.
+const emptyItems: ExtensionItem[] = [];
+const indexes = new WeakMap<ExtensionItem[], ReturnType<typeof indexItems>>();
+function indexItems(items: ExtensionItem[]) {
+  const counts: Record<string, number> = {};
+  const pinned: ExtensionItem[] = [], rest: ExtensionItem[] = [];
+  for (const item of items) {
+    counts[item.source] = (counts[item.source] || 0) + 1;
+    if (item.installed) counts.installed = (counts.installed || 0) + 1;
+    (item.id === 'builtin:plugin-market-unlock' ? pinned : rest).push(item);
+  }
+  const ordered = pinned.length ? pinned.concat(rest) : rest;
+  const searchText: string[] = [];
+  function filter(source: string, query: string) {
+    if (source === 'all' && !query) return ordered;
+    return ordered.filter((item, i) => {
+      if (source === 'installed' ? !item.installed : source !== 'all' && source !== item.source) return false;
+      if (!query) return true;
+      searchText[i] ??= `${item.name} ${item.description} ${item.id} ${(item.tags || []).join(' ')}`.toLowerCase();
+      return searchText[i].includes(query);
+    });
+  }
+  return { counts, unlock: pinned[0], filter };
+}
+function itemIndex(items = emptyItems) {
+  let index = indexes.get(items);
+  if (!index) {
+    index = indexItems(items);
+    indexes.set(items, index);
+  }
+  return index;
+}
+
 export default function DesktopExtensions() {
   const store = extensionSnapshot();
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -98,12 +132,12 @@ export default function DesktopExtensions() {
       if (alive.current) setSync({ source: target, pending: false, complete: false, message: '市场索引同步失败', warning: syncMessage(e), results: [] });
     } finally { operation.current = ''; if (alive.current) setBusy(''); }
   }
-  const list = useMemo(() => (state?.items || []).filter(i => (source === 'all' || source === 'installed' ? source !== 'installed' || i.installed : i.source === source) && `${i.name} ${i.description} ${i.id} ${(i.tags || []).join(' ')}`.toLowerCase().includes(query.trim().toLowerCase())).sort((a, b) => Number(b.id === 'builtin:plugin-market-unlock') - Number(a.id === 'builtin:plugin-market-unlock')), [state, source, query]);
-  const counts = (state?.items || []).reduce<Record<string, number>>((v, i) => { v[i.source] = (v[i.source] || 0) + 1; if (i.installed) v.installed = (v.installed || 0) + 1; return v; }, {});
+  const { counts, unlock, filter } = itemIndex(state?.items);
+  const needle = query.trim().toLowerCase();
+  const list = useMemo(() => filter(source, needle), [filter, source, needle]);
   const detecting = !state || loading || !!listError || snapshot.mutating || !!state.client.detecting || !!state.runtime.checking;
   const detectionLabel = listError && !loading && !snapshot.mutating ? '连接状态待确认' : '正在检测连接';
   const connected = !detecting && !!state?.runtime?.connected;
-  const unlock = state?.items.find(item => item.id === 'builtin:plugin-market-unlock');
   const errors = detecting ? [] : state?.runtime?.errors || [];
   const runtimeConnectionError = errors.find(item => typeof item !== 'string' && item.id === 'runtime');
   const connectionProblem = connectionError || (runtimeConnectionError ? runtimeConnectionError.message || runtimeConnectionError.error || '桌面增强连接异常' : '')

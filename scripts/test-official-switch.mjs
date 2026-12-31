@@ -99,6 +99,43 @@ try {
     }
   });
   for (const id of ['claude-code', 'gemini-cli']) {
+    check(id + ' protects a verified direct destination even when the old supplier is still recorded', () => {
+      const f = fixture(id, 'direct'), [settings, env] = f.files;
+      const backup = f.connect();
+      const provider = f.store.saveProvider({ name: 'Other', format: f.provider.format, enabled: true,
+        baseUrl: 'https://other.invalid/v1', models: f.provider.models, apiKeys: f.provider.apiKeys });
+      // The adapter wrote the new client files, but the connection record failed to save.
+      const result = getAdapter(id).connect({ provider, model: provider.models[0].id, mode: 'direct',
+        gatewayUrl: 'http://127.0.0.1:3425', token: 'fixture-gateway-token' });
+      assert(result.ok, result.message);
+      const blocked = key => assert.throws(() => f.store.deleteProvider(key), e => {
+        clean(e.message); return /Claude Code|Gemini CLI/.test(e.message);
+      });
+      blocked(provider.id);
+      const file = id === 'claude-code' ? settings : env, direct = read(file);
+      write(file, direct.replace('fixture-secret', 'fixture-private'));
+      blocked(f.provider.id);
+      if (id === 'gemini-cli') {
+        write(file, direct.replace('GOOGLE_GENAI_API_VERSION="v1"', 'GOOGLE_GENAI_API_VERSION="v2"'));
+        assert.notEqual(read(file), direct);
+        blocked(f.provider.id);
+      }
+      write(file, direct);
+      const duplicate = f.store.saveProvider({ name: 'Duplicate', format: provider.format, enabled: true,
+        baseUrl: provider.baseUrl, models: provider.models, apiKeys: provider.apiKeys });
+      blocked(f.provider.id);
+      f.store.saveProvider({ id: duplicate.id, baseUrl: 'https://duplicate.invalid/v1' });
+      f.store.saveAgent({ id, pendingReapply: true });
+      blocked(f.provider.id);
+      f.store.saveAgent({ id, pendingReapply: false });
+      const before = f.files.map(read);
+      f.store.deleteProvider(f.provider.id);
+      const disk = new AuroraStore(f.store.dir);
+      assert(!disk.listAgents()[id].connected);
+      assert.equal(disk.listAgents()[id].backupPath, backup);
+      assert.throws(() => disk.deleteProvider(provider.id), /Claude Code|Gemini CLI/);
+      assert.deepEqual(f.files.map(read), before);
+    });
     for (const field of ['id', 'name', 'presetId']) {
       check(id + ' protects mixed gateway routes by ' + field + ' and clears them on account switch', () => {
         const f = fixture(id), [settings, env] = f.files;

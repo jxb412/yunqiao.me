@@ -22,7 +22,7 @@ import { scanSessionsAsync, readSessionAsync, exportSessionAsync, listCodexAsset
 import { BUILTIN_MIDDLEWARE, SAMPLE_PLUGIN, getMiddlewareStatus } from './plugins/middleware.js';
 import { desktopInfo, launchAndInject, injectorStatus, BUILTIN_INJECT_SCRIPTS } from './injector.js';
 import { diagnoseSessions, repairSessions, toggleCodexAsset, readAgentsMd, writeAgentsMd, readCodexFlags, writeCodexFlag, CODEX_FLAGS } from './codex.js';
-import { openUpstream, readAll } from './gateway/upstream.js';
+import { isWebPage, openUpstream, readAll, upstreamFailure } from './gateway/upstream.js';
 import { buildUpstreamHttp, parseClientRequest } from './protocol/index.js';
 import { geminiApiBase } from './protocol/geminiBase.js';
 import { compactionSettings, saveCompactionSettings } from './gateway/compactionPolicy.js';
@@ -195,14 +195,6 @@ function downloadsFor(id: string) {
     storeHint: isWin && !!d.win?.startsWith('ms-windows-store:'),
   };
 }
-function extractErr(text: string): string {
-  try {
-    const j = JSON.parse(text);
-    return j?.error?.message ?? j?.message ?? text.slice(0, 300);
-  } catch {
-    return text.slice(0, 300);
-  }
-}
 
 export async function testProvider(deps: ActionDeps, payload: { providerId: string; model?: string }) {
   const p = deps.store.getProvider(payload.providerId);
@@ -249,36 +241,44 @@ export async function testProvider(deps: ActionDeps, payload: { providerId: stri
       Array.isArray(response.candidates) && response.candidates.length > 0
     );
     const ok = res.status >= 200 && res.status < 300 && !!valid;
+    const html = isWebPage(text, res.headers['content-type']);
     return {
       ok,
       status: res.status,
       latencyMs: Date.now() - t0,
-      message: ok ? `连通正常（${Date.now() - t0}ms）` : (response?.error || res.status >= 400 ? extractErr(text) : `接口返回 HTTP ${res.status}，但内容不符合 ${p.format} 响应格式`),
-      sample: text.slice(0, 800),
+      message: ok ? `连通正常（${Date.now() - t0}ms）` : (html || response?.error || res.status >= 300
+        ? upstreamFailure(res.status, html) : `接口返回 HTTP ${res.status}，但内容不符合 ${p.format} 响应格式`),
+      ...(ok ? { sample: text.slice(0, 800) } : {}),
     };
-  } catch (e: any) {
-    return { ok: false, message: String(e?.message ?? e), latencyMs: Date.now() - t0 };
+  } catch {
+    return { ok: false, message: '连接或响应读取失败，请检查 API 地址、网络和代理', latencyMs: Date.now() - t0 };
   }
 }
 
 async function readProviderModelPages(endpoint: string, format: Provider['format'], headers: Record<string, string>, proxy?: string):
-  Promise<{ records: any[] } | { error: string } | undefined> {
+  Promise<{ records: any[] } | { error: string; retryPath?: boolean; missing?: boolean }> {
   const url = new URL(endpoint);
   const cursors = new Set<string>();
   const records: any[] = [];
   const signal = AbortSignal.timeout(60_000);
   let bytes = 0;
   for (let page = 1; page <= 100; page++) {
-    let json;
+    let json, status = 0, html = false, received = false;
     try {
       const res = await openUpstream(url.href, { method: 'GET', headers, proxy, timeoutMs: 15000, signal });
+      status = res.status;
       const text = await readAll(res.stream, 4 * 1024 * 1024);
-      if (res.status >= 200 && res.status < 300) json = JSON.parse(text);
+      received = true;
+      html = isWebPage(text, res.headers['content-type']);
       bytes += Buffer.byteLength(text);
-    } catch { /* Try the alternate models path only when the first page is unavailable. */ }
+      if (status >= 200 && status < 300) json = JSON.parse(text.replace(/^\uFEFF/, ''));
+    } catch { /* Classify below without passing through transport or parsing errors. */ }
     const list = json?.data ?? json?.models;
     if (!Array.isArray(list) || json.error) {
-      return page === 1 ? undefined : { error: `模型列表第 ${page} 页读取失败，已保留本地模型，请重试` };
+      const reason = status >= 300 || html || json?.error ? upstreamFailure(status, html)
+        : received ? '返回格式不符合预期，请检查 API 地址和协议' : '网络请求失败，请检查网络或代理后重试';
+      if (page > 1) return { error: `模型列表第 ${page} 页读取失败（${reason}），已保留本地模型` };
+      return { error: reason, retryPath: true, missing: status === 404 || status === 405 };
     }
     if (records.length + list.length > 10000 || bytes > 16 * 1024 * 1024) {
       return { error: '模型列表超过同步大小上限，已保留本地模型' };
@@ -311,6 +311,14 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
     headers: provider.headers, proxy: provider.proxy || deps.store.getSettings().proxy,
     keys: provider.apiKeys.map(k => ({ key: k.key, enabled: k.enabled })) });
   const startedConnection = connection(p), startedModels = new Set(p.models.map(m => m.id));
+  const currentProvider = () => {
+    deps.store.providers.invalidate();
+    deps.store.settings.invalidate();
+    const current = deps.store.getProvider(p.id);
+    if (!current) return { ok: false, models: [], message: '供应商已删除，本次同步结果已丢弃' } as const;
+    if (connection(current) !== startedConnection) return { ok: false, models: current.models, message: '供应商连接配置已变化，请重新同步模型' } as const;
+    return { ok: true, current } as const;
+  };
   const key = preferredProviderKey(p);
   const base = p.baseUrl.replace(/\/+$/, '');
   const urls = p.format === 'gemini'
@@ -323,11 +331,24 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
     else if (p.format === 'gemini') headers['x-goog-api-key'] = key.key;
     else headers.authorization = `Bearer ${key.key}`;
   }
+  let failure: string | undefined, missing: string | undefined;
   for (const url of urls) {
+    if (failure || missing) {
+      const latest = currentProvider();
+      if (!latest.ok) return latest;
+    }
     try {
       const catalog = await readProviderModelPages(url, p.format, { ...headers, ...p.headers }, p.proxy || deps.store.getSettings().proxy || undefined);
-      if (!catalog) continue;
-      if ('error' in catalog) return { ok: false, models: deps.store.getProvider(p.id)?.models || [], message: catalog.error };
+      if ('error' in catalog) {
+        if (!catalog.retryPath) {
+          const latest = currentProvider();
+          return latest.ok ? { ok: false, models: latest.current.models, message: catalog.error } : latest;
+        }
+        // A compatibility path returning 404 must not hide the original diagnostic.
+        if (catalog.missing) missing ??= catalog.error;
+        else failure ??= catalog.error;
+        continue;
+      }
       const list = catalog.records;
       let skippedNonChat = false;
       const models = list.flatMap((x: any) => {
@@ -351,11 +372,9 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
       });
       if (models.length || skippedNonChat) {
         // A network response must not restore a deleted provider or overwrite edits made while it was loading.
-        deps.store.providers.invalidate();
-        deps.store.settings.invalidate();
-        const current = deps.store.getProvider(p.id);
-        if (!current) return { ok: false, models: [], message: '供应商已删除，本次同步结果已丢弃' };
-        if (connection(current) !== startedConnection) return { ok: false, models: current.models, message: '供应商连接配置已变化，请重新同步模型' };
+        const latest = currentProvider();
+        if (!latest.ok) return latest;
+        const current = latest.current;
         if (!models.length) return { ok: false, models: current.models, message: '供应商返回的列表中没有适用于当前协议的对话模型' };
         const merged = [...current.models];
         const modelIndex = new Map(merged.map((model, index) => [model.id, index]));
@@ -379,11 +398,15 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
         catch { return { ok: false, models: current.models, message: '模型已获取，但本地保存失败，请检查数据目录后重试' }; }
         return { ok: true, models: savedModels, added: merged.length - current.models.length };
       }
+      failure ??= list.length ? '未找到有效的模型 ID' : '供应商返回的列表为空';
     } catch {
-      continue;
+      failure ??= '无法读取，请核对 API 地址和协议';
     }
   }
-  return { ok: false, models: deps.store.getProvider(p.id)?.models || [], message: '这家供应商没有公开的模型列表接口，请手动添加模型' };
+  const latest = currentProvider();
+  if (!latest.ok) return latest;
+  return { ok: false, models: latest.current.models,
+    message: `模型列表同步失败（${failure ?? missing ?? '请核对 API 地址'}）。已保留本地模型，可手动添加模型` };
 }
 
 export function summarizeUsage(records: UsageRecord[], singleDay?: string) {

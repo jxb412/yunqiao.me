@@ -38,6 +38,46 @@ try {
   check('Generated Codex config parses independently as valid TOML', () => { assert.equal(toml.status, 0, toml.stderr); const value = JSON.parse(toml.stdout); assert.equal(value.model, 'prov_test/model-one'); assert.equal(value.model_provider, 'yunqiao'); assert.equal(value.model_providers.yunqiao.requires_openai_auth, false); assert.equal(typeof value.model_providers.yunqiao.stream_idle_timeout_ms, 'number'); assert.equal(value.projects['D:/important'].model, 'project-model'); });
   const second = codex.connect({ ...context, model: 'model-two', previousBackup: connected.backup });
   check('Repeated switches restore the first original configuration', () => { assert(second.ok, second.message); assert(api.getAdapter('codex-desktop').disconnect(second.backup).ok); assert.equal(read(codexFile), original); });
+  for (const providers of [
+    'model_providers = { old = { name = "other #1", base_url = "https://other.invalid/v1", timeout = 7 } } # keep inline',
+    '[model_providers]\nyunqiao = { name = "old", env_key = "OLD_KEY", custom = "keep" } # keep inline',
+    'model_providers.yunqiao = { name = "old", env_key = "OLD_KEY", custom = "keep" } # keep inline',
+  ]) {
+    check('Codex accepts inline profiles and providers without changing hook arrays, model features or inactive settings', () => {
+      const hooks = '[[hooks.Stop]]\nmatcher = ".*"\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "echo fixture"\n';
+      const before = 'profile = "work.dev"\n' + (providers.startsWith('model_providers.')
+        ? 'profiles.personal = { model = "keep" }\nprofiles."work.dev" = { model = "old", model_reasoning_effort = "high" }\n'
+        : 'profiles = { "work.dev" = { model = "old", model_reasoning_effort = "high" }, personal = { model = "keep" } }\n')
+        + 'features = { multi_agent = true }\n' + providers + '\n' + hooks;
+      write(codexFile, before);
+      const preview = codex.preview(context);
+      assert(preview.ok, preview.message);
+      assert.equal(read(codexFile), before);
+      const applied = codex.connect({ ...context, expectedRevision: preview.revision });
+      assert(applied.ok, applied.message);
+      const text = read(codexFile);
+      assert(text.includes('# keep inline') && text.includes(hooks) && text.includes('features = { multi_agent = true }'));
+      const decoded = spawnSync('python', ['-X', 'utf8', '-c', 'import sys,tomllib,json; print(json.dumps(tomllib.loads(sys.stdin.read())))'], { input: text, encoding: 'utf8' });
+      assert.equal(decoded.status, 0, decoded.stderr);
+      const value = JSON.parse(decoded.stdout);
+      assert.equal(value.profiles['work.dev'].model, 'prov_test/model-one');
+      assert.equal(value.profiles['work.dev'].model_reasoning_effort, 'high');
+      assert.deepEqual(value.profiles.personal, { model: 'keep' });
+      assert.equal(value.model_providers.yunqiao.name, '云桥 AI');
+      assert(!Object.hasOwn(value.model_providers.yunqiao, 'env_key'));
+      if (!providers.startsWith('model_providers =')) assert.equal(value.model_providers.yunqiao.custom, 'keep');
+      else assert.deepEqual(value.model_providers.old, { name: 'other #1', base_url: 'https://other.invalid/v1', timeout: 7 });
+      assert(codex.disconnect(applied.backup).ok);
+      assert.equal(read(codexFile), before);
+    });
+  }
+  check('Codex never truncates a precise native date when expanding inline settings', () => {
+    const before = 'profile="work"\nprofiles = { work = {}, other = { date = 2025-11-21T13:25:04.123456Z } }\n';
+    write(codexFile, before);
+    assert(!codex.preview(context).ok);
+    assert.equal(read(codexFile), before);
+  });
+  write(codexFile, original);
   const stale = codex.preview(context);
   write(codexFile, original + '\n# edited after preview\n');
   check('A stale preview is rejected without overwriting external changes', () => { const r = codex.connect({ ...context, expectedRevision: stale.revision }); assert(!r.ok); assert(read(codexFile).includes('edited after preview')); });
@@ -332,7 +372,10 @@ try {
     const htmlResult = await api.testProvider(deps, { providerId: probeProvider.id });
     responseMode = 'error'; const errorResult = await api.testProvider(deps, { providerId: probeProvider.id });
     responseMode = 'valid'; const validResult = await api.testProvider(deps, { providerId: probeProvider.id });
-    check('Provider probes reject HTTP 200 HTML and API errors, and accept actual completions', () => { assert(!htmlResult.ok); assert(!errorResult.ok); assert(validResult.ok); });
+    check('Provider probes reject HTTP 200 HTML and API errors, and accept actual completions', () => {
+      assert(!htmlResult.ok); assert.match(htmlResult.message, /网页/); assert(!htmlResult.sample);
+      assert(!errorResult.ok); assert(!errorResult.sample); assert(validResult.ok);
+    });
     const discovered = await api.fetchProviderModels(deps, { providerId: probeProvider.id });
     check('Model discovery uses one protocol auth header and keeps unknown capabilities unknown', () => { assert(discovered.ok); const request = requests.find(x => x.url === '/v1/models'); assert.equal(request.headers.authorization, 'Bearer sk-original-secret'); assert.equal(request.headers['x-test'], 'custom'); assert.equal(request.headers['x-api-key'], undefined); assert.equal(request.headers['x-goog-api-key'], undefined); assert.equal(discovered.models.find(x => x.id === 'new-model').capabilities, undefined); });
     const googleProvider = store.saveProvider({ ...provider, id: undefined, format: 'gemini', baseUrl: endpoint });

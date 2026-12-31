@@ -4,6 +4,25 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { URL } from 'node:url';
 
+export function isWebPage(text: string, contentType?: string): boolean {
+  return /^\s*(?:<!doctype\s+html\b|<(?:html|head|body|title|script)\b)/i.test(text)
+    || (/^\s*text\/html\b/i.test(contentType ?? '') && !/^\s*(?:\[|\{)/.test(text));
+}
+
+// Diagnostics never quote an error page, URL or authentication material.
+export function upstreamFailure(status: number, html: boolean): string {
+  const http = `HTTP ${status}，`;
+  if (status === 429) return http + '请求被限流或额度不足，请检查供应商状态后重试';
+  if (html) return http + '收到网页，可能是登录页或拦截页，请核对 API 地址和网络访问限制';
+  if (status === 401) return http + '未通过认证，请检查密钥和认证方式';
+  if (status === 402) return http + '需要付费，请检查账户余额和额度';
+  if (status === 403) return http + '访问被拒绝，请检查接口权限和访问限制';
+  if (status === 404 || status === 405) return http + '接口或模型不可用，请核对 API 地址、协议和模型 ID';
+  if (status >= 500) return http + '上游服务暂不可用，请稍后重试';
+  if (status >= 300 && status < 400) return http + '接口要求重定向，请填写实际 API 地址';
+  return http + '接口返回错误，请检查供应商设置';
+}
+
 export interface OpenOptions {
   method?: string;
   headers?: Record<string, string>;
