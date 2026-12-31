@@ -143,14 +143,42 @@ def main():
                 assert page.evaluate('window.opened[0]') == page.evaluate('window.latest.url')
             run('Manual checks ignore legacy URL settings and only an explicit GitHub download opens a link', explicit_download)
 
-            def portable_download():
+            def portable_asset(channel):
                 update_tab()
-                page.evaluate("""() => {
+                page.evaluate("""channel => {
                   const assetName=window.latest.assetName.replace('-setup.exe','-portable.exe');
                   window.manual={...window.latest,assetName,sha256:'b'.repeat(64),url:window.latest.url.replace(window.latest.assetName,assetName)};
-                }""")
+                  if(channel)window.manual.windowsChannel=channel;
+                }""", channel)
                 check_update()
                 expect(page.get_by_text('Windows 便携版', exact=True)).to_be_visible()
+
+            def installed_fallback():
+                portable_asset('prefer-setup')
+                expect(page.get_by_text('GitHub 当前仅提供便携版。要更新已安装的程序，请点击「官网备用」查找安装包。', exact=True)).to_be_visible()
+                expect(page.get_by_text('下载后先从托盘退出旧版，再运行新的便携版。', exact=True)).to_have_count(0)
+                page.evaluate("window.website={...window.website,windowsChannel:'prefer-setup',sha256:'a'.repeat(64)}")
+                no_navigation()
+                page.get_by_role('button', name='官网备用', exact=True).click()
+                page.wait_for_function('window.opened.length===1')
+                assert page.evaluate('window.opened[0]') == page.evaluate('window.website.url')
+                assert page.evaluate("window.opened[0].endsWith('-setup.exe')")
+                expect(page.get_by_role('alert')).to_have_count(0)
+            run('Installed Windows can use the website setup while only the portable GitHub asset is ready', installed_fallback)
+
+            def unknown_channel():
+                portable_asset(None)
+                expect(page.get_by_text('便携版可独立运行，不会更新已安装的程序。', exact=True)).to_be_visible()
+                page.get_by_role('button', name='官网备用', exact=True).click()
+                expect(page.get_by_role('alert')).to_contain_text('无法确认当前更新渠道。官网提供的是安装版')
+                no_navigation()
+                page.get_by_role('button', name='GitHub 下载', exact=True).click()
+                page.wait_for_function('window.opened.length===1')
+                assert page.evaluate('window.opened[0]') == page.evaluate('window.manual.url')
+            run('An unknown channel clearly describes the installer mismatch while keeping direct portable downloads available', unknown_channel)
+
+            def portable_download():
+                portable_asset('portable')
                 expect(page.get_by_text('下载后先从托盘退出旧版，再运行新的便携版。', exact=True)).to_be_visible()
                 fallback = page.get_by_role('button', name='官网备用', exact=True)
                 for variant in ['setup', 'different-hash']:

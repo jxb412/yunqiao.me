@@ -168,6 +168,40 @@ try {
     assert.equal((await f.request()).status, 200);
     assert.deepEqual(records.map(r => r.slot), Array(markers.length + 1).fill('a'));
   });
+  await check('Responses policy refusals stop Codex retries for HTTP and both SSE error forms', async f => {
+    const a = f.provider('a', { keys: 2, priority: 80 }), b = f.provider('b', { priority: 10 });
+    await f.group([a,b], { mode: 'smart' });
+    const error = { type: 'content_filter', code: 400, message: 'private-attachment' };
+    const checkFailure = obj => {
+      assert.equal(obj.code, 'invalid_prompt');
+      assert.equal(obj.type, 'content_filter');
+      assert.match(obj.message, /拒绝.*附件/);
+    };
+    const opts = { protocol: 'openai-responses', stream: true };
+    behaviors.set('a', { status: 400, error });
+    const first = await f.request(undefined, opts);
+    assert.equal(first.status, 400);
+    checkFailure(first.json.error);
+    for (const prefix of ['', 'event: error\n']) {
+      const rawStream = 'data: {"choices":[{"delta":{"content":"partial"}}],"usage":{"prompt_tokens":3,"completion_tokens":2}}\n\n'
+        + prefix + 'data: ' + JSON.stringify({ error }) + '\n\ndata: [DONE]\n\n';
+      behaviors.set('a', { rawStream });
+      const out = await f.request(undefined, opts);
+      assert.equal(out.status, 200);
+      assert.doesNotMatch(out.text, /private-attachment|response.completed/);
+      const events = out.text.split('\n').filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)));
+      assert.equal(events.at(-1).type, 'response.failed');
+      checkFailure(events.at(-1).response.error);
+      const row = f.store.recentRequests(1)[0];
+      assert.equal(row.status, 400);
+      assert.equal(row.attempts, 1);
+      assert.equal(row.outputTokens, 2);
+      assert.doesNotMatch(row.error, /private-attachment/);
+    }
+    behaviors.set('a', {});
+    assert.equal((await f.request()).status, 200);
+    assert.deepEqual(records.map(r => r.slot), ['a','a','a','a']);
+  });
   await check('Ordinary 400s and non-policy mentions still permit compatibility failover', async f => {
     const a = f.provider('a', { behavior: { status: 400, error: { message: 'Unsupported parameter content_filter', type: 'invalid_request_error' } } });
     await f.group([a, f.provider('b')]);

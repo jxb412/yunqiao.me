@@ -18,6 +18,7 @@ const launch = { platform: 'win32', execPath: 'C:/Temp/ns123/app/YunQiaoAI.exe',
   PORTABLE_EXECUTABLE_FILE: 'D:/便携 工具/renamed.exe', PORTABLE_EXECUTABLE_DIR: 'D:/便携 工具',
   PORTABLE_EXECUTABLE_APP_FILENAME: 'yunqiao-ai-toolbox',
 } };
+const installed = { platform: 'win32', execPath: 'C:/Program Files/YunQiaoAI/YunQiaoAI.exe', env: {} };
 const setupHash = 'a'.repeat(64), portableHash = 'b'.repeat(64);
 const setupRecord = { file: setup, bytes: 100, sha256: setupHash };
 const portableRecord = { file: portable, bytes: 200, sha256: portableHash };
@@ -38,10 +39,38 @@ try {
     assert.deepEqual(urls, [m.GITHUB_RELEASE_API]); assert.equal(r.source, 'github'); assert.equal(r.assetName, setup); assert.equal(r.hasUpdate, true); assert.equal(r.fallbackUrl, ''); assert.equal(r.releaseUrl, release().html_url);
   });
   await test('Windows portable remains available when no setup exists', () => assert.equal(m.githubUpdate(release({ assets: [asset(portable)] }), '0.6.0', win).assetName, portable));
+  await test('Installed Windows keeps its setup preference if only portable is ready on GitHub and setup is on the website', async () => {
+    const choose = (assets) => m.checkUpdate('0.6.0', win, async () => release({ assets, windowsChannel: 'portable' }), installed);
+    const primary = await choose([asset(portable), asset(setup)]);
+    assert.equal(primary.windowsChannel, 'prefer-setup');
+    assert.equal(primary.assetName, setup);
+    const partial = await choose([asset(portable, { digest: 'sha256:' + portableHash }), asset(setup, { state: 'starter' })]);
+    assert.equal(partial.windowsChannel, 'prefer-setup');
+    assert.equal(partial.assetName, portable);
+    assert.equal(partial.sha256, portableHash);
+    const calls = [];
+    const mirror = await m.checkUpdate('0.6.0', { ...win, source: 'website', minimumVersion: partial.version }, async url => {
+      calls.push(url);
+      return website({ sha256: setupHash, windowsChannel: 'portable' });
+    }, installed);
+    assert.equal(calls.length, 1);
+    assert(calls[0].startsWith(m.OFFICIAL_UPDATE_URL));
+    assert.equal(mirror.assetName, setup);
+    assert.equal(mirror.windowsChannel, 'prefer-setup');
+    assert.equal(mirror.url, website().url);
+  });
+  await test('Windows launch metadata does not select a Windows channel for a macOS target', async () => {
+    const mac = `YunQiaoAI-${version}-mac-arm64.dmg`;
+    const r = await m.checkUpdate('0.6.0', { platform: 'mac', arch: 'arm64' }, async () =>
+      release({ assets: [asset(portable), asset(mac)] }), launch);
+    assert.equal(r.assetName, mac);
+    assert.equal(r.windowsChannel, undefined);
+  });
   await test('A renamed NSIS portable launcher selects its own release even when setup is listed first', async () => {
     const github = release({ assets: [asset(setup), asset(portable, { digest: 'sha256:' + portableHash })] });
     const r = await m.checkUpdate('0.6.0', win, async () => github, launch);
     assert.equal(r.assetName, portable); assert.equal(r.sha256, portableHash);
+    assert.equal(r.windowsChannel, 'portable');
     assert.equal(r.url, asset(portable).browser_download_url);
     assert(!JSON.stringify(r).includes('renamed.exe'));
     for (const patch of [{ execPath: 'D:/Programs/YunQiaoAI.exe' }, { env: {} },
@@ -63,6 +92,7 @@ try {
       assert.equal(calls.at(-1), 'https://ai.haowucm.cn/releases/BUILD-MANIFEST.json');
       assert.equal(r.url, 'https://ai.haowucm.cn/releases/' + portable); assert.equal(r.fallbackUrl, r.url);
       assert.equal(r.assetName, portable); assert.equal(r.sha256, portableHash);
+      assert.equal(r.windowsChannel, 'portable');
     }
   });
   await test('Portable updates fail closed on incomplete, duplicate, cross-architecture and out-of-sync manifests', async () => {

@@ -258,6 +258,8 @@ export interface UpdateInfo {
   releaseUrl: string;
   assetName?: string;
   sha256?: string;
+  /** Local package preference. GitHub may only have the portable EXE so far. */
+  windowsChannel?: 'portable' | 'prefer-setup';
 }
 
 export type UpdatePlatform = 'win' | 'mac' | 'linux' | 'ios';
@@ -408,16 +410,20 @@ function portableWebsiteUpdate(info: UpdateInfo, data: any, manifest: any, arch:
 export async function checkUpdate(current: string, target: UpdateCheckOptions = {}, request: JsonRequest = getJson, runtime: UpdateRuntime = process): Promise<UpdateInfo> {
   const normalized = releaseVersion(current).text, selected = updateTarget(target);
   const portable = selected.platform === 'win' && portableWindowsLaunch(runtime);
+  const withChannel = (info: UpdateInfo): UpdateInfo => selected.platform === 'win'
+    ? { ...info, windowsChannel: portable ? 'portable' : 'prefer-setup' } : info;
   if (target.source !== undefined && target.source !== 'website') throw new Error('未知更新来源');
   const minimum = target.minimumVersion === undefined ? undefined : releaseVersion(target.minimumVersion, true).text;
-  if (target.source !== 'website') try { return githubUpdate(await request(GITHUB_RELEASE_API), normalized, selected, portable); } catch { /* Network, rate limits, malformed metadata or missing platform assets use the official fallback. */ }
+  if (target.source !== 'website') try {
+    return withChannel(githubUpdate(await request(GITHUB_RELEASE_API), normalized, selected, portable));
+  } catch { /* Network, rate limits, malformed metadata or missing platform assets use the official fallback. */ }
   const endpoint = new URL(OFFICIAL_UPDATE_URL); endpoint.searchParams.set('platform', selected.platform); endpoint.searchParams.set('arch', selected.arch); endpoint.searchParams.set('current', normalized);
   try {
     const data = await request(endpoint.href);
     const info = websiteUpdate(data, normalized, selected);
     if (minimum && compareReleaseVersions(info.version, minimum) < 0) throw new Error(`官网备用包尚未同步到 ${minimum}，请使用 GitHub 下载或稍后重试`);
     if (target.source === 'website' && compareReleaseVersions(info.version, normalized) < 0) throw new Error('官网备用包版本低于当前客户端，已阻止下载');
-    if (portable && info.hasUpdate) return portableWebsiteUpdate(info, data, await request(OFFICIAL_RELEASE_MANIFEST), selected.arch);
-    return info;
+    return withChannel(portable && info.hasUpdate
+      ? portableWebsiteUpdate(info, data, await request(OFFICIAL_RELEASE_MANIFEST), selected.arch) : info);
   } catch (error) { throw new Error(`${target.source === 'website' ? '官网备用检查未完成' : 'GitHub 暂不可用或缺少匹配安装包；官网备用检查未完成'}：${(error as Error).message}`); }
 }

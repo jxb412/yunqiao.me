@@ -140,6 +140,7 @@ export interface UpdateInfo {
   releaseUrl?: string;
   assetName?: string;
   sha256?: string;
+  windowsChannel?: 'portable' | 'prefer-setup';
 }
 
 export interface LocalAccount {

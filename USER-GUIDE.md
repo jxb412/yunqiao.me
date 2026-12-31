@@ -92,7 +92,7 @@ API 地址按服务商文档填写基础地址，不要随意追加完整聊天�
 
 | 客户端 | 配置方法 | 需要核对 |
 | --- | --- | --- |
-| **WorkBuddy 桌面版** | 在模型选择器进入自定义模型配置，添加 **自定义 / Custom**，填写向导中的完整 URL、模型 ID 和 API Key | URL 包含 `/v1/chat/completions`；标准路径保持“自定义协议”关闭，能力按实际模型选择 |
+| **WorkBuddy 桌面版** | 在模型选择器进入自定义模型配置，添加 **自定义 / Custom**，填写向导中的完整 URL、模型 ID 和 API Key | 默认使用 `/v1/chat/completions`，标准路径保持“自定义协议”关闭。若当前版本可以明确选择 OpenAI Responses，请在本地网关模式下切换到 **WorkBuddy 桌面版 · Responses** 指南，使用 `/v1/responses`。 |
 | **CodeBuddy CLI / IDE** | 在向导选择对应版本，将示例模型条目合并到 `~/.codebuddy/models.json` 的 `models` 数组 | 项目级配置优先；已有非空 `availableModels` 时加入新模型 ID，并保留其他条目 |
 | **Kimi CLI** | 核对上下文 Token 数，将 TOML 保存为 `~/.kimi/yunqiao.toml`，使用向导中的 `kimi --config-file` 命令启动 | 使用 `openai_legacy` 对应 Chat Completions；普通 `kimi` 仍读取原默认配置，内置 `/login` 或 `/setup` 不能替代自定义网关配置 |
 | **GitHub Copilot App** | 在 Settings → Model providers 添加 OpenAI 兼容供应商，填写基础地址和令牌 | 登录 GitHub 后，在新会话模型选择器中选择该供应商的模型 |
@@ -394,6 +394,8 @@ Codex 编程客户端可能按供应商标识分开显示历史。云桥在应�
 修改后点击 **保存设置**。更换网关端口或访问令牌后，已接入的客户端需要重新应用配置。
 
 Windows 便携版的更新入口会优先匹配同架构的便携文件。使用官网备用下载时，云桥会核对版本、安装包指纹和发布清单。若清单尚未同步，请稍后重试。下载完成后，保存工作并从托盘完全退出旧版，再运行新的便携文件。
+
+Windows 安装版用户如果只看到 GitHub 便携包，可点击 **官网备用** 查找同版本或更新的安装包。直接运行便携包会单独启动，原有安装版仍会保留。
 
 ### 从手机浏览器访问
 

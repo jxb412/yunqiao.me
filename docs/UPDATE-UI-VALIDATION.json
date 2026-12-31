@@ -1,9 +1,11 @@
 {
   "passed": true,
-  "count": 19,
+  "count": 21,
   "checks": [
     "All Settings tabs hide directory address, model-sync switch, and update-source URL",
     "Manual checks ignore legacy URL settings and only an explicit GitHub download opens a link",
+    "Installed Windows can use the website setup while only the portable GitHub asset is ready",
+    "An unknown channel clearly describes the installer mismatch while keeping direct portable downloads available",
     "Windows portable downloads reject setup and conflicting same-version hashes on website fallback",
     "Website fallback passes source and minimumVersion and opens only the validated returned URL",
     "Older website release remains visible without navigation and can recover on retry",

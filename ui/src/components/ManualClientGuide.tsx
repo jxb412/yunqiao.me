@@ -16,7 +16,7 @@ type CopyTarget = 'parameters' | 'document' | 'apiKey';
 interface FreshParameters { ok: boolean; baseUrl?: string; model?: string; apiKey?: string; }
 
 export default function ManualClientGuide({ agent, preview, selection, platform, modelContextWindow, onError }: Props) {
-  const variants = manualGuideVariants(agent.id);
+  const variants = manualGuideVariants(agent.id, selection.mode);
   const [variant, setVariant] = useState<ManualGuideVariant | undefined>(variants[0]?.value);
   const [context, setContext] = useState(modelContextWindow ? String(modelContextWindow) : '');
   const [busy, setBusy] = useState(false);
@@ -26,11 +26,11 @@ export default function ManualClientGuide({ agent, preview, selection, platform,
   const scope = JSON.stringify([baseScope, variant, context]);
   const currentScope = useRef(scope); currentScope.current = scope;
   useEffect(() => { alive.current = true; return () => { alive.current = false; active.current = null; }; }, []);
-  useEffect(() => { setVariant(manualGuideVariants(agent.id)[0]?.value); setContext(modelContextWindow ? String(modelContextWindow) : ''); }, [baseScope]);
+  useEffect(() => { setVariant(variants[0]?.value); setContext(modelContextWindow ? String(modelContextWindow) : ''); }, [baseScope]);
   useEffect(() => { active.current = null; setBusy(false); setFeedback(null); }, [scope]);
   const selectedVariant = variants.some(item => item.value === variant) ? variant : variants[0]?.value;
   const input = {
-    agentId: agent.id, protocol: agent.protocol, platform,
+    agentId: agent.id, protocol: agent.protocol, mode: selection.mode, platform,
     parameters: { baseUrl: preview.manual?.baseUrl || '', model: preview.manual?.model || '' },
     contextWindow: context.trim() ? Number(context) : undefined, variant: selectedVariant,
   };

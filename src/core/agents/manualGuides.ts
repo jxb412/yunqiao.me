@@ -2,10 +2,11 @@
 import { manualChatClients } from './manualChatClients.js';
 
 export const MANUAL_TOKEN_PLACEHOLDER = 'YOUR_YUNQIAO_GATEWAY_TOKEN';
-export type ManualGuideVariant = 'workbuddy' | 'codebuddy-cli' | 'codebuddy-ide' | 'opencode-v1' | 'opencode-v2' | 'opencode-desktop-v1' | 'opencode-desktop-v2' | 'cline-extension' | 'cline-cli';
+export type ManualGuideVariant = 'workbuddy' | 'workbuddy-responses' | 'codebuddy-cli' | 'codebuddy-ide' | 'opencode-v1' | 'opencode-v2' | 'opencode-desktop-v1' | 'opencode-desktop-v2' | 'cline-extension' | 'cline-cli';
 export interface ManualGuideInput {
   agentId: string;
   protocol: string;
+  mode?: string;
   platform: string;
   parameters: { baseUrl: string; model: string };
   contextWindow?: number;
@@ -25,9 +26,10 @@ export interface ManualGuide {
   blockingReason?: string;
 }
 
-export function manualGuideVariants(agentId: string): Array<{ value: ManualGuideVariant; label: string }> {
+export function manualGuideVariants(agentId: string, mode?: string): Array<{ value: ManualGuideVariant; label: string }> {
   if (agentId === 'workbuddy') return [
     { value: 'workbuddy', label: 'WorkBuddy 桌面版' },
+    ...(mode === 'gateway' ? [{ value: 'workbuddy-responses' as const, label: 'WorkBuddy 桌面版 · Responses（仅限支持版本）' }] : []),
     { value: 'codebuddy-cli', label: 'CodeBuddy CLI' },
     { value: 'codebuddy-ide', label: 'CodeBuddy IDE' },
   ];
@@ -70,7 +72,7 @@ export function buildManualGuide(input: ManualGuideInput, apiKey = MANUAL_TOKEN_
   const baseUrl = normalizeBaseUrl(input.parameters.baseUrl);
   const model = validText(input.parameters.model, '模型 ID');
   validText(apiKey, '访问令牌');
-  const variants = manualGuideVariants(input.agentId);
+  const variants = manualGuideVariants(input.agentId, input.mode);
   const variant = input.variant ?? variants[0]?.value;
   if (input.variant && !variants.some(item => item.value === input.variant)) throw new Error('客户端指南版本不匹配，请重新选择。');
   const guide: ManualGuide = {
@@ -87,11 +89,26 @@ export function buildManualGuide(input: ManualGuideInput, apiKey = MANUAL_TOKEN_
     if (chatClient.command) guide.command = { ...chatClient.command };
     if (chatClient.fullEndpoint) guide.fields[0] = { id: 'endpoint', label: '完整接口 URL', value: manualChatEndpoint(baseUrl) };
   } else if (input.agentId === 'workbuddy') {
-    const endpoint = manualChatEndpoint(baseUrl);
+    const responses = variant === 'workbuddy-responses';
+    const endpoint = responses
+      ? baseUrl.replace(/\/(?:chat\/completions|responses)$/, '').replace(/\/v1$/, '') + '/v1/responses'
+      : manualChatEndpoint(baseUrl);
     guide.fields[0] = { id: 'endpoint', label: '完整接口 URL', value: endpoint };
-    if (variant === 'workbuddy') {
+    if (variant === 'workbuddy' || responses) {
       guide.title = 'WorkBuddy · 自定义模型';
-      guide.steps = ['在 WorkBuddy 模型选择器进入自定义模型配置，点击添加，供应商选择“自定义 / Custom”。', '分别填写下面的完整 URL、模型 ID 和 API Key。标准聊天路径保持“自定义协议”关闭；能力开关按供应商实际支持填写。', '保存后，在对话的自定义模型分组中选中该模型，新建对话验证。'];
+      if (responses) {
+        guide.protocolLabel = 'OpenAI Responses';
+        guide.notices.push('“自定义协议”开关只控制 URL 校验和补全。若无法明确选择 Responses，请切回上方默认的 WorkBuddy 桌面版指南，使用 Chat Completions。');
+      } else if (input.mode === 'gateway') {
+        guide.notices.push('如果当前 WorkBuddy 版本明确提供 OpenAI Responses 选项，可在上方切换到 Responses 指南。');
+      }
+      guide.steps = [
+        '在 WorkBuddy 模型选择器进入自定义模型配置，点击添加，供应商选择“自定义 / Custom”。',
+        responses
+          ? '仅在当前版本明确支持 OpenAI Responses 时选择该协议。填写下方完整 URL、模型 ID 和 API Key，确认地址以 /v1/responses 结尾。'
+          : '分别填写下面的完整 URL、模型 ID 和 API Key。标准聊天路径保持“自定义协议”关闭；能力开关按供应商实际支持填写。',
+        '保存后，在对话的自定义模型分组中选中该模型，新建对话验证。',
+      ];
       guide.notices.push('WorkBuddy 各版本的配置目录存在差异，本指南使用客户端可视化入口。CodeBuddy CLI / IDE 请在上方切换对应指南。');
       guide.docs = [{ label: 'WorkBuddy 官方模型配置', url: 'https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Model' }];
     } else {

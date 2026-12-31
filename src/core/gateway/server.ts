@@ -761,7 +761,7 @@ export class GatewayServer {
           // A policy refusal belongs to this request. Do not replay it on another account
           // or count it against the availability of the provider or API key.
           if (upstream.status === 400 && isContentRefusal(text)) {
-            lastErr = { status: 400, type: 'content_filter', message: '上游明确拒绝了本次内容，已停止重试。请检查输入内容或附件。' };
+            lastErr = { status: 400, type: 'content_filter', message: REFUSAL_MESSAGE };
             break;
           }
           if (upstream.status === 413) {
@@ -798,9 +798,9 @@ export class GatewayServer {
 
         const remember = () => resolved.rememberMember?.(cand);
         if (ir.stream) {
-          const complete = await this.pipeStream(upstream.stream, upstream.headers, proto, ir, cand, requestId, res, startedAt, attempt, agent, masker, native, [], remember);
-          if (complete) this.router.markKeySuccess(cand.provider.id, cand.key.id, cand.key.key);
-          else this.router.markProviderFailure(cand.provider.id);
+          const result = await this.pipeStream(upstream.stream, upstream.headers, proto, ir, cand, requestId, res, startedAt, attempt, agent, masker, native, [], remember);
+          if (result === 'ok') this.router.markKeySuccess(cand.provider.id, cand.key.id, cand.key.key);
+          else if (result === 'error') this.router.markProviderFailure(cand.provider.id);
         } else {
           const complete = await this.pipeJson(upstream.stream, proto, ir, cand, requestId, res, startedAt, attempt, agent, masker, native, remember);
           if (complete) this.router.markKeySuccess(cand.provider.id, cand.key.id, cand.key.key);
@@ -829,6 +829,7 @@ export class GatewayServer {
     const payload = {
       error: {
         type: lastErr?.type ?? 'upstream_error',
+        ...(proto === 'openai-responses' && lastErr?.type === 'content_filter' ? { code: 'invalid_prompt' } : {}),
         message: lastErr?.type ? lastErr.message :
           `所有候选供应商都失败了（尝试 ${attempt} 次）。最后一次：${lastErr?.message ?? '未知'}\n` +
           `路由：${resolved.reason}。建议到「用量 → 请求」查看详细日志，或在供应商详情点「测试」。`,
@@ -979,7 +980,7 @@ export class GatewayServer {
     native = false,
     extraSecrets: string[] = [],
     onComplete?: () => void,
-  ): Promise<boolean> {
+  ): Promise<'ok' | 'refused' | 'error'> {
     if (!String(headers['content-type'] ?? '').toLowerCase().includes('text/event-stream')) {
       throw new Error('上游没有返回 SSE 流，请检查供应商协议和流式支持');
     }
@@ -994,6 +995,7 @@ export class GatewayServer {
     let outputCharacters = 0;
     updateRequest(this.deps.store, requestId, { phase: 'streaming' });
     let streamError: string | undefined;
+    let refused = false;
     let terminal = false;
     let completeTurn = false;
     const utf8 = new StringDecoder('utf8');
@@ -1029,6 +1031,17 @@ export class GatewayServer {
       }
     };
 
+    // After SSE headers are sent, signal a rejected input in the terminal event.
+    // Keep genuine service failures separate and leave native frames untouched.
+    const streamFailure = (data: string, message: string): StreamEvent => {
+      terminal = true;
+      completeTurn = false;
+      refused = isContentRefusal(data);
+      streamError = refused ? REFUSAL_MESSAGE : this.redactError(String(message || '上游返回流式错误'), extraSecrets);
+      flushChannels();
+      return { type: 'error', message: streamError, ...(refused ? { code: 'invalid_prompt' } : {}) };
+    };
+
     const processChunk = (chunk: string) => {
       if (native && !nativeGemini) write(chunk);
       for (const evt of parser.push(chunk)) {
@@ -1036,11 +1049,8 @@ export class GatewayServer {
         // when the body is plain text or has no JSON type discriminator.
         if (evt.event === 'error') {
           if (!streamError) {
-            terminal = true;
-            completeTurn = false;
-            streamError = this.redactError(extractError(evt.data) || '上游返回流式错误', extraSecrets);
-            flushChannels();
-            if (!native || nativeGemini) write(encoder.push({ type: 'error', message: streamError }));
+            const failure = streamFailure(evt.data, extractError(evt.data));
+            if (!native || nativeGemini) write(encoder.push(failure));
           }
           continue;
         }
@@ -1071,12 +1081,7 @@ export class GatewayServer {
             completeTurn = e.stopReason !== 'max_tokens' && e.stopReason !== 'error' && e.stopReason !== 'content_filter';
             flushChannels();
           }
-          if (e.type === 'error') {
-            terminal = true;
-            streamError = this.redactError(String(e.message || '上游返回流式错误'), extraSecrets);
-            flushChannels();
-            e = { ...e, message: streamError };
-          }
+          if (e.type === 'error') e = streamFailure(evt.data, e.message);
           if (native) continue;
           if (e.type === 'block_stop') flushChannels(e.index);
           if (e.type === 'text_delta' || e.type === 'thinking_delta' || e.type === 'tool_delta') {
@@ -1140,7 +1145,7 @@ export class GatewayServer {
       protocol: proto,
       stream: true,
       estimated: !reportedInput,
-      status: streamError ? 502 : 200,
+      status: refused ? 400 : streamError ? 502 : 200,
       error: streamError,
       inputTokens,
       outputTokens: usage.outputTokens,
@@ -1161,7 +1166,7 @@ export class GatewayServer {
       attempts: attempt,
       requestId,
     });
-    return !streamError;
+    return refused ? 'refused' : streamError ? 'error' : 'ok';
   }
 
   private record(rec: UsageRecord): void {
@@ -1188,12 +1193,14 @@ export class GatewayServer {
   }
 }
 
+const REFUSAL_MESSAGE = '上游明确拒绝了本次内容，已停止重试。请检查输入内容或附件。';
+
 /** Only explicit policy refusals qualify. A 400 mentioning an unsupported field
  * such as "content_filter" must still allow normal protocol failover. */
 function isContentRefusal(text: string): boolean {
   let body: any;
   try { body = JSON.parse(text); } catch { return false; }
-  const error = body?.error ?? body;
+  const error = body?.response?.error ?? body?.error ?? body;
   if (!error || typeof error !== 'object') return false;
   const markers = ['content_filter', 'content_policy_violation', 'responsibleaipolicyviolation'];
   return [error.code, error.type, error.innererror?.code].some(value =>

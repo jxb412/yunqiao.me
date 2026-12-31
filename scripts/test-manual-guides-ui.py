@@ -69,6 +69,24 @@ window.render=()=>flushSync(()=>root.render(window.visible?<ManualClientGuide {.
         assert json.loads(page.evaluate('window.copies.at(-1)'))['models'][0]['apiKey'] == 'FIXTURE-PRIVATE-TOKEN'
         checks.append('CodeBuddy has its own path and endpoint; safe example copying does not fetch credentials')
 
+        old_calls = page.evaluate('window.calls.length')
+        page.get_by_label('手动指南版本').select_option('workbuddy-responses')
+        expect(page.locator('.manual-guide-protocol')).to_have_text('OpenAI Responses')
+        expect(page.locator('.manual-guide-steps')).to_contain_text('明确支持 OpenAI Responses')
+        expect(page.locator('.manual-guide-fields')).to_contain_text('/v1/responses')
+        expect(page.locator('.manual-guide-document')).to_have_count(0)
+        assert page.evaluate('window.calls.length') == old_calls
+        page.get_by_role('button', name='复制完整连接参数', exact=True).click()
+        expect(page.get_by_role('status')).to_contain_text('复制不代表已配置或已验证')
+        assert page.evaluate('window.copies.at(-1)') == '协议: OpenAI Responses\n完整接口 URL: http://127.0.0.1:3425/v1/responses\n模型 ID: fixture-provider/qwen\nAPI Key / 访问令牌: FIXTURE-PRIVATE-TOKEN'
+        page.evaluate("window.props.selection.mode='direct';window.render()")
+        expect(page.locator('.manual-guide-protocol')).to_have_text('OpenAI Chat Completions')
+        expect(page.locator('option[value="workbuddy-responses"]')).to_have_count(0)
+        page.evaluate("window.props.selection.mode='gateway';window.render()")
+        page.get_by_label('手动指南版本').select_option('codebuddy-cli')
+        expect(page.locator('.manual-guide-fields')).to_contain_text('/v1/chat/completions')
+        checks.append('Only gateway users can explicitly select WorkBuddy Responses and copy matching URL and protocol')
+
         page.evaluate('window.hold=true;window.copies=[]')
         page.get_by_role('button', name='复制可用配置（含令牌）').click()
         expect(page.get_by_role('button', name='复制真实令牌')).to_be_disabled()

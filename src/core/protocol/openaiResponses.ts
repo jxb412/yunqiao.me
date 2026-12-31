@@ -630,7 +630,8 @@ export class ResponsesStreamEncoder {
         this.incomplete ??= incompleteReason(e.stopReason);
         return '';
       case 'error':
-        return this.finish({ code: e.code || 'upstream_error', message: e.message });
+        return this.finish({ code: e.code || 'upstream_error', message: e.message,
+          ...(e.code === 'invalid_prompt' ? { type: 'content_filter' } : {}) });
       default:
         return '';
     }
@@ -640,7 +641,7 @@ export class ResponsesStreamEncoder {
     return this.finish();
   }
 
-  private finish(failure?: { code: string; message: string }): string {
+  private finish(failure?: { code: string; type?: string; message: string }): string {
     if (this.completed) return '';
     this.completed = true;
     // A finish_reason cannot certify malformed JSON. Preserve no-argument

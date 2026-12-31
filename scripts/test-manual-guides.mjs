@@ -19,6 +19,25 @@ check('WorkBuddy uses a verified visual custom-provider flow and complete Chat U
   assert(manualGuideParameters(g).includes(placeholder));
   for (const url of ['http://localhost:3425/v1/', 'http://localhost:3425/v1/chat/completions', 'http://localhost:3425/v1/chat/completions/']) assert.equal(manualChatEndpoint(url), 'http://localhost:3425/v1/chat/completions');
 });
+check('WorkBuddy Responses requires explicit selection on a gateway and keeps the routed model intact', () => {
+  const mode = 'gateway', variant = 'workbuddy-responses';
+  assert.deepEqual(manualGuideVariants('workbuddy', mode).map(v => v.value), ['workbuddy', variant, 'codebuddy-cli', 'codebuddy-ide']);
+  assert.equal(make('workbuddy', { mode }).protocolLabel, 'OpenAI Chat Completions');
+  assert.throws(() => make('workbuddy', { mode: 'direct', variant }), /版本不匹配/);
+  assert.throws(() => make('cline', { mode, variant }), /版本不匹配/);
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    for (const suffix of ['', '/v1/', '/v1/chat/completions', '/v1/responses/']) {
+      const parameters = { baseUrl: 'http://localhost:3425/proxy' + suffix, model: 'fixture-provider/team/model' };
+      const g = make('workbuddy', { mode, variant, parameters, platform });
+      assert.equal(g.protocolLabel, 'OpenAI Responses');
+      assert.deepEqual(g.fields.map(f => f.value), ['http://localhost:3425/proxy/v1/responses', parameters.model, placeholder]);
+      assert.equal(g.path, undefined); assert.equal(g.document, undefined); assert.equal(g.command, undefined);
+      assert(g.steps.some(s => s.includes('明确支持 OpenAI Responses')));
+      assert(g.notices.some(n => n.includes('开关只控制 URL') && n.includes('Chat Completions')));
+      assert(manualGuideParameters(g).startsWith('协议: OpenAI Responses\n'));
+    }
+  }
+});
 check('ZCode desktop exposes its native Chat Completions fields and retains the routed model ID', () => {
   const g = make('zcode-desktop');
   assert.deepEqual(g.fields.map(field => field.value), [base.parameters.baseUrl, base.parameters.model, placeholder]);
