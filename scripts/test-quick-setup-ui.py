@@ -224,6 +224,32 @@ def main():
             assert calls('provider.model.add') == [{'providerId': 'alpha', 'modelId': 'custom-model'}]
             passed('Discovery arriving after manual input keeps the typed model and never attaches an unrelated discovery token')
 
+            open_setup()
+            choose('alpha')
+            model.select_option('alpha-1-second')
+            dialog.get_by_role('button', name='手动输入其他模型 ID', exact=True).click()
+            manual.fill('not-applying')
+            dialog.get_by_role('button', name='返回模型列表', exact=True).click()
+            expect(model).to_have_value('alpha-1-second')
+            save.click()
+            assert saved()['model'] == 'alpha-1-second'
+            assert calls('provider.model.add') == [{'providerId': 'alpha', 'modelId': 'alpha-1-second', 'discoveryToken': 'discovery-alpha-1'}]
+            passed('Returning from a manual draft restores the selected catalog model, not the first option')
+
+            open_setup()
+            choose('alpha')
+            model.select_option('alpha-1-second')
+            dialog.get_by_role('button', name='获取模型列表', exact=True).click()
+            expect(model.locator('option[value="alpha-2-first"]')).to_have_count(1)
+            expect(model).to_have_value('')
+            expect(save).to_be_disabled()
+            expect(dialog).to_contain_text('所选模型已不在列表中')
+            model.select_option('alpha-2-second')
+            save.click()
+            assert saved()['model'] == 'alpha-2-second'
+            assert calls('provider.model.add') == [{'providerId': 'alpha', 'modelId': 'alpha-2-second', 'discoveryToken': 'discovery-alpha-2'}]
+            passed('Refreshing a removed selection requires choosing a replacement and uses the latest discovery token')
+
             open_setup(fail='alpha')
             choose('alpha')
             expect(model).to_have_value('alpha-local')
@@ -298,6 +324,37 @@ def main():
             assert all(p['providerId'] != 'official' for p in calls('provider.models'))
             passed('An available official identity keeps coexistence when selecting a third-party provider')
 
+            open_setup(official=True, holdPreview=True)
+            choose('alpha')
+            save.click()
+            wait_pending('preview')
+            page.evaluate("""() => {
+              window.state.codexCoexist={identity:{available:false},warnings:[],models:[]};
+              window.renderAgents();
+            }""")
+            coexist = dialog.get_by_label('保留官方账号并与第三方模型共存', exact=True)
+            expect(dialog).to_contain_text('官方登录或模型列表已不可用')
+            release('preview')
+            assert not calls('agent.connect')
+            expect(save).to_be_disabled()
+            expect(coexist).to_be_checked()
+            # Once the user leaves coexistence there is no official login to offer.
+            coexist.click()
+            expect(coexist).to_have_count(0)
+            page.evaluate('window.options.holdPreview=false')
+            save.click()
+            assert saved()['authMode'] == 'api'
+            passed('An expired official login cancels a pending coexistence save and lets the user explicitly choose API mode')
+
+            open_setup(official=True)
+            expect(model).to_have_value('gpt-official')
+            expect(dialog.get_by_role('button', name='获取模型列表', exact=True)).to_have_count(0)
+            save.click()
+            applied = saved()
+            assert applied['providerId'] == 'official' and applied['authMode'] == 'coexist'
+            assert not calls('provider.models') and not calls('provider.model.add')
+            passed('Selecting the official route never fetches or persists a third-party model')
+
             open_setup(multipleClaude=True)
             save.click()
             location = dialog.get_by_label('Claude 配置位置', exact=True)
@@ -312,9 +369,10 @@ def main():
             for opts in [{'stopped': True}, {'stopped': True, 'offline': True}, {'stopped': True, 'lan': True},
                          {'stopped': True, 'host': '0.0.0.0'}]:
                 open_setup(**opts)
+                safe = not opts.get('lan') and not opts.get('host')
+                expect(dialog).to_contain_text('保存时将尝试启动本机网关' if safe else '请在运行概览手动启动网关')
                 save.click()
                 assert saved()['mode'] == 'gateway'
-                safe = not opts.get('lan') and not opts.get('host')
                 assert calls('gateway.start') == ([{'localOnlyIfStopped': True}] if safe else [])
             passed('Quick setup only starts a stopped loopback gateway, and a failed start leaves ordinary API configuration usable')
 

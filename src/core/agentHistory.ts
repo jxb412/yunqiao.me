@@ -9,7 +9,7 @@ import { detectReset } from './agents/adapters.js';
 import { getManagedHistoryTarget } from './agents/historyProviders.js';
 import { isGatewayCatalogPath } from './agents/catalogStorage.js';
 import { createHistoryRepairService } from './historyRepair.js';
-import { historyContext, historyLocation, normalizeHistoryContext, assertClientsStopped, type HistoryContext } from './historyRepairIO.js';
+import { historyContext, historyLocation, normalizeHistoryContext, assertClientsStopped, ClientRunningError, type HistoryContext } from './historyRepairIO.js';
 import { recoverClientHistorySwitches, runClientHistorySwitch, type ClientHistorySwitchSnapshot, type ClientHistoryBackup } from './clientHistorySwitch.js';
 import { CODEX_STATE_IDS } from './codex.js';
 
@@ -141,8 +141,12 @@ async function optionalHistory(deps: Deps, prepared: PreparedClientHistory, reva
   if (historyTargetRequired && (!historyTargetProvider || getManagedHistoryTarget(configurationText) !== historyTargetProvider))
     return { ...base, status: 'deferred' as const, code: 'CLIENT_HISTORY_TARGET_UNAVAILABLE', message: '配置已保存；历史兼容连接暂未就绪，已有历史保持不变。' };
   let ctx: HistoryContext;
+  const busy = { ...base, status: 'deferred' as const, code: 'CLIENT_HISTORY_BUSY', message: '配置已保存，客户端正在运行。历史保持不变，退出后可再处理。' };
   try { ctx = clientHistoryContext(deps); await assertClientsStopped(ctx); }
-  catch (error) { const running = /检测到：/.test(String((error as Error).message)); return { ...base, status: 'deferred' as const, code: running ? 'CLIENT_HISTORY_BUSY' : 'CLIENT_HISTORY_DEFERRED', message: running ? '配置已保存；客户端正在运行，历史保持不变，退出后可再处理。' : '配置已保存；历史暂不可读取，已保留原状，可稍后重试。' }; }
+  catch (error) {
+    if (error instanceof ClientRunningError) return busy;
+    return { ...base, status: 'deferred' as const, code: 'CLIENT_HISTORY_DEFERRED', message: '配置已保存，历史暂不可读取。已保留原状，可稍后重试。' };
+  }
   try {
     // Never replay a previous history-first transaction over a newer saved
     // configuration. Its original backup remains available for manual review.
@@ -159,6 +163,7 @@ async function optionalHistory(deps: Deps, prepared: PreparedClientHistory, reva
     const service = createHistoryRepairService(ctx, { ...trusted(configurationText), revalidateConnection }), plan = await service.preview(input);
     if (!plan.ok || !('summary' in plan)) return { ...base, status: 'failed' as const, message: '配置已保存；历史检查暂未完成，可稍后重新处理历史。' };
     const result = await service.apply({ ...input, revision: plan.revision });
+    if (!result.ok && 'clientRunning' in result && result.clientRunning) return busy;
     if (!result.ok) return { ...base, status: 'failed' as const, backupId: result.backupId, backupPath: result.backup, message: '配置已保存；历史备份或修复暂未完成，可稍后在历史记录中重试。' };
     return { ...base, status: 'completed' as const, backedUp: result.backedUp, indexBackedUp: result.indexBackedUp, repaired: result.updated, unchanged: plan.summary.unchanged, preserved: result.preserved, skipped: result.skipped,
       skippedReasons: [...new Set([...plan.items.filter(item => item.status === 'skipped').map(item => item.reason || '已备份并跳过'), ...plan.backupOnlyDatabases.map(entry => entry.reason)])].slice(0, 5), backupId: result.backupId, backupPath: result.backup, message: result.message };

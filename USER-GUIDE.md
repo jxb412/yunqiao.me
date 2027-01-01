@@ -103,8 +103,11 @@ Claude Code 可在选择模型时展开 **分别设置 Opus、Sonnet 和 Haiku �
 | **JetBrains AI Assistant** | 在 IDE 的 AI Assistant → Providers & API keys 添加 OpenAI 兼容端点 | 测试连接后在 AI Chat 中选择模型，其他功能单独分配 |
 | **Qoder 独立桌面 Agent** | 添加 OpenAI Compatible 供应商，选择 Chat Completions API | 随模型填写完整 ID 并验证；Qoder IDE 和 Qoder CLI 使用各自的配置入口 |
 | **Cherry Studio** | 添加 OpenAI 兼容模型服务，填写基础地址、令牌及模型 ID | 在新对话选择该服务下的模型 |
-| **Cline** | 在 VS Code 扩展选择 OpenAI Compatible；CLI 按向导在交互提示中填写参数 | API Key 填在客户端的密钥输入框中 |
-| **OpenCode** | 先用 `opencode --version` 查看版本，选择 V1 或 V2 格式，合并到 `~/.config/opencode/opencode.json` 或已有 JSONC | V1 使用 `provider/npm/options`，V2 使用 `providers/package/settings`；启动后用 `/models` 选择云桥模型 |
+| **Cline** | 在 VS Code 扩展选择 OpenAI Compatible。CLI 运行 `cline auth`，按交互提示填写参数 | API Key 填在客户端的密钥输入框中 |
+| **OpenCode** | 桌面版按现有配置选择 V1 或 V2，无需安装 CLI。使用 CLI 时先运行 `opencode --version`。合并到 `~/.config/opencode/opencode.json` 或已有 JSONC | V1 使用 `provider/npm/options`，V2 使用 `providers/package/settings`。两端默认共用用户配置。重启后在桌面模型选择器或 CLI 的 `/models` 中选择云桥模型 |
+| **ZCode 桌面版** | 在设置 → 模型设置 → 添加供应商中创建自定义供应商。选择 Chat Completions，填写基础地址和令牌 | 在「添加模型」中填写完整模型 ID，再到对话中选用 |
+| **ZCode CLI** | 仅在当前版本支持自定义 API 时，按原客户端说明填写网关基础地址、完整模型 ID 和令牌 | 配置文件格式尚未验证，云桥只生成参数 |
+| **DeepSeek API / 兼容客户端** | 在支持自定义 API 的应用中选择 OpenAI Chat Completions，填写网关参数 | 仅当应用要求完整请求地址时才追加 `/chat/completions`。DeepSeek 官方网页和 App 的模型不会更改 |
 | **Qwen Code** | 将示例模型、认证方式和令牌合并到 `~/.qwen/settings.json`，重新启动 `qwen` | 选择 OpenAI 认证与 Chat Completions；终端或项目 `.env` 中的同名令牌可能覆盖文件配置 |
 
 表中 `~` 表示用户目录。Windows 向导会显示 `%USERPROFILE%` 路径，并为 Kimi 提供 PowerShell 命令；Mac 显示终端命令。先备份已有文件，再合并示例，避免覆盖其他模型、账号和设置。
@@ -113,7 +116,7 @@ Kimi 必须知道模型实际上下文容量。供应商没有提供该数值时
 
 模型 ID 中的供应商前缀用于路由，请完整保留。OpenCode 内部显示为 `yunqiao/current`，其配置仍保留完整的实际模型 ID。所有这些手动指南都使用本地网关，运行时需保持云桥开启。
 
-**GitHub Copilot CLI 自动接入。** 单独选择「GitHub Copilot CLI」，预览模型供应商配置和默认模型两处变更后应用。云桥会备份用户的 `providers.json` 和 `settings.json`。已设置 `COPILOT_HOME` 或 `COPILOT_PROVIDERS_CONFIG` 时，以预览显示的位置为准。打开新终端运行 `copilot`，在模型选择器中核对模型。需要回退时，在该客户端卡片点击「恢复」。
+**GitHub Copilot CLI 自动接入。** 选择「GitHub Copilot CLI」、供应商和模型，点击「保存并应用」。可在「高级配置」中预览供应商和默认模型两处变更。云桥会备份用户的 `providers.json` 和 `settings.json`。已设置 `COPILOT_HOME` 或 `COPILOT_PROVIDERS_CONFIG` 时，以预览显示的位置为准。打开新终端运行 `copilot`，在模型选择器中核对模型。需要回退时，在该客户端卡片点击「恢复」。
 
 ### 在高级配置中测试和预览
 
@@ -262,7 +265,7 @@ Codex 的高级权限同时关闭沙箱隔离；Claude Code 使用其绕过权�
 
 这些标记帮助配置和选择模型，不能提高服务商实际支持的能力。价格按每百万 Token 的美元数值填写；不知道的价格可以保持未知。
 
-应用到 ChatGPT / Codex 编程配置时，默认自动压缩阈值按已知上下文窗口的 **90%** 同步。例如上下文为 200,000 Token，预览阈值为 180,000。修改模型上下文后，请重新预览、应用客户端配置并重启；实际压缩时机由客户端决定。
+应用到 ChatGPT / Codex 编程配置时，默认自动压缩阈值按已知上下文窗口的 **90%** 同步。例如上下文为 200,000 Token，预览阈值为 180,000。修改模型上下文后，请重新保存并应用客户端配置，再重启对应客户端；实际压缩时机由客户端决定。
 
 API 网关可在本机模型资料完整、已有会话的上下文设置兼容时，为模型菜单分别配置上下文和压缩阈值。资料不足、客户端正在运行或旧会话不兼容时，会自动使用当前所选模型的兼容设置，仍可保存配置。图片能力和原生编程指令不会用不完整的目录覆盖；已有自定义模型目录保留原文件，恢复配置时切回原路径。
 

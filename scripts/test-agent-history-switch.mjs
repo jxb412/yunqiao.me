@@ -305,6 +305,33 @@ try {
     assertFiles(untouched);
     await reject(retryHistory(f, f.retryToken));
   });
+  await check('A client reopening between the history scan and apply defers the retry without consuming it', async () => {
+    const f = await busyConnection('retry-reopen'), before = snapshot(f);
+    let checks = 0;
+    f.deps.historyContext.blockingProcesses = async () => (++checks === 2 ? ['reopening-client'] : []);
+    const paused = await retryHistory(f, f.retryToken);
+    assert.equal(checks, 2); assert(paused.ok, paused.message);
+    assert.equal(paused.history.code, 'CLIENT_HISTORY_BUSY');
+    assert.equal(paused.history.retryToken, f.retryToken);
+    assertSnapshot(f, before); assert(!fs.existsSync(path.join(f.home, '.aurora-history-repair')));
+    const finished = await retryHistory(f, f.retryToken);
+    assert.equal(finished.history.status, 'completed'); assert.equal(finished.history.repaired, 1); aligned(f);
+  });
+  await check('Only confirmed client activity before a backup can keep the retry alive', async () => {
+    for (const phase of ['detection-error', 'during-backup']) {
+      const f = await busyConnection('retry-stop-' + phase), before = snapshot(f);
+      let checks = 0;
+      f.deps.historyContext.blockingProcesses = async () => {
+        if (phase === 'detection-error') throw new Error('检测到：fixture-private-gateway-token');
+        return ++checks === 3 ? ['reopening-client'] : [];
+      };
+      const result = await retryHistory(f, f.retryToken);
+      assert(result.ok, result.message); noSecrets(result);
+      assert.equal(result.history.status, phase === 'detection-error' ? 'deferred' : 'failed');
+      assert.notEqual(result.history.code, 'CLIENT_HISTORY_BUSY'); assert(!result.history.retryToken);
+      assert.equal((await retryHistory(f, f.retryToken)).ok, false); assertSnapshot(f, before);
+    }
+  });
   await check('History retries expire and stop after an external config, provider, connection or SQLite location change', async () => {
     const changes = {
       config: f => write(f.config, read(f.config) + '\n# external edit\n'),

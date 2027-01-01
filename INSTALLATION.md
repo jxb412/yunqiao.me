@@ -2,25 +2,25 @@
 
 云桥 AI 是独立的桌面工具。请先安装你要使用的 Claude、ChatGPT、Codex 或其他客户端，再用云桥连接自己的模型服务。
 
-本说明更新于 **2027 年 1 月 1 日**，对应 **0.6.40**。Windows 与 macOS 安装包可从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.40)直接下载。
+本说明更新于 **2027 年 1 月 2 日**，对应 **0.6.41**。Windows 与 macOS 安装包可从 [Releases 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.41)直接下载。
 
-[打开 0.6.40 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.40) · [Mac 提示“已损坏”](#macos-first-open) · [Git 源码安装（Windows / macOS）](#install-from-git) · [使用指南](USER-GUIDE.md) · [返回介绍](README.md)
+[打开 0.6.41 下载页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.41) · [Mac 提示“已损坏”](#macos-first-open) · [Git 源码安装（Windows / macOS）](#install-from-git) · [使用指南](USER-GUIDE.md) · [返回介绍](README.md)
 
 ## 获取安装文件
 
-打开 [0.6.40 发布页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.40)，展开 **Assets**，选择与你的系统一致的文件；也可直接点击下表下载。这里提供可使用的安装文件，通常无需登录 GitHub。不要将 GitHub 自动生成的 **Source code** 压缩包当作客户端安装包。
+打开 [0.6.41 发布页](https://github.com/jxb412/yunqiao.me/releases/tag/v0.6.41)，展开 **Assets**，选择与你的系统一致的文件；也可直接点击下表下载。这里提供可使用的安装文件，通常无需登录 GitHub。不要将 GitHub 自动生成的 **Source code** 压缩包当作客户端安装包。
 
-| 系统与用途 | 0.6.40 安装文件 |
+| 系统与用途 | 0.6.41 安装文件 |
 | --- | --- |
-| Windows x64 安装版 | [YunQiaoAI-0.6.40-win-x64-setup.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.40/YunQiaoAI-0.6.40-win-x64-setup.exe) |
-| Windows x64 免安装版 | [YunQiaoAI-0.6.40-win-x64-portable.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.40/YunQiaoAI-0.6.40-win-x64-portable.exe) |
-| Windows x64 完整解压版 | [YunQiaoAI-0.6.40-win-x64.zip](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.40/YunQiaoAI-0.6.40-win-x64.zip) |
-| macOS Apple M 系列 | [YunQiaoAI-0.6.40-mac-arm64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.40/YunQiaoAI-0.6.40-mac-arm64.dmg) |
-| macOS Intel | [YunQiaoAI-0.6.40-mac-x64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.40/YunQiaoAI-0.6.40-mac-x64.dmg) |
+| Windows x64 安装版 | [YunQiaoAI-0.6.41-win-x64-setup.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.41/YunQiaoAI-0.6.41-win-x64-setup.exe) |
+| Windows x64 免安装版 | [YunQiaoAI-0.6.41-win-x64-portable.exe](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.41/YunQiaoAI-0.6.41-win-x64-portable.exe) |
+| Windows x64 完整解压版 | [YunQiaoAI-0.6.41-win-x64.zip](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.41/YunQiaoAI-0.6.41-win-x64.zip) |
+| macOS Apple M 系列 | [YunQiaoAI-0.6.41-mac-arm64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.41/YunQiaoAI-0.6.41-mac-arm64.dmg) |
+| macOS Intel | [YunQiaoAI-0.6.41-mac-x64.dmg](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.41/YunQiaoAI-0.6.41-mac-x64.dmg) |
 
-更新内容见 [0.6.40 版本说明](docs/RELEASE-0.6.40.md)。
+更新内容见 [0.6.41 版本说明](docs/RELEASE-0.6.41.md)。
 
-macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.40/YunQiaoAI-0.6.40-mac-arm64.zip) 和 [Intel ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.40/YunQiaoAI-0.6.40-mac-x64.zip)，可完整解压后将 `YunQiaoAI.app` 放入“应用程序”；一般优先使用 DMG。[SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.40/SHA256SUMS.txt) 可用于核对下载文件是否完整。
+macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.41/YunQiaoAI-0.6.41-mac-arm64.zip) 和 [Intel ZIP](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.41/YunQiaoAI-0.6.41-mac-x64.zip)，可完整解压后将 `YunQiaoAI.app` 放入“应用程序”；一般优先使用 DMG。[SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.41/SHA256SUMS.txt) 可用于核对下载文件是否完整。
 
 需要体验开发构建时，打开 [GitHub Actions 的 build 页面](https://github.com/jxb412/yunqiao.me/actions/workflows/build.yml)，选择对应平台已成功完成的构建，在 **Artifacts** 中下载；通常需要登录 GitHub，下载后先解压外层压缩包。开发构建可能包含尚未正式发布的改动。
 
@@ -89,7 +89,7 @@ macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/rele
 点 **取消**。当前发布包未使用 Apple Developer ID 发布签名。这条提示也可能由文件损坏引起，请先检查下载的原始文件。
 
 1. 打开 Mac 的“终端”，输入 `/usr/bin/shasum -a 256`，按一次空格。把下载的 **DMG 或 ZIP 文件**拖进终端，再按回车。
-2. 在同一版本的校验清单中找到**完全相同的文件名**，对照行首的 64 位校验值。若不一致，重新从项目发布页下载。若 macOS 明确提示“将损坏你的电脑”或“包含恶意软件”，请停止安装。[本版 SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.40/SHA256SUMS.txt)
+2. 在同一版本的校验清单中找到**完全相同的文件名**，对照行首的 64 位校验值。若不一致，重新从项目发布页下载。若 macOS 明确提示“将损坏你的电脑”或“包含恶意软件”，请停止安装。[本版 SHA256SUMS.txt](https://github.com/jxb412/yunqiao.me/releases/download/v0.6.41/SHA256SUMS.txt)
 3. 校验一致后，从这份 DMG 或完整解压后的 ZIP 把 `YunQiaoAI.app` 拖入 **应用程序**。使用 DMG 时请先推出安装盘，再从“应用程序”打开云桥。
 4. 若仍显示同一条“已损坏”提示，可在终端运行以下两行。第一行只移除这个应用内的下载隔离标记，第二行启动云桥。
 
@@ -117,7 +117,7 @@ macOS 同时提供 [Apple Silicon ZIP](https://github.com/jxb412/yunqiao.me/rele
 打开 PowerShell，进入准备存放项目的目录，依次执行：
 
 ```powershell
-git clone --branch v0.6.40 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
+git clone --branch v0.6.41 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
 cd yunqiao.me
 npx.cmd --yes pnpm@9 install --frozen-lockfile --prod=false
 npm.cmd start
@@ -130,7 +130,7 @@ npm.cmd start
 打开“终端”，进入准备存放项目的目录，依次执行：
 
 ```bash
-git clone --branch v0.6.40 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
+git clone --branch v0.6.41 --depth 1 https://github.com/jxb412/yunqiao.me.git yunqiao.me
 cd yunqiao.me
 npx --yes pnpm@9 install --frozen-lockfile --prod=false
 npm start
@@ -147,18 +147,17 @@ npm start
 ## 首次连接模型
 
 1. 打开 **客户端接入**，找到要配置的客户端，点击 **开始配置**。
-2. 在向导中添加供应商，填写服务商提供的 API 地址和 API Key，再选择模型。
-3. 选择 **本地网关** 或符合条件的 **直连供应商**。
-4. 测试后点击 **预览配置**，核对实际路径和计划修改，点击 **保存配置**。ChatGPT / Codex 正在运行也可先保存配置，历史是否处理会单独说明；其他自动配置客户端按预览应用，手动接入按专属指南完成设置。
-5. 保存工作后点击 **重新启动客户端** 并确认，云桥会强制结束该桌面客户端（包括托盘和后台运行），确认退出后再打开。命令行工具使用 **新终端打开**，原终端和会话保留。使用网关时请保持云桥运行。
+2. 选择已有供应商，或点击 **添加供应商**，填好基础地址、协议和密钥后点击 **保存并获取模型**。列表加载失败时，可以选已有模型或手动填写准确的模型 ID。
+3. 选好模型，点击 **保存并应用**。云桥先备份，再写入连接配置。无法合并的文件默认会重建，原文件中的个人设置仅保留在备份中。需先核对内容时，请取消勾选自动重建，或进入 **高级配置** 查看文件差异、测试连接或改用直连。
+4. 保存工作后点击 **重新启动客户端** 并确认，云桥会强制结束该桌面客户端（包括托盘和后台运行），确认退出后再打开。命令行工具使用 **新终端打开**，原终端和会话保留。使用网关时请保持云桥运行。
 
 Codex 的默认上下文窗口为 272000 个 token，默认自动压缩阈值为 244800 个 token（窗口的 90%）。模型资料不足或旧会话无法安全匹配模型目录时，云桥继续使用所选模型的窗口和阈值完成配置；无需先清理历史。原自定义模型目录保留，可通过恢复原配置重新使用。
 
-ChatGPT / Codex 会先保存配置，再单独尝试历史备份与修复。客户端运行中或历史遇到问题时，历史保持原样并说明原因；已保存的配置可在重启后使用。配置文件自身无法备份或写入时仍会提示失败，不会把历史待处理显示为已迁移。旧会话提示供应商不存在时，请升级后重新选择有效供应商和模型、保存配置，再重启客户端。自动历史修复完成后，桌面旧对话通过兼容连接使用所选供应商和模型，即使会话记录仍保留旧模型名。网关或共存模式使用期间需保持云桥运行；直连会话保留旧模型名，能否继续由上游支持情况决定。接口无权限、模型不可用或缺失聊天正文仍需分别处理。完整步骤见[历史迁移指南](docs/HISTORY-PROVIDER-MIGRATION.md)。
+ChatGPT / Codex 会先保存配置，再单独尝试历史备份与修复。若结果页提示客户端正在运行，请先保存工作并退出使用同一配置的 Codex CLI 和桌面程序，保持结果页打开。云桥会在两分钟内自动重试历史修复，完成后再打开客户端。未能处理的历史可在 **历史会话** 中检查。配置文件自身无法备份或写入时仍会提示失败，不会把历史待处理显示为已迁移。旧会话提示供应商不存在时，请升级后重新选择有效供应商和模型、保存配置，再重启客户端。自动历史修复完成后，桌面旧对话通过兼容连接使用所选供应商和模型，即使会话记录仍保留旧模型名。网关或共存模式使用期间需保持云桥运行；直连会话保留旧模型名，能否继续由上游支持情况决定。接口无权限、模型不可用或缺失聊天正文仍需分别处理。完整步骤见[历史迁移指南](docs/HISTORY-PROVIDER-MIGRATION.md)。
 
 要在 Codex CLI 继续旧对话，进入 **历史会话**，选择记录并点击 **复制恢复命令**；Windows 使用 PowerShell，macOS 使用终端粘贴执行。命令会自动指定该会话的供应商，避免与新会话的默认供应商冲突。
 
-手动接入使用本地网关参数，云桥不自动修改或备份该客户端的配置。示例中的令牌是占位文字；电脑端的 **复制真实令牌** 或 **复制可用配置（含令牌）** 才会复制可用凭据。已有配置请先自行备份、再合并。插件市场的连接和启用步骤见[使用指南](USER-GUIDE.md)。
+标为 **手动接入** 的客户端请按向导选择模型、预览并复制本地网关参数。云桥不自动修改或备份该客户端的配置。示例中的令牌是占位文字；电脑端的 **复制真实令牌** 或 **复制可用配置（含令牌）** 才会复制可用凭据。已有配置请先自行备份、再合并。插件市场的连接和启用步骤见[使用指南](USER-GUIDE.md)。
 
 ## 更新、换电脑与卸载
 

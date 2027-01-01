@@ -286,6 +286,11 @@ function buildCodexConfig(ctx: ConnectContext, snapshot: ReturnType<typeof snaps
     }
     if (!process.env.AURORA_CLIENT_HOME && process.env.OPENAI_BASE_URL) throw new Error('当前进程存在 OPENAI_BASE_URL 环境覆盖，请先清除该变量并重启云桥，再启用共存模式。');
   }
+  // Valid TOML can still be an invalid Codex profile selector. Never report a
+  // usable configuration while leaving a malformed active profile in place.
+  if (current.profile !== undefined && typeof current.profile !== 'string') {
+    throw new ConfigFormatError('当前 Codex profile 需要填写配置名称，请先检查原客户端配置');
+  }
   const selection = { model: ep.model, model_provider: coexist ? 'openai' : 'yunqiao' };
   const endpoint = codexCoexistBaseUrl(Number(new URL(ctx.gatewayUrl).port) || 80);
   const ownEndpoint = (value: unknown) => { try { const url = new URL(String(value)); return ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && url.pathname.replace(/\/$/, '') === CODEX_COEXIST_BASE_PATH; } catch { return false; } };
@@ -317,7 +322,7 @@ function buildCodexConfig(ctx: ConnectContext, snapshot: ReturnType<typeof snaps
   const detached = detachManagedHistoryProviders(before);
   let text = patchToml(detached.text, '', routing);
   if (typeof current.profile === 'string') {
-    if (!current.profiles?.[current.profile] || typeof current.profiles[current.profile] !== 'object') throw new ConfigFormatError('当前 Codex profile 不存在，请先检查原客户端配置');
+    if (!current.profiles?.[current.profile] || typeof current.profiles[current.profile] !== 'object' || Array.isArray(current.profiles[current.profile])) throw new ConfigFormatError('当前 Codex profile 不存在，请先检查原客户端配置');
     const profile = current.profiles[current.profile];
     const values: Record<string, string | null> = { ...selection };
     if (ctx.permissionMode === 'full-access') Object.assign(values, { approval_policy: 'never', sandbox_mode: 'danger-full-access', default_permissions: null });

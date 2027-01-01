@@ -195,14 +195,15 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
             reset(); dialog = wizard(); fill_new(dialog)
             dialog.get_by_role('button', name='上一步', exact=True).click()
             dialog.get_by_role('button', name='添加供应商', exact=True).click()
-            dialog.get_by_label('供应商名称', exact=True).fill('第二家供应商')
-            dialog.get_by_label('API 地址', exact=True).fill('https://second.fixture.invalid/v1')
+            dialog.get_by_label('供应商名称', exact=True).fill(' 第二家供应商 ')
+            dialog.get_by_label('API 地址', exact=True).fill(' https://second.fixture.invalid/v1  ')
             dialog.get_by_label('API Key', exact=True).fill('second-fixture-key')
-            dialog.get_by_label('模型 ID', exact=True).fill('second model, other-model\nthird-model')
+            dialog.get_by_label('模型 ID', exact=True).fill('second model, other-model\nthird-model， other-model, second model ')
             save_new(dialog)
             expect(dialog.get_by_label('选择模型', exact=True)).to_have_value('second model')
             expect(dialog.get_by_label('选择模型', exact=True).locator('option[value="fresh-model"]')).to_have_count(1)
             assert page.evaluate("window.state.providers.at(-1).models.map(m=>m.id)") == ['second model', 'other-model', 'third-model']
+            assert page.evaluate("window.state.providers.at(-1).baseUrl") == 'https://second.fixture.invalid/v1'
             assert page.evaluate("window.state.providers.map(p=>p.name)") == ['测试预设', '第二家供应商']
             assert page.evaluate("window.state.providers[0].apiKeys[0].key") == 'fixture-api-key'
             checks.append('Adding a second supplier from the same wizard preserves the first supplier and its credentials')

@@ -63,9 +63,10 @@ export async function fileHash(file: string): Promise<string> {
 export function valueHash(value: unknown): string { return createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex'); }
 export const repairRoot = (ctx: Pick<HistoryContext, 'home'>) => path.join(ctx.home, '.aurora-history-repair');
 export function saveJournal(file: string, value: unknown): void { atomicWrite(file, JSON.stringify(value, null, 2) + '\n'); }
+export class ClientRunningError extends Error {}
 export async function assertClientsStopped(ctx: HistoryContext): Promise<void> {
   const processes = ctx.blockingProcesses ? await ctx.blockingProcesses() : await runningClients();
-  if (processes.length) throw new Error(`请先完全退出 ChatGPT 桌面版 / Codex 及 CLI，再执行修复或恢复。检测到：${processes.join('、')}`);
+  if (processes.length) throw new ClientRunningError(`请先完全退出 ChatGPT 桌面版 / Codex 及 CLI，再执行修复或恢复。检测到：${processes.join('、')}`);
 }
 export async function runningClients(): Promise<string[]> {
   const configured = await detectDesktopAsync(getDetectionContext().exePath);

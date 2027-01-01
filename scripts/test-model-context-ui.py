@@ -101,7 +101,7 @@ window.renderProviders();"""
                 expect(context(index)).to_be_editable()
             assert context(0).bounding_box()['width'] >= 140
             expect(dialog.get_by_text('推荐值不改变模型的真实能力', exact=False)).to_be_visible()
-            expect(dialog.get_by_text('请到“客户端接入”重新预览并应用', exact=False)).to_be_visible()
+            expect(dialog.get_by_text('请到“客户端接入”点击“保存并应用”', exact=False)).to_be_visible()
             expect(dialog.get_by_text('应用时按上下文的 90% 同步自动压缩阈值', exact=False)).to_be_visible()
             expect(dialog.locator('#provider-compact-hint-0')).to_have_text('自动压缩：244800 tokens（90%）')
             expect(dialog.locator('#provider-compact-hint-7')).to_have_text('自动压缩：180000 tokens（90%）')

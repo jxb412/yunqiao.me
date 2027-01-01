@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -17,7 +18,7 @@ let count = 0, sequence = 0;
 const check = async (name, run) => { await run(); count++; console.log('PASS', name); };
 try {
   const output = path.join(scratch, 'core.cjs');
-  await build({ stdin: { contents: "export { runAction } from './src/core/actions.ts'; export { getAdapter } from './src/core/agents/adapters.ts'; export { AuroraStore } from './src/core/store/index.ts';",
+  await build({ stdin: { contents: "export { runAction } from './src/core/actions.ts'; export { AGENT_ADAPTERS, getAdapter } from './src/core/agents/adapters.ts'; export { AuroraStore } from './src/core/store/index.ts';",
     resolveDir: path.resolve(import.meta.dirname, '..'), loader: 'ts' }, outfile: output, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const api = createRequire(import.meta.url)(output);
   function fixture(agentId) {
@@ -39,7 +40,7 @@ try {
       assert(review.ok, review.message);
       return call('agent.connect', { ...changes, revision: review.revision });
     };
-    return { paths, call, save, home, store };
+    return { paths, call, save, home, store, deps };
   }
   async function reviewRebuild(f, indices) {
     const initial = await f.call('agent.preview');
@@ -59,6 +60,7 @@ try {
   }
   for (const [id, original, changed] of [
     ['codex-cli', [invalidToml], [0]],
+    ['codex-cli', ['profile = 42\nmodel = "old"\n'], [0]],
     ['codex-cli', ['profile = "missing"\n# original\n\n[projects."C:/foo"]\ntrust_level = "trusted"\n'], [0]],
     ['chatgpt-desktop', [invalidToml], [0]],
     ['claude-code', [broken, '{"account":"keep"}'], [0]],
@@ -190,6 +192,51 @@ try {
     write(f.paths[0], Buffer.from([0xff, 0x00])); await refuse();
     fs.unlinkSync(f.paths[0]); fs.mkdirSync(f.paths[0]); await refuse();
   });
+  // Exercise the real action boundary used by quick setup. The remote list,
+  // client home, login files, backups and local store are all disposable.
+  const catalog = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: [{ id: 'claude-opus-4-6' }, { id: 'claude-sonnet-4-6', context_window: 64000 }] }));
+  });
+  await new Promise(resolve => catalog.listen(0, '127.0.0.1', resolve));
+  try {
+    const clients = api.AGENT_ADAPTERS.filter(a => a.support === 'automatic');
+    assert(clients.length >= 6);
+    for (const { id } of clients) await check(id + ' quick setup discovers, applies, switches providers and restores the first backup', async () => {
+      const f = fixture(id);
+      const loginFiles = ['.codex/auth.json', '.claude/.credentials.json', '.gemini/oauth_creds.json'].map(file => path.join(f.home, file));
+      for (const file of loginFiles) write(file, '{"fixture":"original-login"}\n');
+      const original = ['codex-cli', 'chatgpt-desktop'].includes(id) ? '# keep\nmodel_reasoning_effort = "high"\n' : '{}\n';
+      write(f.paths[0], original);
+      const invoke = (action, payload) => api.runAction(f.deps, action, payload);
+      for (const [name, model] of [['first', 'claude-sonnet-4-6'], ['second', 'claude-opus-4-6']]) {
+        const supplier = await invoke('provider.save', { name, baseUrl: 'http://127.0.0.1:' + catalog.address().port,
+          format: 'openai-chat', enabled: true, models: [], apiKeys: [{ id: 'slot', key: 'local-fixture', enabled: true, weight: 1 }] });
+        const providerId = supplier.id;
+        const found = await invoke('provider.models', { providerId, previewOnly: true });
+        assert(found.ok && found.candidateIds.includes(model), found.message);
+        assert.deepEqual(f.store.getProvider(providerId).models, []);
+        assert((await invoke('provider.model.add', { providerId, modelId: model, discoveryToken: found.discoveryToken })).ok);
+        assert.deepEqual(f.store.getProvider(providerId).models.map(m => m.id), [model]);
+        const selection = { agentId: id, providerId, model, quickSetup: true, authMode: 'api', mode: 'gateway' };
+        const before = read(f.paths[0]);
+        const plan = await invoke('agent.preview', selection);
+        assert(plan.ok && plan.revision && plan.files.length, plan.message);
+        assert.equal(read(f.paths[0]), before);
+        const applied = await invoke('agent.connect', { ...selection, revision: plan.revision });
+        assert(applied.ok && fs.existsSync(applied.backup), applied.message);
+        assert.equal(f.store.listAgents()[id].providerId, providerId);
+        assert.equal(f.store.listAgents()[id].model, model);
+        assert(f.paths.some(file => fs.existsSync(file) && read(file).includes(model)));
+        for (const file of loginFiles) assert.equal(read(file), '{"fixture":"original-login"}\n');
+      }
+      const restored = await invoke('agent.disconnect', { agentId: id });
+      assert(restored.ok, restored.message);
+      assert.equal(read(f.paths[0]), original);
+      for (const file of f.paths.slice(1)) assert(!fs.existsSync(file), 'Restoring must remove files created by quick setup');
+      for (const file of loginFiles) assert.equal(read(file), '{"fixture":"original-login"}\n');
+    });
+  } finally { catalog.close(); }
   console.log(count, 'configuration recovery checks passed');
 } finally {
   if (priorHome === undefined) delete process.env.AURORA_CLIENT_HOME; else process.env.AURORA_CLIENT_HOME = priorHome;

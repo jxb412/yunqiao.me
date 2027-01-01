@@ -111,6 +111,47 @@ apiKeys:[{id:'old-key',label:'Test',key:'fixture-old',enabled:true,weight:1}],he
                     assert not saved.get('headers') and not saved.get('balanceQuery')
                 assert page.evaluate("window.calls.filter(x=>x.action==='provider.models').length") == int(change == 'same-origin')
             checks.append('Switching preset or origin clears prior credentials before auto-sync; same-origin path changes retain them')
+            for change in ['blank', 'remove', 'clear', 'rename', 'fetch-error']:
+                page.evaluate("""()=>{window.generation++;window.calls=[];window.confirm=()=>true;
+window.state.presets=[];window.state.providers=[{id:'fixture',name:'Edited',baseUrl:'https://old.invalid/v1',format:'openai-chat',enabled:true,
+models:[{id:'keep'},{id:'second'}],apiKeys:[{id:'key',label:'Test',key:'fixture-local-key',enabled:true,weight:1}]}];window.renderProvider()}""")
+                page.locator('.provider-card').get_by_role('button', name='编辑', exact=True).click()
+                dialog = page.get_by_role('dialog', name='编辑供应商', exact=True)
+                if change in ['blank', 'fetch-error']:
+                    dialog.get_by_role('button', name='添加模型', exact=True).click()
+                    dialog.get_by_role('button', name='添加模型', exact=True).click()
+                    dialog.get_by_label('第 4 行模型 ID', exact=True).fill('third')
+                    dialog.get_by_label('第 4 行上下文窗口', exact=True).fill('40000')
+                    wanted = ['keep', 'second', 'third']
+                    if change == 'fetch-error':
+                        page.evaluate("window.modelError='网络中断'")
+                        dialog.get_by_role('button', name='从上游拉取', exact=True).click()
+                        expect(dialog.get_by_role('alert')).to_contain_text('网络中断')
+                        expect(dialog.get_by_label('第 3 行模型 ID', exact=True)).to_have_value('')
+                        expect(dialog.get_by_label('第 4 行模型 ID', exact=True)).to_have_value('third')
+                        expect(dialog.get_by_label('第 4 行上下文窗口', exact=True)).to_have_value('40000')
+                        sent = page.evaluate("window.calls.find(x=>x.action==='provider.save').payload.models")
+                        assert [m['id'] for m in sent] == wanted and sent[-1]['contextWindow'] == 40000
+                        page.evaluate("window.calls=[];window.modelError=''")
+                elif change == 'remove':
+                    dialog.get_by_title('删除这一行').last.click()
+                    wanted = ['keep']
+                elif change == 'clear':
+                    dialog.get_by_role('button', name='清空', exact=True).click()
+                    wanted = []
+                else:
+                    dialog.get_by_label('第 2 行模型 ID', exact=True).fill('renamed')
+                    wanted = ['keep', 'renamed']
+                dialog.get_by_role('button', name='保存', exact=True).click()
+                expect(dialog).not_to_be_visible()
+                models = page.evaluate("window.calls.find(x=>x.action==='provider.save').payload.models")
+                assert [m['id'] for m in models] == wanted, change
+                if change in ['blank', 'fetch-error']:
+                    assert models[-1]['contextWindow'] == 40000
+                assert not page.evaluate("window.calls.some(x=>x.action==='provider.models')"), change
+                page.locator('.provider-card').get_by_role('button', name='同步模型', exact=True).click()
+                page.wait_for_function("window.calls.some(x=>x.action==='provider.models')")
+            checks.append('Unused rows do not block saving or shift drafts after a failed fetch. Saving manual edits does not trigger a full sync')
             assert not errors, errors
             browser.close()
             print(json.dumps({'ok': True, 'checks': checks, 'browserErrors': errors}, ensure_ascii=False))

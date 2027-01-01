@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { parse as parseToml } from 'smol-toml';
 import { atomicWrite } from './agents/configFiles.js';
-import { acquireHistoryLock, assertClientsStopped, checkedFile, discoverHistoryDbs, fileHash, historyContext, historyLocation, normalizeHistoryContext, sameHistoryFile, inside, openHistoryDb, repairRoot, saveJournal, sqlIdentifier, tableColumns, valueHash, historyStorageFailure, historyStorageMessages, type HistoryContext, type SqlDb } from './historyRepairIO.js';
+import { acquireHistoryLock, assertClientsStopped, ClientRunningError, checkedFile, discoverHistoryDbs, fileHash, historyContext, historyLocation, normalizeHistoryContext, sameHistoryFile, inside, openHistoryDb, repairRoot, saveJournal, sqlIdentifier, tableColumns, valueHash, historyStorageFailure, historyStorageMessages, type HistoryContext, type SqlDb } from './historyRepairIO.js';
 
 type Cell = string | number | null;
 interface RowState { dbPath: string; table: 'threads' | 'local_thread_catalog'; keys: Record<string, Cell>; before: Record<string, Cell>; after: Record<string, Cell>; sessionId: string }
@@ -652,7 +652,9 @@ export function createHistoryRepairService(ctx: HistoryContext = historyContext(
           const rollback = await restoreJournal(ctx, journal).catch(e => ({ ok: false, message: String(e.message || e) }));
           return { ok: false, failureCode, backupId: journal.id, backup: path.dirname(journalFile(ctx, journal.id)), summary, rolledBack: rollback.ok, message: failureCode ? historyStorageMessages[failureCode] : `批量修复未完成：${String((error as Error).message)}。${rollback.ok ? '已恢复本次写入。' : '部分状态需要恢复，完整备份已保留。'}` };
         }
-        return { ok: false, failureCode, summary, rolledBack: true, message: failureCode ? historyStorageMessages[failureCode] : String((error as Error).message) };
+        // The client may have restarted while previewing. Retry only before any backup batch was started.
+        return { ok: false, failureCode, summary, rolledBack: true, ...(!journal && error instanceof ClientRunningError ? { clientRunning: true } : {}),
+          message: failureCode ? historyStorageMessages[failureCode] : String((error as Error).message) };
       } finally { for (const db of dbs.values()) db.close(); unlock?.(); }
     },
     async restorePreview(input: { backupId: string }) { try { return await restoreInspection(ctx, loadJournal(ctx, input.backupId)); } catch (error) { return { ok: false, message: String((error as Error).message), conflicts: [String((error as Error).message)] }; } },

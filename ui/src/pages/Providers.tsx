@@ -37,6 +37,9 @@ const EMPTY_PROVIDER = (): Partial<Provider> => ({
   priority: 10,
   rateMultiplier: 1,
 });
+// Only untouched rows added by this editor may be omitted. Never infer a
+// deletion from an existing model whose ID was accidentally erased.
+const NEW_MODEL_ROW: ProviderModel = Object.freeze({ id: '' });
 
 export default function Providers({ state, reload, go }: PageProps) {
   const toast = useToast();
@@ -154,7 +157,7 @@ export default function Providers({ state, reload, go }: PageProps) {
     return { ...r, providerId: saved.id };
   }
 
-  async function save(p: Partial<Provider>) {
+  async function save(p: Partial<Provider>, syncModels: boolean) {
     const saved = await call('provider.save', p);
     setEditing(current => current ? { ...current, id: saved.id } : current);
     await reload();
@@ -163,7 +166,7 @@ export default function Providers({ state, reload, go }: PageProps) {
     setModelSyncErrors(errors => ({ ...errors, [saved.id]: '' }));
     // 有 Key 就顺手把模型列表拉回来，省得手动点
     const hasKey = (saved.apiKeys ?? []).some((k: ApiKey) => k.enabled !== false && (k.key || k.hasKey));
-    if (saved?.id && hasKey) {
+    if (saved?.id && hasKey && syncModels) {
       try {
         const r = await call('provider.models', { providerId: saved.id });
         if (!r.ok) throw new Error(r.message || '无法读取模型列表，请稍后重试');
@@ -541,7 +544,7 @@ function ProviderEditor({
   onChange: (v: Partial<Provider>) => void;
   onClose: () => void;
   onFetchModels: (v: Partial<Provider>) => Promise<any>;
-  onSave: (v: Partial<Provider>) => Promise<void>;
+  onSave: (v: Partial<Provider>, syncModels: boolean) => Promise<void>;
 }) {
   const set = (patch: Partial<Provider>) => onChange({ ...value, ...patch });
   const [credentialsReset, setCredentialsReset] = useState(false);
@@ -556,6 +559,7 @@ function ProviderEditor({
   const [balanceError, setBalanceError] = useState('');
   const [contextDrafts, setContextDrafts] = useState<Record<number, string>>({});
   const [idDraft, setIdDraft] = useState<{ index: number; text: string }>();
+  const [keepModelList, setKeepModelList] = useState(false);
   const [typedIds, setTypedIds] = useState<Record<number, string>>({});
   const [contextErrors, setContextErrors] = useState<Record<number, string>>({});
   const contextInputs = useRef<Record<number, HTMLInputElement | null>>({});
@@ -592,6 +596,7 @@ function ProviderEditor({
 
   function resetContextDrafts() {
     setContextDrafts({}); setContextErrors({}); setBatchResult(''); setTypedIds({}); setIdDraft(undefined);
+    setKeepModelList(false);
   }
 
   function commitId(index: number, text: string) {
@@ -599,6 +604,7 @@ function ProviderEditor({
     setIdDraft(undefined);
     const id = text.trim();
     if (id === models[index].id) return;
+    setKeepModelList(true);
     setTypedIds(previous => ({ ...previous, [index]: id }));
     setBatchResult('');
     set({ models: models.map((model, i) => i === index ? { ...model, id } : model) });
@@ -606,10 +612,11 @@ function ProviderEditor({
 
   function validateModels(): ProviderModel[] | undefined {
     const errors: Record<number, string> = {};
-    const next = models.map((model, index) => {
+    const next = models.flatMap((model, index) => {
+      if (model === NEW_MODEL_ROW && !contextDraft(model, index).trim()) return [];
       const result = parseContextDraft(contextDraft(model, index));
       if (result.error) errors[index] = result.error;
-      return { ...suggested(model, index), contextWindow: result.value };
+      return [{ ...suggested(model, index), contextWindow: result.value }];
     });
     setContextErrors(errors);
     if (Object.keys(errors).length) {
@@ -628,6 +635,7 @@ function ProviderEditor({
   }
 
   function removeModel(index: number) {
+    if (models[index].id.trim()) setKeepModelList(true);
     const shift = (items: Record<number, string>) => Object.fromEntries(Object.entries(items).filter(([key]) => Number(key) !== index).map(([key, item]) => [Number(key) > index ? Number(key) - 1 : Number(key), item]));
     setContextDrafts(shift(contextDrafts)); setContextErrors(shift(contextErrors)); setTypedIds(shift(typedIds)); setBatchResult('');
     set({ models: models.filter((_, i) => i !== index) });
@@ -676,7 +684,7 @@ function ProviderEditor({
             const models = validateModels();
             if (!models) return;
             running.current = true; setSaving(true); setError('');
-            try { await onSave({ ...value, models }); } catch (e: any) { setError(e.message || '保存失败，请重试'); }
+            try { await onSave({ ...value, models }, !keepModelList); } catch (e: any) { setError(e.message || '保存失败，请重试'); }
             finally { running.current = false; setSaving(false); }
           }}>
             {saving ? '保存中…' : '保存'}
@@ -810,7 +818,8 @@ function ProviderEditor({
       <Field label={`模型列表（${(value.models ?? []).length}）`}>
         <p className="provider-context-hint">改完模型 ID 并离开输入框后，会按当前供应商的已知信息补齐空缺的上下文、最大输出和模型能力。已有设置与价格保持不变。</p>
         <p className="provider-context-hint" id="provider-context-help">上下文窗口可直接输入正整数 tokens，空白也可以编辑。GPT/Codex 文本模型留空时，保存会采用推荐值 {DEFAULT_CHATGPT_CONTEXT_WINDOW}；其他模型留空表示未设置。推荐值不改变模型的真实能力，以上游限制为准。</p>
-        <p className="provider-context-hint">修改后，已接入的 ChatGPT/Codex 请到“客户端接入”重新预览并应用，再重启客户端；应用时按上下文的 90% 同步自动压缩阈值。保存不会自动覆盖正在使用的客户端配置。</p>
+        <p className="provider-context-hint">修改后，已接入的 ChatGPT/Codex 请到“客户端接入”点击“保存并应用”，也可以在“高级配置”中先预览。应用时按上下文的 90% 同步自动压缩阈值。请重启客户端使配置生效。仅保存供应商不会覆盖正在使用的客户端配置。</p>
+        <p className="provider-context-hint">手动增删或修改模型 ID 后，本次保存会保留编辑后的列表。如需补齐上游模型，请点击“从上游拉取”。</p>
         <div className="provider-context-tools">
           <button className="btn sm" type="button" aria-expanded={batchOpen} aria-controls="provider-context-batch" onClick={() => setBatchOpen(open => !open)}>批量设置上下文</button>
         </div>
@@ -906,7 +915,7 @@ function ProviderEditor({
               onClick={() => {
                 const n = (value.models ?? []).length;
                 if (!n) return;
-                if (confirm(`清空 ${n} 个模型？清空后可以点「从上游拉取」重新获取`)) { resetContextDrafts(); set({ models: [] }); }
+                if (confirm(`清空 ${n} 个模型？清空后可以点「从上游拉取」重新获取`)) { resetContextDrafts(); setKeepModelList(true); set({ models: [] }); }
               }}
             >
               清空
@@ -922,7 +931,6 @@ function ProviderEditor({
                 try {
                   const r = await onFetchModels({ ...value, models });
                   if (r?.ok && Array.isArray(r.models)) { resetContextDrafts(); set({ ...(r.providerId ? { id: r.providerId } : {}), models: r.models }); }
-                  else if (r?.providerId) set({ id: r.providerId, models });
                   if (!r?.ok) setError(`供应商已保存，但模型同步失败：${r?.message || '请稍后重试'}`);
                   onToast(r?.ok ? `已拉取 ${r.models.length} 个模型` : (r?.message ?? "这家没有公开模型列表"), r?.ok ? "ok" : "bad");
                 } catch (e: any) { setError(e.message || '拉取失败'); } finally {
@@ -938,7 +946,7 @@ function ProviderEditor({
                 set({
                   models: [
                     ...(value.models ?? []),
-                    { id: '' } as ProviderModel,
+                    NEW_MODEL_ROW,
                   ],
                 })
               }
