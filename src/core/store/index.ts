@@ -9,6 +9,7 @@ import type {
   AgentState,
   PluginRecord,
   Provider,
+  ProviderModel,
   RoutingGroup,
   Settings,
   UsageRecord,
@@ -216,7 +217,7 @@ export class AuroraStore {
     return this.providers.read().find((p) => p.id === id);
   }
 
-  appendProviderModel(providerId: string, modelId: string): void {
+  appendProviderModel(providerId: string, modelId: string, resolveCandidate?: (current: Provider) => ProviderModel): void {
     if (typeof modelId !== 'string' || !modelId.trim() || /[\r\n\u0000]/.test(modelId)) throw new Error('请填写有效的模型 ID');
     this.providers.invalidate();
     const list = this.listProviders(), revision = this.providers.revision(list);
@@ -224,11 +225,15 @@ export class AuroraStore {
     if (index < 0) throw new Error('供应商已被删除，请重新选择');
     const provider = list[index];
     if (!provider.enabled) throw new Error('供应商已停用，请重新选择');
+    // Check against the exact provider revision guarded by writeIfUnchanged below.
+    const candidate = resolveCandidate?.(provider);
     if (provider.models.some(model => model.id === modelId)) return;
     const updated = [...list];
-    const known = provider.presetId ? matchingPreset(provider, catalogPresets(this))?.models.find(m => m.id === modelId) : undefined;
+    const known = candidate ?? (provider.presetId ? matchingPreset(provider, catalogPresets(this))?.models.find(m => m.id === modelId) : undefined);
     const model = fillModelMetadata({ id: modelId }, known);
     updated[index] = validateProvider({ ...provider, updatedAt: nowIso(), models: [...provider.models, model] });
+    // Selecting one candidate must not backfill defaults on unrelated legacy entries.
+    if (candidate) updated[index].models = [...provider.models, applyContextDefaults(model)];
     this.providers.writeIfUnchanged(updated, revision);
   }
 

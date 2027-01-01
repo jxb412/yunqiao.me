@@ -159,7 +159,7 @@ window.renderAgents=()=>root.render(<ToastHost key={window.generation}><Agents s
             }""")
             card('Claude Desktop').get_by_role('button', name='更换配置 →', exact=True).click()
             wizard = page.get_by_role('dialog', name='配置 Claude Desktop', exact=True)
-            wizard.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+            wizard.get_by_role('button', name='高级配置', exact=True).click()
             models = wizard.get_by_role('combobox', name='选择模型', exact=True)
             expect(models.locator('option:enabled')).to_have_count(2)
             expect(models).to_have_value('claude-fable-5')

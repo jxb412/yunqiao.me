@@ -12,6 +12,8 @@ export interface HistoryRepairOptions { targetProvider?: string; scope?: 'active
 /** Main-process transaction options; never accepted from an RPC payload. */
 export interface HistoryRepairTrustedOptions {
   configurationText?: string;
+  /** Check the committed connection at plan creation, before history writes and at commit. */
+  revalidateConnection?: () => void;
   backupAll?: boolean;
   includeSubagents?: boolean;
   requireAll?: boolean;
@@ -60,6 +62,7 @@ function rawDatabaseRevision(ctx: HistoryContext, file: string, raw = true): str
 const providerIdentity = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 200 && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value);
 const recordObject = (value: any): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
 function readProvider(ctx: HistoryContext, trusted: HistoryRepairTrustedOptions = {}): { current: string; available: Set<string>; targets: Array<{ id: string; name: string; current: boolean }>; hash: string } {
+  trusted.revalidateConnection?.();
   const file = path.join(ctx.home, 'config.toml');
   let existing = false, diskText = '';
   try { fs.lstatSync(file); existing = true; }

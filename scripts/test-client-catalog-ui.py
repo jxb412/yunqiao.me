@@ -56,7 +56,13 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
                 if(action==='provider.models'){
                   if(window.discovery==='reject')throw Error('模型请求连接中断');
                   if(window.discovery==='unavailable')return {ok:false,message:'服务商未开放模型接口'};
-                  const p=window.state.providers.find(p=>p.id===payload.providerId);if(!p.models.some(m=>m.id==='fresh-model'))p.models.push({id:'fresh-model'});
+                  const p=window.state.providers.find(p=>p.id===payload.providerId);
+                  if(payload.previewOnly){
+                    const candidates=p.models.some(m=>m.id==='fresh-model')?[]:[{id:'fresh-model'}];
+                    return {ok:true,models:structuredClone([...p.models,...candidates]),candidateIds:candidates.map(m=>m.id),
+                      discoveryToken:'preview-'+p.id,added:candidates.length,updated:0};
+                  }
+                  if(!p.models.some(m=>m.id==='fresh-model'))p.models.push({id:'fresh-model'});
                   return {ok:true,models:structuredClone(p.models),added:1};
                 }
                 if(action==='agent.preview'){
@@ -88,17 +94,22 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
                 page.get_by_role('button', name='开始配置 →', exact=True).click()
                 return page.get_by_role('dialog', name='配置 Codex CLI', exact=True)
 
+            def save_new(dialog):
+                dialog.get_by_role('button', name='保存并获取模型 →', exact=True).click()
+                dialog.get_by_role('button', name='高级配置', exact=True).click()
+
             def fill_new(dialog):
                 dialog.get_by_title('测试预设 · Fixture', exact=True).click()
                 dialog.get_by_label('API Key', exact=True).fill('fixture-api-key')
-                dialog.get_by_role('button', name='保存并选模型 →', exact=True).click()
+                save_new(dialog)
 
             reset(); dialog = wizard(); fill_new(dialog)
             expect(dialog.get_by_label('选择模型', exact=True)).to_be_visible()
-            assert dialog.get_by_label('选择模型', exact=True).locator('option').all_text_contents() == ['请选择模型', 'preset-model · 64K 上下文', 'fresh-model']
-            assert page.evaluate("window.calls.filter(c=>c.action==='provider.models').length") == 1
+            expect(dialog.get_by_label('选择模型', exact=True).locator('option')).to_have_text(['请选择模型', 'preset-model · 64K 上下文', 'fresh-model'])
+            assert page.evaluate("window.calls.filter(c=>c.action==='provider.models').map(c=>c.payload)") == [{'providerId': 'saved-0', 'previewOnly': True}]
+            assert page.evaluate("window.state.providers[0].models.map(m=>m.id)") == ['preset-model']
             expect(dialog.get_by_label('选择模型', exact=True)).to_have_value('preset-model')
-            checks.append('A provider created from a nonempty preset synchronizes upstream models and preserves the selected preset model')
+            checks.append('A provider created from a nonempty preset previews upstream models and preserves the selected preset model')
 
             page.evaluate("window.holdPreview=true")
             dialog.get_by_role('button', name='预览配置 →', exact=True).click()
@@ -117,6 +128,8 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
             dialog.get_by_role('button', name='预览配置 →', exact=True).click()
             dialog.get_by_role('button', name='保存配置', exact=True).click()
             expect(dialog.get_by_role('heading', name='配置已保存，重启客户端后生效', exact=True)).to_be_visible()
+            assert page.evaluate("window.calls.filter(c=>c.action==='provider.model.add').map(c=>c.payload)") == [
+                {'providerId': 'saved-0', 'modelId': 'fresh-model', 'discoveryToken': 'preview-saved-0'}]
             assert page.evaluate("window.calls.filter(c=>c.action==='agent.connect').at(-1).payload.model") == 'fresh-model'
             assert page.evaluate("window.calls.filter(c=>c.action==='agent.connect').at(-1).payload.revision") == 'fixture-preview'
             checks.append('Pending client preview locks model edits; failed application requires a fresh reviewed selection and revision')
@@ -128,7 +141,7 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
               window.renderPage();
             }""")
             dialog = wizard()
-            dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+            dialog.get_by_role('button', name='高级配置', exact=True).click()
             dialog.get_by_role('button', name='手动输入其他模型 ID', exact=True).click()
             manual = dialog.get_by_label('手动模型 ID', exact=True)
             manual.fill('another')
@@ -144,7 +157,7 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
             dialog = wizard()
             dialog.get_by_title('测试预设 · Fixture', exact=True).click()
             dialog.get_by_label('API 地址', exact=True).fill('https://fixture.invalid/v1/another')
-            dialog.get_by_role('button', name='保存并选模型 →', exact=True).click()
+            save_new(dialog)
             expect(dialog.get_by_label('选择模型', exact=True)).to_be_visible()
             assert page.evaluate("window.calls.find(c=>c.action==='provider.save').payload.models") == [{'id': 'preset-model'}]
             checks.append('A different endpoint does not inherit preset-specific limits or prices from the original provider')
@@ -174,7 +187,7 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
             reset()
             page.evaluate("window.state.codexCoexist={identity:{available:true},warnings:[],models:[{official:true,upstreamModel:'official-model'}]};window.renderPage()")
             dialog = wizard()
-            dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+            dialog.get_by_role('button', name='高级配置', exact=True).click()
             expect(dialog.get_by_role('button', name='手动输入其他模型 ID', exact=True)).to_have_count(0)
             expect(dialog.get_by_label('手动模型 ID', exact=True)).to_have_count(0)
             checks.append('Official-account models stay restricted to the verified native model catalog')
@@ -186,15 +199,19 @@ window.renderPage=(page=window.page||'agents')=>{window.page=page;const Page=pag
             dialog.get_by_label('API 地址', exact=True).fill('https://second.fixture.invalid/v1')
             dialog.get_by_label('API Key', exact=True).fill('second-fixture-key')
             dialog.get_by_label('模型 ID', exact=True).fill('second model, other-model\nthird-model')
-            dialog.get_by_role('button', name='保存并选模型 →', exact=True).click()
+            save_new(dialog)
             expect(dialog.get_by_label('选择模型', exact=True)).to_have_value('second model')
-            assert page.evaluate("window.state.providers.at(-1).models.map(m=>m.id)") == ['second model', 'other-model', 'third-model', 'fresh-model']
+            expect(dialog.get_by_label('选择模型', exact=True).locator('option[value="fresh-model"]')).to_have_count(1)
+            assert page.evaluate("window.state.providers.at(-1).models.map(m=>m.id)") == ['second model', 'other-model', 'third-model']
             assert page.evaluate("window.state.providers.map(p=>p.name)") == ['测试预设', '第二家供应商']
             assert page.evaluate("window.state.providers[0].apiKeys[0].key") == 'fixture-api-key'
             checks.append('Adding a second supplier from the same wizard preserves the first supplier and its credentials')
 
-            reset(); dialog = wizard(); fill_new(dialog)
-            dialog.get_by_label('选择模型', exact=True).select_option('fresh-model')
+            reset()
+            # Remove a persisted selection, not a temporary discovery candidate.
+            page.evaluate("window.state.presets[0].models.push({id:'old-model'});window.renderPage()")
+            dialog = wizard(); fill_new(dialog)
+            dialog.get_by_label('选择模型', exact=True).select_option('old-model')
             page.evaluate("window.state.providers[0].models=[{id:'replacement-model'}];window.renderPage()")
             expect(dialog.get_by_label('选择模型', exact=True)).to_have_value('replacement-model')
             dialog.get_by_role('button', name='预览配置 →', exact=True).click()

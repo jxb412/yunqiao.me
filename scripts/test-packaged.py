@@ -447,14 +447,15 @@ def main():
             expect(card.get_by_text('发现本地配置', exact=True)).to_be_visible()
             card.get_by_role('button', name='开始配置 →', exact=True).click()
             wizard = page.get_by_role('dialog', name='配置 ChatGPT 桌面版', exact=True)
-            wizard.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
-            expect(wizard.get_by_role('region', name='共享编程配置')).to_be_visible()
-            wizard.get_by_role('button', name='预览配置 →', exact=True).click()
-            expect(wizard.get_by_role('button', name='保存配置', exact=True)).to_be_enabled()
-            history_summary = wizard.locator('details[aria-label="历史会话辅助处理"]')
-            expect(history_summary).not_to_have_attribute('open', '')
-            expect(wizard.get_by_role('alert')).to_have_count(0)
             selection = {'agentId': 'chatgpt-desktop', 'providerId': supplier['id'], 'model': 'gpt-6.1-sol', 'authMode': 'api', 'mode': 'gateway'}
+            # Exercise the initial defaults without stepping through the advanced wizard.
+            expect(wizard).to_contain_text(supplier['name'])
+            expect(wizard.get_by_label('选择模型', exact=True)).to_have_value(selection['model'])
+            quick_save = wizard.get_by_role('button', name='保存并应用', exact=True)
+            expect(quick_save).to_be_enabled()
+            expect(wizard.get_by_role('alert')).to_have_count(0)
+            # Independently verify the full IPC preview remains read-only. The quick
+            # action must prepare its own selection and revision without this result.
             initial_preview = page.evaluate("p => window.aurora.invoke('agent.preview', p)", selection)
             assert initial_preview['ok'] and initial_preview['revision'], initial_preview
             history_files_before = {file: file.read_bytes() for file in [*history_original['files'], *history_original['databases']]}
@@ -476,7 +477,7 @@ def main():
                 assert not list((clients / '.codex').rglob('manifest.json')), 'Deferred history created a backup or migration manifest'
                 assert (clients / '.codex/auth.json').read_bytes() == original[clients / '.codex/auth.json']
 
-            wizard.get_by_role('button', name='保存配置', exact=True).click()
+            quick_save.click()
             # Applying this fixture also backs up session files and their SQLite indexes.
             expect(wizard.get_by_role('heading', name='配置已保存，重启客户端后生效', exact=True)).to_be_visible(timeout=30_000)
             expect(wizard.get_by_role('alert')).to_have_count(0)
@@ -530,7 +531,17 @@ def main():
             assert_legacy_provider_routes(limits)
             assert (clients / '.codex/auth.json').read_bytes() == original[clients / '.codex/auth.json']
             shared = page.evaluate("async () => (await window.aurora.invoke('state.get')).agents")
-            assert all(shared[client]['connected'] is True for client in ['codex-cli', 'chatgpt-desktop'])
+            for client in ('codex-cli', 'chatgpt-desktop', 'codex-desktop'):
+                assert shared[client]['connected'] is True
+                assert all(shared[client][key] == selection[key] for key in ('providerId', 'model', 'authMode', 'mode'))
+            config = clients / '.codex/config.toml'
+            backup = Path(shared['chatgpt-desktop']['backupPath']).resolve()
+            assert backup.parent == (config.parent / '.aurora-backups').resolve()
+            assert list(backup.parent.glob('codex-cli-*.json')) == [backup], 'One quick save must create exactly one config backup'
+            saved_files = json.loads(backup.read_text(encoding='utf-8'))['files']
+            assert len(saved_files) == 1 and Path(saved_files[0]['path']).resolve() == config.resolve()
+            assert Path(saved_files[0]['backup']).read_bytes() == original[config]
+            checks.append('A single Save and apply on the initial ChatGPT screen writes the selected provider and model, backs up the original config once, preserves official auth and reports the history outcome')
             wizard.get_by_role('button', name='完成', exact=True).click()
             page.evaluate("id => window.aurora.invoke('provider.save', {id,models:[{id:'gpt-6.1-sol',contextWindow:200000}]})", supplier['id'])
             updated = page.evaluate("p => window.aurora.invoke('agent.preview', p)", selection)
@@ -609,8 +620,11 @@ def main():
             card.get_by_role('button', name='切回上次中转').click()
             expect(wizard.get_by_label('选择模型', exact=True)).to_have_value(selection['model'])
             expect(wizard.get_by_label('客户端执行权限', exact=True)).to_have_value('preserve')
+            expect(wizard.get_by_role('region', name='共享编程配置')).to_be_visible()
             wizard.get_by_role('button', name='预览配置 →', exact=True).click()
             expect(wizard.get_by_role('button', name='保存配置', exact=True)).to_be_enabled()
+            history_summary = wizard.locator('details[aria-label="历史会话辅助处理"]')
+            expect(history_summary).not_to_have_attribute('open', '')
             assert (clients / '.codex/config.toml').read_bytes() == official
             assert history_fixture['snapshot']() == before_switch
             wizard.get_by_role('button', name='保存配置', exact=True).click()

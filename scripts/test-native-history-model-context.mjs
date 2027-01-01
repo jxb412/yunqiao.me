@@ -110,13 +110,15 @@ try {
  // The selected original provider has already vanished. The app must recover it from real persisted history.
  fs.writeFileSync(path.join(codexHome,'models_cache.json'),JSON.stringify({fetched_at:new Date().toISOString(),client_version:version.stdout.trim().replace(/^codex-cli /,''),models:[{...nativeModel,slug:'official/gpt-fixture'}]}));
  const deps={store,dataDir:store.dir,gatewayStatus:()=>gateway.getStatus(),gatewayUrl:()=>`http://127.0.0.1:${port}`,historyContext:{home:codexHome,sqliteHome:codexHome,blockingProcesses:async()=>deferred?[`isolated-native-app-server-${client.child.pid}`]:[]}};
- const payload={agentId:'codex-cli',providerId:official?'official':provider.id,model:'gpt-fixture',mode:'gateway',authMode:coexist?'coexist':'api'};
+ const payload={agentId:'codex-cli',providerId:official?'official':provider.id,model:'gpt-fixture',mode:'gateway',authMode:coexist?'coexist':'api',quickSetup:true};
  const candidate=m.buildGatewayModelCatalog(provider);
  assert(candidate?.models.some(model=>model.slug===`${provider.id}/gpt-fixture`), 'Fixture must have complete exact native metadata; otherwise this would only test missing-template fallback');
  const coverage=m.readHistoryModelCoverage(fs.readFileSync(config,'utf8'),codexHome,codexHome,candidate,`${provider.id}/gpt-fixture`);
  assert.equal(coverage.safe,false,'Historical retired-model must reject clearing its root context');
  report.completeTemplateAvailable=true;report.coverage=coverage;
  const preview=await m.runAction(deps,'agent.preview',payload);assert(preview.ok,JSON.stringify(preview));
+ assert.equal(preview.history.status,'deferred','Quick setup checks history after the configuration is saved');
+ assert.ok(preview.revision && preview.files.length > 0);
  const connected=await m.runAction(deps,'agent.connect',{...payload,revision:preview.revision});assert(connected.ok,JSON.stringify(connected));
  const appliedText=fs.readFileSync(config,'utf8'),applied=parseToml(appliedText),target=m.getManagedHistoryTarget(appliedText);assert(target);
  assert.equal(applied.model_provider,coexist?'openai':'yunqiao');

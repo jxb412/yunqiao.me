@@ -159,6 +159,21 @@ button:disabled { cursor: not-allowed; }
 .provider-choice { display: flex; align-items: center; gap: 10px; text-align: left; border: 1px solid var(--stroke); background: var(--panel); padding: 13px; border-radius: 8px; color: var(--text); cursor: pointer; }
 .provider-choice.selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 4%, var(--panel)); }
 .provider-choice:disabled { opacity: .45; }
+.quick-setup .provider-choices { max-height: 154px; gap: 8px; }
+.quick-setup .provider-choice { min-width: 0; padding: 10px; overflow-wrap: anywhere; }
+.quick-setup .wizard-toggle { margin-bottom: 10px; }
+.quick-setup .account-options:not(:empty) { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 14px; padding: 10px; border-radius: 8px; background: var(--bg); }
+.quick-setup .account-options .official-shortcut { margin: 0; width: auto; gap: 4px; }
+.quick-setup .account-options .notice { flex: 1 1 350px; margin: 0; padding: 0; background: none; border: 0; }
+.quick-setup .account-options .notice > svg, .quick-setup .field:has(select[aria-label="选择模型"]) > label { display: none; }
+.modal:has(> .quick-setup) { scroll-padding-bottom: 78px; }
+.modal:has(> .quick-setup) > .foot { position: sticky; bottom: -16px; z-index: 1; padding: 12px 0; margin: 12px 0 -12px; background: var(--panel-solid); }
+.modal:has(> .quick-setup) > .sub { margin-bottom: 12px; }
+.quick-models { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 14px 0 6px; font-size: 12px; }
+.quick-models b { min-width: 0; overflow-wrap: anywhere; }
+.quick-summary { display: grid; gap: 6px; padding-top: 12px; margin-top: 14px; border-top: 1px solid var(--stroke); }
+.quick-summary p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.quick-summary p[role="alert"] { color: var(--text); }
 .provider-choice b { font-size: 12px; }
 .provider-choice small { display: block; font-size: 10px; color: var(--muted); margin-top: 3px; }
 .choice-radio { color: var(--accent); margin-left: auto; }

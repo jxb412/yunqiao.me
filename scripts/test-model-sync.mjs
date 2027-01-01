@@ -9,8 +9,8 @@ import { build } from 'esbuild';
 
 const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'yunqiao-model-sync-')));
 const bundle = path.join(scratch, 'core.cjs');
-await build({ stdin: { contents: "export { fetchProviderModels } from './src/core/actions.ts'; export { AuroraStore } from './src/core/store/index.ts';", resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent' });
-const { fetchProviderModels, AuroraStore } = createRequire(import.meta.url)(bundle);
+await build({ stdin: { contents: "export { fetchProviderModels, runAction } from './src/core/actions.ts'; export { AuroraStore } from './src/core/store/index.ts';", resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle, logLevel: 'silent' });
+const { fetchProviderModels, runAction, AuroraStore } = createRequire(import.meta.url)(bundle);
 let received, reply, requests = 0, passed = 0;
 const server = http.createServer((_request, response) => {
   requests++;
@@ -197,6 +197,110 @@ try {
     { name: 'models/multimethod', supportedGenerationMethods: ['countTokens', 'generateContent'] },
     { name: 'models/future', supportedGenerationMethods: ['futureMethod'] }] }, 'gemini');
   assert.equal(requests, passed);
+  {
+    const before = requests;
+    const web = await runAction({ store, platform: 'web' }, 'provider.models', { providerId: 'test', previewOnly: true });
+    assert.equal(web.ok, false);
+    assert.match(web.message, /桌面端/);
+    assert.equal(requests, before);
+    passed++; console.log('PASS Web cannot issue desktop setup discovery tokens');
+  }
+  {
+    const previewStore = new AuroraStore(path.join(scratch, 'read-only-discovery'));
+    const invoke = (action, payload) => runAction({ store: previewStore }, action, payload);
+    const settingsFile = path.join(previewStore.dir, 'settings.json');
+    const providerFile = path.join(previewStore.dir, 'providers.json');
+    const provider = previewStore.saveProvider({ name: 'read-only', baseUrl: endpoint, presetId: 'fixture',
+      models: [{ id: 'kept', inputPrice: 2 }], apiKeys: [{ id: 'slot', label: '', key: 'fixture-key', enabled: true, weight: 1 }] });
+    const providerId = provider.id;
+    const other = previewStore.saveProvider({ name: 'other', baseUrl: endpoint });
+    const remote = { data: [{ id: 'kept', context_window: 9999 }, { id: 'selected', context_window: 131072,
+      max_output_tokens: 4096, capabilities: { tools: true, thinking: false }, inputPrice: 99 },
+      { id: 'role' }, { id: 'unused' }, { id: 'vectors', supported_endpoints: ['/v1/embeddings'] }] };
+    async function discover(body = remote, mutate = () => {}) {
+      const ready = new Promise(resolve => { received = resolve; });
+      const pending = invoke('provider.models', { providerId, previewOnly: true });
+      await ready;
+      mutate();
+      reply(body);
+      return pending;
+    }
+    fs.writeFileSync(settingsFile, '{}');
+    const before = fs.readFileSync(providerFile, 'utf8');
+    const preview = await discover();
+    assert(preview.ok);
+    assert.deepEqual(preview.models.map(m => m.id), ['kept', 'selected', 'role', 'unused']);
+    assert.deepEqual(preview.models[0], provider.models[0]);
+    assert.deepEqual(preview.candidateIds, ['selected', 'role', 'unused']);
+    assert.equal(typeof preview.discoveryToken, 'string');
+    assert(!JSON.stringify(preview).includes('fixture-key'));
+    assert.equal(fs.readFileSync(providerFile, 'utf8'), before);
+    assert.equal(fs.readFileSync(settingsFile, 'utf8'), '{}');
+    const noNew = await discover({ data: [{ id: 'kept', max_output_tokens: 5000 }] });
+    assert(noNew.ok); assert.deepEqual(noNew.candidateIds, []); assert.equal(noNew.discoveryToken, undefined);
+    const noChat = await discover({ data: [{ id: 'vectors', supported_endpoints: ['/v1/embeddings'] }] });
+    assert.equal(noChat.ok, false); assert.equal(noChat.discoveryToken, undefined);
+    assert.deepEqual(noChat.models, provider.models);
+    assert.equal(fs.readFileSync(providerFile, 'utf8'), before);
+    passed++; console.log('PASS Read-only discovery returns local models and new chat candidates without changing providers or legacy settings');
+
+    const add = (modelId, extra = {}) => invoke('provider.model.add', { providerId, modelId, discoveryToken: preview.discoveryToken, ...extra });
+    await assert.rejects(add('unknown'), /不匹配/);
+    await assert.rejects(add('kept'), /不匹配/);
+    await assert.rejects(add('selected', { providerId: other.id }), /不匹配/);
+    await assert.rejects(add('selected', { discoveryToken: '' }), /过期/);
+    assert.equal(fs.readFileSync(providerFile, 'utf8'), before);
+    const legacy = { id: 'gpt-5', inputPrice: 1.5 };
+    const records = JSON.parse(before);
+    records.find(p => p.id === providerId).models.push(legacy);
+    fs.writeFileSync(providerFile, JSON.stringify(records));
+    preview.models[1].contextWindow = 25;
+    preview.models[1].capabilities.tools = false;
+    assert.deepEqual(await add('selected', { contextWindow: 1, model: { id: 'selected', maxOutput: 2 } }), { ok: true });
+    const saved = previewStore.getProvider(providerId);
+    assert.deepEqual(saved.models, [provider.models[0], legacy, { id: 'selected', contextWindow: 131072, maxOutput: 4096, capabilities: { tools: true, thinking: false } }]);
+    const selectedFile = fs.readFileSync(providerFile, 'utf8');
+    await add('selected');
+    assert.equal(fs.readFileSync(providerFile, 'utf8'), selectedFile);
+    await add('role');
+    await invoke('provider.model.add', { providerId, modelId: 'manual', contextWindow: 5 });
+    assert.deepEqual(previewStore.getProvider(providerId).models.map(m => m.id), ['kept', 'gpt-5', 'selected', 'role', 'manual']);
+    assert.deepEqual(previewStore.getProvider(providerId).models.at(-1), { id: 'manual' });
+    previewStore.saveProvider({ id: providerId, models: [provider.models[0]] });
+    await assert.rejects(add('selected'), /已被删除/);
+    passed++; console.log('PASS Only trusted selected metadata is saved; a discovery supports retries and multiple roles without reviving deletions');
+
+    const changed = new AuroraStore(previewStore.dir);
+    changed.saveProvider({ id: providerId, enabled: false });
+    const requestCount = requests;
+    assert.equal((await invoke('provider.models', { providerId, previewOnly: true })).ok, false);
+    assert.equal(requests, requestCount);
+    await assert.rejects(add('unused'), /已停用/);
+    changed.saveProvider({ id: providerId, enabled: true });
+    const disabled = await discover(remote, () => changed.saveProvider({ id: providerId, enabled: false }));
+    assert.equal(disabled.ok, false); assert.equal(disabled.discoveryToken, undefined);
+    changed.saveProvider({ id: providerId, enabled: true, apiKeys: [{ ...provider.apiKeys[0], key: 'new-fixture' }] });
+    await assert.rejects(add('unused'), /连接配置已变化/);
+    assert.deepEqual(previewStore.getProvider(providerId).models, provider.models);
+    const refreshed = await discover();
+    fs.writeFileSync(settingsFile, JSON.stringify({ proxy: 'http://127.0.0.1:7890' }));
+    await assert.rejects(add('unused', { discoveryToken: refreshed.discoveryToken }), /连接配置已变化/);
+    fs.writeFileSync(settingsFile, '{}');
+    passed++; console.log('PASS Disabled providers, changed credentials and changed global proxy invalidate discovery or selection');
+
+    const now = Date.now;
+    try {
+      Date.now = () => now() + 31 * 60_000;
+      await assert.rejects(add('unused', { discoveryToken: refreshed.discoveryToken }), /过期/);
+    } finally { Date.now = now; }
+    for (let i = 0; i < 8; i++) await discover();
+    await assert.rejects(add('unused', { discoveryToken: refreshed.discoveryToken }), /过期/);
+    const late = await discover(remote, () => changed.saveProvider({ id: providerId, models: [] }));
+    assert(!late.models.some(m => m.id === 'kept'));
+    changed.deleteProvider(providerId);
+    await assert.rejects(add('unused', { discoveryToken: late.discoveryToken }), /已被删除/);
+    passed++; console.log('PASS Expired and evicted snapshots, deletions during discovery and deleted providers cannot restore models');
+  }
   const observed = [];
   const destination = http.createServer((request, response) => {
     observed.push(request.headers);
@@ -228,7 +332,7 @@ try {
     assert(!JSON.stringify(observed.at(-1)).includes('old-')); assert.equal(observed.length, 3);
     passed += 3; console.log('PASS origin isolation for full drafts, partial saves and explicit replacement credentials');
   } finally { destination.closeAllConnections(); await new Promise(resolve => destination.close(resolve)); }
-  async function checkPages(format, pageResponse, verify, suffix = '') {
+  async function checkPages(format, pageResponse, verify, suffix = '', previewOnly = false) {
     const pages = [];
     const upstream = http.createServer((request, response) => {
       const url = new URL(request.url, 'http://localhost');
@@ -243,12 +347,19 @@ try {
       const provider = store.saveProvider({ name: 'paged catalog', format,
         baseUrl: `http://127.0.0.1:${upstream.address().port}/relay${suffix}`, models: [{ id: 'kept', inputPrice: 3 }],
         apiKeys: [{ id: 'fixture', key: 'paging-fixture', label: '', enabled: true, weight: 1 }] });
-      const result = await fetchProviderModels({ store }, { providerId: provider.id });
+      const result = await fetchProviderModels({ store }, { providerId: provider.id, previewOnly });
       verify({ result, pages, saved: store.getProvider(provider.id).models });
       passed++;
     } finally { upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve)); }
   }
   const token = 'opaque/+&=?%';
+  await checkPages('openai-chat', () => ({ disconnect: true }), ({ result, saved }) => {
+    assert.equal(result.ok, false);
+    assert.equal(result.discoveryToken, undefined);
+    assert.deepEqual(result.models, [{ id: 'kept', inputPrice: 3 }]);
+    assert.deepEqual(saved, result.models);
+    assert.match(result.message, /网络|手动/);
+  }, '', true);
   await checkPages('openai-responses', page => ({ body: page === 1
     ? { data: [{ id: 'gpt-6', capabilities: { thinking: false } }], has_more: true, last_id: token }
     : { data: [{ id: 'gpt-6', max_input_tokens: 64000, max_output_tokens: 4000, capabilities: { thinking: true, tools: true } }] } }),

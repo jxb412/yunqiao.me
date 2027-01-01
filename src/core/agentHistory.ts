@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import type { AuroraStore } from './store/index.js';
 import type { AgentState } from './store/types.js';
 import { atomicWrite, readText, digest, type PlannedFile } from './agents/configFiles.js';
@@ -28,7 +29,7 @@ function validateSlice(value: unknown): asserts value is StateSlice {
     throw new Error('客户端连接记录无法校验');
 }
 export const clientHistoryContext = (deps: Deps) => normalizeHistoryContext(deps.historyContext ?? historyContext());
-export function clientConnectionRevision(deps: Deps): string {
+export function clientConnectionRevision(deps: Deps, expectedStates?: Record<string, AgentState>): string {
   const { providers, settings } = deps.store;
   const currentProviders = providers.read(), currentSettings = settings.read();
   // Verify the cached inputs against disk before using them to approve the plan.
@@ -39,8 +40,10 @@ export function clientConnectionRevision(deps: Deps): string {
     ...provider, apiKeys: provider.apiKeys.map(({ lastUsedAt, lastError, cooldownUntil, ...config }) => config),
   }));
   const { gatewayHost, gatewayPort, gatewayToken, proxy, lanShare, maskSecrets, autoTrimContext } = currentSettings;
+  const agents = identity(slice(deps.store.readAgentSnapshot().states));
+  if (expectedStates && agents !== identity(slice(expectedStates))) throw new Error('客户端连接记录在保存后发生变化');
   return digest(JSON.stringify([configuredProviders, { gatewayHost, gatewayPort, gatewayToken, proxy, lanShare, maskSecrets, autoTrimContext },
-    identity(slice(deps.store.readAgentSnapshot().states))]));
+    agents]));
 }
 const trusted = (configurationText?: string, onPrepared?: (info: ClientHistoryBackup) => Promise<void>, reservation?: ClientHistoryBackup) => ({
   ...(configurationText === undefined ? {} : { configurationText }), backupAll: true, includeSubagents: true, requireAll: true, preserveMissingSourceIndexes: true, preserveUnrepairableHistory: true,
@@ -132,7 +135,7 @@ function getConfigurationPath(): string {
   const home = process.env.AURORA_CLIENT_HOME ? path.join(process.env.AURORA_CLIENT_HOME, '.codex') : process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   return path.join(home, 'config.toml');
 }
-async function optionalHistory(deps: Deps, prepared: PreparedClientHistory) {
+async function optionalHistory(deps: Deps, prepared: PreparedClientHistory, revalidateConnection?: () => void) {
   const { configurationText, historyTargetProvider, historyTargetRequired } = prepared;
   const base = { backedUp: 0, indexBackedUp: 0, repaired: 0, unchanged: 0, preserved: 0, skipped: 0, skippedReasons: [] as string[], code: undefined as string | undefined, backupId: undefined as string | undefined, backupPath: undefined as string | undefined };
   if (historyTargetRequired && (!historyTargetProvider || getManagedHistoryTarget(configurationText) !== historyTargetProvider))
@@ -153,7 +156,7 @@ async function optionalHistory(deps: Deps, prepared: PreparedClientHistory) {
     }
     if (readText(path.join(ctx.home, 'config.toml')) !== configurationText) return { ...base, status: 'deferred' as const, message: '配置已保存；客户端随后更新了配置，历史保持不变。' };
     const input = { scope: 'all' as const, fixPaths: true, ...(historyTargetProvider ? { targetProvider: historyTargetProvider } : {}) };
-    const service = createHistoryRepairService(ctx, trusted(configurationText)), plan = await service.preview(input);
+    const service = createHistoryRepairService(ctx, { ...trusted(configurationText), revalidateConnection }), plan = await service.preview(input);
     if (!plan.ok || !('summary' in plan)) return { ...base, status: 'failed' as const, message: '配置已保存；历史检查暂未完成，可稍后重新处理历史。' };
     const result = await service.apply({ ...input, revision: plan.revision });
     if (!result.ok) return { ...base, status: 'failed' as const, backupId: result.backupId, backupPath: result.backup, message: '配置已保存；历史备份或修复暂未完成，可稍后在历史记录中重试。' };
@@ -161,9 +164,58 @@ async function optionalHistory(deps: Deps, prepared: PreparedClientHistory) {
       skippedReasons: [...new Set([...plan.items.filter(item => item.status === 'skipped').map(item => item.reason || '已备份并跳过'), ...plan.backupOnlyDatabases.map(entry => entry.reason)])].slice(0, 5), backupId: result.backupId, backupPath: result.backup, message: result.message };
   } catch { return { ...base, status: 'failed' as const, message: '配置已保存；历史处理暂未完成，可稍后重试。' }; }
 }
+// A new Codex commit supersedes all previous retries. Keep hashes only, never the
+// unredacted TOML, and always rebuild the history plan from the live files.
+interface HistoryRetry {
+  agentId: string; token: string; expires: number; running: boolean; revision: string;
+  files: { path: string; hash: string }[];
+}
+const historyRetries = new WeakMap<AuroraStore, HistoryRetry>();
+function retryRevision(deps: Deps, expectedStates?: Record<string, AgentState>): string {
+  const { home, sqliteHome } = clientHistoryContext(deps);
+  return digest(JSON.stringify([home, sqliteHome, historyLocation(deps.dataDir), clientConnectionRevision(deps, expectedStates)]));
+}
+function retryConfiguration(deps: Deps, retry: HistoryRetry): string {
+  if (historyRetries.get(deps.store) !== retry || retryRevision(deps) !== retry.revision) throw new Error('已保存的连接发生变化');
+  const { home } = clientHistoryContext(deps);
+  if (retry.files[0].path !== path.join(home, 'config.toml')) throw new Error('客户端目录发生变化');
+  const contents = retry.files.map(file => {
+    if (historyLocation(file.path) !== file.path) throw new Error('配置路径发生变化');
+    const text = readText(file.path);
+    if (digest(text) !== file.hash) throw new Error('配置内容发生变化');
+    return text;
+  });
+  return contents[0];
+}
+export async function retryClientHistory(deps: Deps, input: { agentId?: string; retryToken?: string }) {
+  const retry = historyRetries.get(deps.store);
+  const expired = { ok: false, message: '配置或连接已变化，或历史重试已失效。请在历史记录中检查并按需处理。' };
+  if (!retry || retry.agentId !== input.agentId || retry.token !== input.retryToken
+    || Object.keys(input).some(key => key !== 'agentId' && key !== 'retryToken')) return expired;
+  if (retry.running) return { ok: false, message: '客户端历史正在处理中，请等待完成。' };
+  retry.running = true;
+  let keep = false;
+  try {
+    if (Date.now() >= retry.expires) return expired;
+    const prepared = await prepareClientHistory(deps, retryConfiguration(deps, retry), false);
+    const history = await optionalHistory(deps, prepared, () => retryConfiguration(deps, retry));
+    if (history.code === 'CLIENT_HISTORY_BUSY') {
+      retryConfiguration(deps, retry);
+      keep = true;
+      return { ok: true, history: { ...history, retryToken: retry.token } };
+    }
+    return { ok: true, history };
+  } catch { return expired; }
+  finally {
+    retry.running = false;
+    if (!keep && historyRetries.get(deps.store) === retry) historyRetries.delete(deps.store);
+  }
+}
+
 /** Config/catalog/state commit atomically; optional history can never undo that success. */
 export async function applyClientHistory<T extends { ok: boolean; message: string; backup?: string }>(deps: Deps, options: {
   prepared: PreparedClientHistory;
+  retryAgentId?: string;
   files: Array<PlannedFile & { afterExisted?: boolean }>;
   commit: () => T;
   states: (result: T) => AgentState[];
@@ -172,6 +224,7 @@ export async function applyClientHistory<T extends { ok: boolean; message: strin
   const { prepared } = options, initial = deps.store.readAgentSnapshot(), stateBefore = clone(slice(initial.states));
   const recovery = recoveryOptions(deps, true);
   let committed: T | undefined;
+  let retry: HistoryRetry | undefined;
   const switched = await runClientHistorySwitch({
     ...recovery,
     snapshot: { files: options.files, stateBefore, stateAfter: stateBefore },
@@ -197,6 +250,14 @@ export async function applyClientHistory<T extends { ok: boolean; message: strin
         return { ...committed, ok: false, configApplied: true, partialConfig: false, pendingReapply: true, backup: committed.backup,
           message: `客户端配置已写入，但云桥连接记录未能保存；已保留配置，不会自动还原。可手动检查并恢复首次接入前的备份：${committed.backup || '备份目录中的配置清单'}` } as T;
       }
+      historyRetries.delete(deps.store);
+      if (options.retryAgentId) {
+        try {
+          retry = { agentId: options.retryAgentId, token: randomUUID(), expires: Date.now() + 5 * 60_000, running: false,
+            revision: retryRevision(deps, after), files: options.files.map(file => ({ path: historyLocation(file.path), hash: digest(file.after) })) };
+          historyRetries.set(deps.store, retry);
+        } catch { /* The connection is already saved. Only the optional retry is unavailable. */ }
+      }
       return committed;
     },
   });
@@ -208,7 +269,15 @@ export async function applyClientHistory<T extends { ok: boolean; message: strin
     ...(switched.canRebaseConfigBackup ? { canRebaseConfigBackup: true as const } : {}),
     ...(committed?.backup ? { backup: committed.backup } : {}), rolledBack: switched.rolledBack,
     recoveryRequired: switched.recoveryRequired, ...(switched.journalPath ? { recoveryPath: switched.journalPath } : {}) };
-  return { ...switched.result!, message: '客户端配置已保存，重新启动客户端后生效。', history: await optionalHistory(deps, prepared) };
+  const history = await optionalHistory(deps, prepared);
+  let retryToken: string | undefined;
+  if (retry && historyRetries.get(deps.store) === retry) {
+    if (history.code === 'CLIENT_HISTORY_BUSY') {
+      try { retryConfiguration(deps, retry); retryToken = retry.token; } catch { /* No retry after an external edit. */ }
+    }
+    if (!retryToken) historyRetries.delete(deps.store);
+  }
+  return { ...switched.result!, message: '客户端配置已保存，重新启动客户端后生效。', history: retryToken ? { ...history, retryToken } : history };
 }
 
 export function historyPreviewRevision(clientRevision: string | undefined, prepared: PreparedClientHistory, connectionRevision: string): string {
