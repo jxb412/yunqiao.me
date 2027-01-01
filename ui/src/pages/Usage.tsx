@@ -281,8 +281,8 @@ export default function Usage({ state }: PageProps) {
                     </td>
                     <td className="mono">{r.reasoningEffort || '—'}</td>
                     <td className="ellipsis">{r.providerName}</td>
-                    <td className="mono">{fmtNum(r.inputTokens)}</td>
-                    <td className="mono">{fmtNum(r.outputTokens)}{r.reasoningTokens != null && <div className="hint" style={{ whiteSpace: 'nowrap' }}>含推理 {fmtNum(r.reasoningTokens)}</div>}</td>
+                    <td className="mono"><span title={`输入：${r.inputTokens} Token`}>{fmtNum(r.inputTokens)}</span></td>
+                    <td className="mono"><span title={`输出：${r.outputTokens} Token`}>{fmtNum(r.outputTokens)}</span>{r.reasoningTokens != null && <div className="hint" style={{ whiteSpace: 'nowrap' }} title={`推理：${r.reasoningTokens} Token`}>含推理 {fmtNum(r.reasoningTokens)}</div>}</td>
                     <td className="mono">{r.cacheReadKnown || r.cacheRead > 0 ? fmtNum(r.cacheRead) : '—'} / {r.cacheWriteKnown || r.cacheWrite > 0 ? fmtNum(r.cacheWrite) : '—'}</td>
                     <td>{(r.cacheReadKnown || r.cacheRead > 0) && r.inputTokens > 0 ? `${Math.min(100, r.cacheRead / r.inputTokens * 100).toFixed(1)}%` : '—'}{r.estimated && <small> 估算</small>}</td>
                     <td className="mono">{r.latencyMs}ms</td>
