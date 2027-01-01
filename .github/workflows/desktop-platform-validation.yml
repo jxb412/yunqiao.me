@@ -92,6 +92,7 @@ jobs:
           python scripts/test-client-history-switch-ui.py
           python scripts/test-provider-balance-ui.py
           python scripts/test-usage-ui.py
+          python scripts/test-quick-setup-ui.py
           python scripts/test-membership-ui.py
           python scripts/test-routing-groups-ui.py
           python scripts/test-navigation-ui.py

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useModelDiscovery } from './useModelDiscovery';
 import PresetPicker from '../components/PresetPicker';
 import ClientRestart from '../components/ClientRestart';
 import { OfficialAccountDialog, officialKind } from '../components/OfficialAccount';
@@ -71,7 +72,7 @@ export default function Agents({ state, reload, go }: PageProps) {
       <div className="hero-copy"><span className="hero-label"><span className="dot on" />一个工作空间，连接更多可能</span><h2>喜欢的客户端，<br />配上合适的模型。</h2><p>国内、国际、本地模型，统一管理。<br />从下面选择一个客户端，开始你的第一次连接。</p><div className="hero-facts"><span><Ico name="shield" size={14} />配置自动备份</span><span><Ico name="route" size={14} />多供应商切换</span><span><Ico name="chat" size={14} />本地会话管理</span></div></div>
       <div className="connection-map" aria-hidden="true"><div className="map-label">你的工具</div><div className="map-clients"><span>✳ Claude</span><span>〉_ Codex</span><span>W WorkBuddy</span></div><div className="map-lines"><i /><i /><i /></div><div className="map-hub"><Ico name="route" size={25} /><b>云桥 AI</b></div><div className="map-lines right"><i /><i /><i /></div><div className="map-providers"><span><i style={{ background: '#566cda' }} />DeepSeek</span><span><i style={{ background: '#21947c' }} />OpenAI</span><span><i style={{ background: '#a77654' }} />Anthropic</span></div><div className="map-caption">客户端 · 供应商 · 模型</div></div>
     </section>}
-    <div className="onboarding-path"><div className="current"><span>1</span><div><b>选择客户端</b><small>你想使用什么工具</small></div></div><i>→</i><div><span>2</span><div><b>连接供应商</b><small>选择已有服务或添加新服务</small></div></div><i>→</i><div><span>3</span><div><b>选择模型</b><small>按能力和需求自由选择</small></div></div><i>→</i><div><span>4</span><div><b>应用并重启</b><small>自动备份，加载新配置</small></div></div></div>
+    <div className="onboarding-path"><div className="current"><span>1</span><div><b>选择客户端</b><small>找到你使用的工具</small></div></div><i>→</i><div><span>2</span><div><b>选择供应商和模型</b><small>获取列表或手动输入模型 ID</small></div></div><i>→</i><div><span>3</span><div><b>保存配置</b><small>支持自动接入时先备份再写入</small></div></div></div>
     <div className="section-heading"><h2>选择一个客户端 <span>{state.agentCatalog.length}</span></h2><span className="muted">已接入 {connected} 个 · 已启用 {state.providers.filter(p => p.enabled).length} 家供应商</span></div>
     <div className="filter-bar"><div className="segments">{FILTERS.map(([id, name]) => <button className={filter === id ? 'selected' : ''} key={id} onClick={() => setFilter(id)}>{name}</button>)}</div><div className="search-input"><Ico name="search" size={15} /><input aria-label="搜索客户端" value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索客户端…" /></div></div>
     <div className="client-grid">{clients.map(a => {
@@ -107,18 +108,24 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   const officialAvailable = codex && !!state.codexCoexist?.identity.available;
   const officialModels = (state.codexCoexist?.models || []).filter(m => m.official).map(m => ({ id: m.upstreamModel, displayName: m.displayName, contextWindow: m.contextWindow }));
   const officialProvider: Provider | undefined = officialAvailable ? { id: 'official', name: 'ChatGPT 官方账号', format: 'openai-responses', baseUrl: 'https://chatgpt.com/backend-api/codex', apiKeys: [], models: officialModels, enabled: officialModels.length > 0, priority: 0, createdAt: '', updatedAt: '' } : undefined;
+  const [justSaved, setJustSaved] = useState<Provider>();
   const choices = [...(officialProvider ? [officialProvider] : []), ...state.providers];
+  // reload() publishes via startTransition and may fail even after a successful save.
+  const published = !!justSaved && choices.some(p => p.id === justSaved.id);
+  if (justSaved && !published) choices.push(justSaved);
+  useEffect(() => { if (published) setJustSaved(undefined); }, [published]);
   const [resume] = useState(() => reuse ? reusableRelay(state, agent.id)?.choice : undefined);
   const initial = resume || previous;
   const [step, setStep] = useState(resume ? 1 : 0);
-  const [providerId, setProviderId] = useState(initial?.providerId || choices.find(p => p.enabled)?.id || '');
-  const [authMode, setAuthMode] = useState<'api' | 'coexist'>(initial?.authMode || (initial?.mode !== 'direct' && officialAvailable && officialModels.length > 0 ? 'coexist' : 'api'));
+  const [providerId, setProviderId] = useState(() =>
+    choices.find(p => p.enabled && p.id === initial?.providerId)?.id || choices.find(p => p.enabled)?.id || '');
+  const [authMode, setAuthMode] = useState<'api' | 'coexist'>(initial?.mode !== 'direct' && officialAvailable && officialModels.length > 0 ? initial?.authMode || 'coexist' : 'api');
   const [mode, setMode] = useState<'gateway' | 'direct'>(initial?.mode === 'direct' ? 'direct' : 'gateway');
   const previouslyManaged = !!(previous?.connected || previous?.pendingReapply);
   const [permissionMode, setPermissionMode] = useState<'preserve' | 'full-access'>(previouslyManaged ? previous?.permissionMode || 'preserve' : 'preserve');
   const [skipOnboarding, setSkipOnboarding] = useState(previouslyManaged && previous?.skipOnboarding === true);
-  const [model, setModel] = useState(initial?.model || '');
-  const [roleModels, setRoleModels] = useState<Record<string, string>>(initial?.modelMap || {});
+  const [model, setModel] = useState(initial?.providerId === providerId ? initial?.model || '' : '');
+  const [roleModels, setRoleModels] = useState<Record<string, string>>(initial?.providerId === providerId ? initial?.modelMap || {} : {});
   const [manualModel, setManualModel] = useState(false);
   const [creating, setCreating] = useState(!!window.aurora && !choices.some(p => p.enabled));
   const presets = state.presets;
@@ -134,6 +141,32 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   const [claudeLocations, setClaudeLocations] = useState<{ id: string; source: 'standard' | 'msix'; root: string }[]>([]);
   const [claudeLocation, setClaudeLocation] = useState('');
   const [result, setResult] = useState<any>(null);
+  const [repairingHistory, setRepairingHistory] = useState(false);
+  const retryToken = codex && window.aurora && result?.history?.code === 'CLIENT_HISTORY_BUSY' ? result.history.retryToken : undefined;
+  useEffect(() => {
+    if (!retryToken || clientActionActive) return;
+    let active = true;
+    let timer: number;
+    let attempts = 0;
+    async function retry() {
+      setRepairingHistory(true);
+      let history;
+      try {
+        const response = await call('agent.history.retry', { agentId: agent.id, retryToken });
+        history = response.ok ? response.history : { status: 'deferred', message: response.message };
+      } catch { history = { status: 'deferred', message: '历史暂未处理，请稍后在历史会话中检查。' }; }
+      if (!active) return;
+      setRepairingHistory(false);
+      if (history?.code === 'CLIENT_HISTORY_BUSY' && history.retryToken === retryToken && ++attempts < 24) {
+        timer = window.setTimeout(retry, 5000);
+        return;
+      }
+      setResult((current: any) => current?.history?.retryToken === retryToken
+        ? { ...current, history: { ...history, retryToken: undefined } } : current);
+    }
+    timer = window.setTimeout(retry, 5000);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [agent.id, retryToken, clientActionActive]);
   const [stateRefreshFailed, setStateRefreshFailed] = useState(false);
   const [stateRefreshBusy, setStateRefreshBusy] = useState(false);
   const [partialConfigFailure, setPartialConfigFailure] = useState<any>(null);
@@ -148,7 +181,11 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   const toast = useToast();
   const provider = choices.find(p => p.id === providerId);
   const desktopClaude = agent.id === 'claude-desktop';
-  const providerModels = provider?.models || [];
+  const quickSetup = !!window.aurora && support === 'automatic';
+  const quickPage = quickSetup && step === 0 && !creating;
+  const discovery = useModelDiscovery(provider, state.settings.proxy, quickPage && !provider?.models.length);
+  const providerModels = discovery.models;
+  const [rebuildDamaged, setRebuildDamaged] = useState(true);
   const availableModels = desktopClaude ? providerModels.filter(m => isClaudeDesktopModel(m.id)) : providerModels;
   const excludedModels = providerModels.length - availableModels.length;
   const catalogSelection = availableModels.some(m => m.id === model) ? model : '';
@@ -157,7 +194,7 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   const modelIssue = desktopClaude && chosenModel && !isClaudeDesktopModel(chosenModel) ? 'Claude Desktop 需要包含 Claude 型号的模型 ID 或供应商路由。' : '';
   const [editingModel, setEditingModel] = useState<string>();
   const displayModel = editingModel ?? chosenModel;
-  const selectedModel = provider?.models.find(m => m.id === displayModel)
+  const selectedModel = providerModels.find(m => m.id === displayModel)
     ?? (provider && displayModel && providerId !== 'official'
       ? applyContextDefaults(fillModelMetadata({ id: displayModel }, matchingPreset(provider, presets)?.models.find(m => m.id === displayModel)))
       : undefined);
@@ -186,8 +223,10 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   const payload = { agentId: agent.id, providerId, model: chosenModel, mode: connectionMode, authMode: selectedAuthMode, permissionMode: canSetPermissions ? permissionMode : 'preserve', skipOnboarding: agent.id === 'claude-code' && skipOnboarding,
     ...(agent.id === 'claude-desktop' && claudeLocation ? { claudeLocation } : {}),
     ...(Object.keys(modelMap).length ? { modelMap } : {}) };
-  const testRevision = JSON.stringify([provider?.name, provider?.enabled, provider?.baseUrl, provider?.format, provider?.proxy, provider?.headers, provider?.apiKeys, state.settings.proxy, state.gatewayUrl, state.settings.gatewayHost, state.settings.gatewayPort, state.settings.gatewayToken]);
+  const testRevision = JSON.stringify([provider?.name, provider?.enabled, provider?.baseUrl, provider?.format, provider?.proxy, provider?.headers, provider?.apiKeys?.map(k => [k.id, k.enabled, k.key, k.hasKey, k.weight]), state.settings.proxy, state.gatewayUrl, state.settings.gatewayHost, state.settings.gatewayPort, state.settings.gatewayToken]);
   const previewScope = JSON.stringify([payload, testRevision]);
+  const latestScope = useRef(previewScope);
+  React.useLayoutEffect(() => { latestScope.current = previewScope; }, [previewScope]);
   const preview = review?.scope === previewScope ? review : null;
   const rebuilding = preview?.files?.some((file: any) => file.rebuilt === true);
   const historyPreview = codex ? preview?.history : undefined;
@@ -208,6 +247,16 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
     }
   }, [mode, directIssue]);
   async function run(task: () => Promise<void>) { if (running.current) return; running.current = true; setBusy(true); setError(''); try { await task(); } catch (e: any) { setError(e.message || String(e)); } finally { running.current = false; setBusy(false); } }
+  function selectProvider(next: Provider, created = false) {
+    if (next.id !== providerId || created) {
+      setRoleModels({}); setModel(next.models[0]?.id || ''); setManualModel(false); setEditingModel(undefined);
+    }
+    setProviderId(next.id);
+    if (next.id === 'official') { setAuthMode('coexist'); setMode('gateway'); }
+    if (quickSetup && next.id !== 'official') discovery.fetch(next.id, created);
+    else discovery.clear();
+    clearSelectionFeedback(); setError('');
+  }
   async function saveNew() {
     if (!draft.name?.trim()) throw new Error('请填写供应商名称');
     try { const u = new URL(draft.baseUrl || ''); if (!['http:', 'https:'].includes(u.protocol)) throw new Error(); } catch { throw new Error('请填写有效的 http(s) API 地址'); }
@@ -215,6 +264,12 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
     const models = modelIds.split(/[\r\n,，]+/).map(id => id.trim()).filter(Boolean).map(id => preset?.models.find(m => m.id === id) || { id });
     const saved = await call<Provider>('provider.save', { ...draft, models, enabled: true, apiKeys: [{ id: crypto.randomUUID(), label: '默认密钥', key: key.trim(), enabled: true, weight: 1 }], priority: 10 });
     // Keep the saved identity even if discovery or the subsequent state refresh fails.
+    if (quickSetup) {
+      setJustSaved(saved); setDraft(NEW_PROVIDER); setKey(''); setModelIds('');
+      selectProvider(saved, true); setCreating(false);
+      void reload().catch(() => false);
+      return;
+    }
     setDraft(saved);
     let discovered: any = null;
     if (key.trim() || !models.length) {
@@ -230,17 +285,44 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
     if (!provider?.enabled) throw new Error('供应商已删除或停用，请返回上一步重新选择。');
     if (missingRole) throw new Error(missingRole[0] + ' 对应的模型已不在供应商目录中，请重新选择或改为跟随默认模型。');
     if (modelIssue) throw new Error(modelIssue);
-    if (manualModel && providerId !== 'official' && provider && !provider.models.some(m => m.id === chosenModel)) {
+    if (!chosenModel) throw new Error('请选择模型或手动填写模型 ID。');
+    if (providerId === 'official') return;
+    const missing = [...new Set([chosenModel, ...Object.values(modelMap)])].filter(id => !provider.models.some(m => m.id === id));
+    for (const modelId of missing) {
       if (!window.aurora) throw new Error('请在电脑端先保存此模型 ID');
-      await call('provider.model.add', { providerId: provider.id, modelId: chosenModel });
-      await reload();
+      const manual = manualModel && modelId === chosenModel;
+      if (!manual && !discovery.token) throw new Error('模型已变化，请重新获取模型列表。');
+      const saved = await call('provider.model.add', { providerId, modelId, ...(!manual ? { discoveryToken: discovery.token } : {}) });
+      if (saved?.ok === false) throw new Error(saved.message || '模型保存失败');
     }
+    if (missing.length) await reload().catch(() => false);
   }
-  async function prepare(backupRecoveryToken?: string) {
+  async function prepare(backupRecoveryToken?: string, quick = false) {
+    const checkSelection = () => {
+      if (!alive.current || latestScope.current !== previewScope) throw new Error('连接参数已变化，请核对当前选择后再保存。');
+    };
     await ensureSelectedModel();
-    const selection = backupRecoveryToken ? { ...payload, backupRecoveryToken } : payload;
+    checkSelection();
+    if (quick && connectionMode === 'gateway' && state.gateway?.running === false && !state.settings.lanShare
+      && ['127.0.0.1', '::1', 'localhost'].includes(state.settings.gatewayHost)) {
+      // The main process rechecks the listener after any queued changes.
+      // An offline gateway must not block saving ordinary API configurations.
+      try { await call('gateway.start', { localOnlyIfStopped: true }); } catch { /* connect reports the live status */ }
+      checkSelection();
+    }
+    let selection = { ...payload, ...(quick ? { quickSetup: true } : {}), ...(backupRecoveryToken ? { backupRecoveryToken } : {}) };
     setBackupOffer(null);
-    const r = await call('agent.preview', selection);
+    let r = await call('agent.preview', selection);
+    checkSelection();
+    // Only retry a read-only plan, never a write. Recovery tokens bind the
+    // selection and the original file contents to the second preview.
+    const rebuild = quick && rebuildDamaged && !r.ok && r.canRebuildConfig === true && !r.configApplied
+      && !r.partialConfig && !r.pendingReapply && typeof r.backupRecoveryToken === 'string' && !!r.backupRecoveryToken;
+    if (rebuild) {
+      selection = { ...selection, backupRecoveryToken: r.backupRecoveryToken };
+      r = await call('agent.preview', selection);
+      checkSelection();
+    }
     if (!r.ok) {
       if (agent.id === 'claude-desktop' && Array.isArray(r.claudeLocations)) {
         setClaudeLocations(r.claudeLocations);
@@ -249,7 +331,14 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
       if (typeof r.backupRecoveryToken === 'string') setBackupOffer({ token: r.backupRecoveryToken, scope: previewScope, rebuild: r.canRebuildConfig === true });
       throw new Error(r.message || '无法生成配置预览');
     }
-    setBackupOffer(null); setPreview({ ...r, selection, scope: previewScope }); setStep(2);
+    const plan = { ...r, selection, scope: previewScope };
+    if (quick) {
+      if (typeof r.revision !== 'string' || !r.revision || !r.files?.length) throw new Error('配置内容尚未核对，请打开高级配置重新预览。');
+      if (!!rebuild !== r.files.some((f: any) => f.rebuilt === true)) throw new Error('待重建的配置已变化，请打开高级配置重新预览。');
+      await apply(plan);
+      return;
+    }
+    setBackupOffer(null); setPreview(plan); setStep(2);
   }
   async function recoverDesktop(operation: 'detect' | 'select') {
     const priorError = error;
@@ -272,18 +361,20 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
       if (alive.current) await prepare();
     } finally { if (alive.current) setRecoveryOperation(null); }
   }
-  async function apply() {
+  async function apply(plan = preview) {
     let r: any;
     try {
-      r = await call('agent.connect', { ...preview.selection, revision: preview.revision });
+      r = await call('agent.connect', { ...plan.selection, revision: plan.revision });
       if (!r.ok) {
         if (r.configApplied === true) setPartialConfigFailure(r);
         setBackupOffer(typeof r.backupRecoveryToken === 'string' ? { token: r.backupRecoveryToken, scope: previewScope, rebuild: false } : null);
         throw new Error(r.message || '应用失败');
       }
     }
-    catch (error) { setPreview(null); setStep(1); throw error; }
-    setResult(r);
+    catch (error) { setPreview(null); setStep(plan.selection.quickSetup ? 0 : 1); throw error; }
+    setResult({ ...r, savedModel: plan.selection.model, savedProvider: provider?.name,
+      rebuilt: plan.files?.filter((f: any) => f.rebuilt).map((f: any) => f.path),
+      notices: plan.selection.quickSetup ? plan.warnings : [] });
     let refreshed = false;
     try { refreshed = await reload(); } catch { /* Keep the committed configuration visible. */ }
     setStateRefreshFailed(!refreshed);
@@ -298,9 +389,20 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
   }
   if (support === 'unsupported' && !codingDesktop) return <Modal title={agent.name} sub="客户端兼容性说明" onClose={onClose} foot={<><Btn onClick={onClose}>关闭</Btn>{agent.docsUrl && <Btn variant="primary" onClick={() => call('app.openExternal', { url: agent.docsUrl })}>打开官方说明 ↗</Btn>}</>}><div className="compatibility-info"><ClientMark id={agent.id} name={agent.name} /><h2>通过官方账号使用此客户端</h2><p>{agent.supportNote || agent.description}</p><p>如需自定义供应商，可选择支持自定义 API 的编程客户端或 API 工具。</p></div></Modal>;
   if (signIn) return <OfficialAccountDialog kind={officialKind(agent.id)!} agentId={agent.id} state={state} reload={reload} onClose={onClose} />;
-  return <Modal title={`配置 ${agent.name}`} sub="选择供应商和模型，预览后再应用到客户端。" onClose={() => { if (!busy && !clientActionActive) onClose(); }} width={800} foot={<div style={{ width: '100%', minWidth: 0 }}>
-    <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 }}><Btn variant="ghost" disabled={busy || clientActionActive} onClick={onClose}>{result ? '完成' : '取消'}</Btn>{!result && step > 0 && <Btn disabled={busy} onClick={() => { setStep(step - 1); clearSelectionFeedback(); setError(''); }}>上一步</Btn>}{!result && step === 0 && <Btn variant="primary" disabled={busy || (!creating && !provider?.enabled)} onClick={() => run(async () => { if (creating) await saveNew(); else setStep(1); })}>{busy ? '保存中…' : creating ? '保存并选模型 →' : '下一步：选择模型 →'}</Btn>}{!result && step === 1 && <Btn variant="primary" disabled={busy || connectionTestActive || !chosenModel || !!modelIssue} onClick={() => run(prepare)}>{busy ? '生成预览…' : '预览配置 →'}</Btn>}{!result && step === 2 && preview && support === 'automatic' && <Btn variant="primary" disabled={busy} onClick={() => run(apply)}>{busy ? '正在保存配置…' : rebuilding ? '备份并全新写入' : '保存配置'}</Btn>}</div></div>}>
-    <div className="wizard-steps">{['连接供应商', '选择模型', '预览并应用'].map((name, i) => <div key={name} className={step === i ? 'active' : step > i ? 'done' : ''}><span>{step > i ? '✓' : i + 1}</span>{name}</div>)}</div>
+  return <Modal title={`配置 ${agent.name}`} sub={result ? '配置已保存' : quickSetup && step === 0 ? '选择供应商和模型即可保存。需要查看差异或测试连接时，可打开高级配置。' : '选择供应商和模型，预览后再应用到客户端。'} onClose={() => { if (!busy && !clientActionActive && !repairingHistory) onClose(); }} width={800} foot={<div style={{ width: '100%', minWidth: 0 }}>
+    <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8 }}>
+      <Btn variant="ghost" disabled={busy || clientActionActive || repairingHistory} onClick={onClose}>{result ? '完成' : '取消'}</Btn>
+      {!result && step > 0 && <Btn disabled={busy || connectionTestActive || clientActionActive} onClick={() => { setStep(step - 1); clearSelectionFeedback(); setError(''); }}>上一步</Btn>}
+      {!result && quickPage && <>
+        <Btn disabled={busy || !provider?.enabled} onClick={() => { clearSelectionFeedback(); setError(''); setStep(1); }}>高级配置</Btn>
+        <Btn variant="primary" disabled={busy || !provider?.enabled || !chosenModel || !!modelIssue || !!missingRole || !!partialConfigFailure || (!!claudeLocations.length && !claudeLocation)}
+          onClick={() => run(() => prepare(undefined, true))}>{busy ? '正在保存配置…' : '保存并应用'}</Btn>
+      </>}
+      {!result && !quickPage && step === 0 && <Btn variant="primary" disabled={busy || (!creating && !provider?.enabled)} onClick={() => run(async () => { if (creating) await saveNew(); else setStep(1); })}>{busy ? '保存中…' : creating ? quickSetup ? '保存并获取模型 →' : '保存并选模型 →' : '下一步：选择模型 →'}</Btn>}
+      {!result && step === 1 && <Btn variant="primary" disabled={busy || connectionTestActive || clientActionActive || !chosenModel || !!modelIssue} onClick={() => run(prepare)}>{busy ? '生成预览…' : '预览配置 →'}</Btn>}
+      {!result && step === 2 && preview && support === 'automatic' && <Btn variant="primary" disabled={busy} onClick={() => run(apply)}>{busy ? '正在保存配置…' : rebuilding ? '备份并全新写入' : '保存配置'}</Btn>}
+    </div></div>}>
+    {!result && !(quickSetup && step === 0) && <div className="wizard-steps">{['连接供应商', '选择模型', '预览并应用'].map((name, i) => <div key={name} className={step === i ? 'active' : step > i ? 'done' : ''}><span>{step > i ? '✓' : i + 1}</span>{name}</div>)}</div>}
     {(error || partialConfigFailure?.configApplied && !result) && <div className="notice warning" role="alert">{error}
       {partialConfigFailure?.configApplied === true && <div className="config-preview" role="status">
         <p><b>{partialConfigFailure.partialConfig ? '客户端配置可能已部分写入，云桥没有自动恢复。' : '客户端配置已经写入，但云桥连接记录未完成保存。'}</b>{partialConfigFailure.partialConfig ? '' : '云桥不会自动回滚已写入配置。'}请先退出目标客户端并保留备份。需要恢复时，对照已写入文件清单和备份记录，手动将原文件副本复制回对应位置；不要重复提交配置。</p>
@@ -310,15 +412,15 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
         {partialConfigFailure.partialConfig && <p>清单中 backup 为 null 且 originalAbsent 为 true 的文件在接入前不存在。请先核对是否有新内容，再决定是否将它移出配置目录。重新配置前请记下本次清单位置。</p>}
         {partialConfigFailure.pendingReapply === true && <p>云桥连接记录尚未完成保存。检查或手动恢复配置后，请重新检测客户端状态，再预览并应用。</p>}
       </div>}
-      {step === 1 && backupOffer?.scope === previewScope && <div>
+      {(step === 1 || quickPage) && backupOffer?.scope === previewScope && <div>
         {backupOffer.rebuild
           ? <p>可以为无法合并的文件生成全新配置。先查看预览，确认保存时才会备份和写入。</p>
           : <p>若要沿用当前配置，可另建恢复点。旧备份文件会保留。今后恢复本轮接入时，将还原到这次保存前的配置。</p>}
         <Btn disabled={busy || connectionTestActive} onClick={() => run(() => prepare(backupOffer.token))}>{backupOffer.rebuild ? '预览全新配置' : '备份当前配置并重新预览'}</Btn>
       </div>}
     </div>}
-    <fieldset disabled={busy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-    {result ? <div className="connection-success"><span><Ico name="check" size={32} /></span><h2>配置已保存，重启客户端后生效</h2>{result.message && result.message !== '配置已保存，重启客户端后生效' && <p>{result.message}</p>}{partialConfigFailure?.backup && partialConfigFailure.backup !== result.backup && <details className="config-preview"><summary>查看此前部分写入时的备份清单</summary><p className="mono muted">{partialConfigFailure.backup}</p></details>}{result.backup && <details className="config-preview"><summary>查看配置备份清单位置</summary><p className="mono muted">{result.backup}</p></details>}{stateRefreshFailed && <div className="notice warning" role="alert"><span>配置已保存，但页面状态暂未刷新。可以重试读取当前状态，无需重复提交配置。</span><Btn size="sm" disabled={stateRefreshBusy} onClick={() => void refreshCommittedState()}>{stateRefreshBusy ? '正在读取…' : '重试读取状态'}</Btn></div>}{codex && result.history && <details className="config-preview" aria-label="历史会话处理结果"><summary>{result.history.status === 'completed' ? '历史处理已完成 · 查看详情' : result.history.status === 'failed' ? '历史处理未完成 · 配置已保存' : '历史稍后处理 · 配置已保存'}</summary><div role="status">
+    <fieldset className={quickPage ? 'quick-setup' : undefined} disabled={busy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+    {result ? <div className="connection-success"><span><Ico name="check" size={32} /></span><h2>配置已保存，重启客户端后生效</h2>{result.message && result.message !== '配置已保存，重启客户端后生效' && <p>{result.message}</p>}{result.rebuilt?.length > 0 && <div className="notice warning">已备份并重建无法合并的文件。原文件的设置保留在备份中。{result.rebuilt.join('、')}</div>}{result.notices?.map((notice: string, index: number) => <p className="hint" key={index}>{notice}</p>)}{partialConfigFailure?.backup && partialConfigFailure.backup !== result.backup && <details className="config-preview"><summary>查看此前部分写入时的备份清单</summary><p className="mono muted">{partialConfigFailure.backup}</p></details>}{result.backup && <details className="config-preview"><summary>查看配置备份清单位置</summary><p className="mono muted">{result.backup}</p></details>}{stateRefreshFailed && <div className="notice warning" role="alert"><span>配置已保存，但页面状态暂未刷新。可以重试读取当前状态，无需重复提交配置。</span><Btn size="sm" disabled={stateRefreshBusy} onClick={() => void refreshCommittedState()}>{stateRefreshBusy ? '正在读取…' : '重试读取状态'}</Btn></div>}{retryToken && <p role="status">{repairingHistory ? '正在检查历史会话…' : '请先退出使用此配置的 Codex CLI 和桌面客户端。保持本页打开，云桥将在两分钟内自动重试历史修复。'}</p>}{codex && result.history && <details className="config-preview" aria-label="历史会话处理结果"><summary>{result.history.status === 'completed' ? '历史处理已完成 · 查看详情' : result.history.status === 'failed' ? '历史处理未完成 · 配置已保存' : '历史稍后处理 · 配置已保存'}</summary><div role="status">
       {result.history.status === 'completed' ? <>
         <p>已备份 {result.history.backedUp} 个会话文件{typeof result.history.indexBackedUp === 'number' ? `和 ${result.history.indexBackedUp} 个索引数据库` : ''}。</p>
         <p>已修复 {result.history.repaired} 个会话，{result.history.unchanged} 个无需修改。</p>
@@ -328,22 +430,24 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
         {result.history.skippedReasons?.length > 0 && <details><summary>查看未修复原因</summary>{result.history.skippedReasons.map((reason: string, index: number) => <p key={index}>{reason}</p>)}</details>}
       </> : <p>{result.history.message || '历史处理暂未完成，已保存的客户端配置不受影响。'}</p>}
       {result.history.backupPath && <details><summary>{result.history.status === 'completed' ? '查看历史备份位置' : '查看历史处理记录位置'}</summary><p className="mono muted">{result.history.backupPath}</p></details>}
-    </div></details>}{payload.authMode === 'coexist' && <p>重启客户端后，在模型菜单选择“官方”或对应供应商。切换服务建议新建会话，避免不同供应商的加密上下文不兼容。</p>}<div className="review-summary"><b>{provider?.name}</b><span>→</span><code>{chosenModel}</code></div>{result.path && <p className="mono muted">{result.path}</p>}</div> : <>
+    </div></details>}{payload.authMode === 'coexist' && <p>重启客户端后，在模型菜单选择“官方”或对应供应商。切换服务建议新建会话，避免不同供应商的加密上下文不兼容。</p>}<div className="review-summary"><b>{result.savedProvider}</b><span>→</span><code>{result.savedModel}</code></div>{result.path && <p className="mono muted">{result.path}</p>}</div> : <>
       {step === 0 && <>
+        <div className="account-options">
         {window.aurora && officialKind(agent.id) && <button className="official-shortcut" disabled={busy} onClick={() => setSignIn(true)}><Ico name="user" size={15} />{previouslyManaged ? '切回官方账号' : '官方账号登录'}<span className="grow" />无需 API 密钥 →</button>}
-        {codex && <div className="notice"><Ico name="user" size={18} /><div className="grow"><b>官方账号与第三方模型</b><p>{officialAvailable ? '已检测到官方登录。共存模式保留账号身份，并在同一模型菜单中显示官方与第三方模型。' : state.codexCoexist?.identity.message || '登录官方客户端后，可在这里开启账号与第三方模型共存。'}</p>{officialAvailable && <label className="checkbox-label"><input type="checkbox" aria-label="保留官方账号并与第三方模型共存" checked={authMode === 'coexist' || providerId === 'official'} disabled={providerId === 'official'} onChange={e => { setAuthMode(e.target.checked ? 'coexist' : 'api'); if (e.target.checked) setMode('gateway'); clearSelectionFeedback(); }} />保留官方账号并与第三方模型共存</label>}<p className="hint">{authMode === 'coexist' || providerId === 'official' ? '共存模式保留官方账号身份；第三方服务仅使用你配置的供应商密钥。' : 'API 模式保留官方登录文件，但桌面账号显示可能变化，官方聊天及云功能可能暂不可用；需要这些功能时，请使用共存模式。'}</p></div></div>}
+        {codex && <div className="notice"><Ico name="user" size={18} /><div className="grow">{officialAvailable && <label className="checkbox-label"><input type="checkbox" aria-label="保留官方账号并与第三方模型共存" checked={authMode === 'coexist' || providerId === 'official'} disabled={providerId === 'official'} onChange={e => { setAuthMode(e.target.checked ? 'coexist' : 'api'); if (e.target.checked) setMode('gateway'); clearSelectionFeedback(); }} />保留官方账号并与第三方模型共存</label>}<p className="hint">{authMode === 'coexist' || providerId === 'official' ? '共存模式保留官方账号身份；第三方服务仅使用你配置的供应商密钥。' : 'API 模式保留官方登录文件，但桌面账号显示可能变化，官方聊天及云功能可能暂不可用；需要这些功能时，请使用共存模式。'}</p></div></div>}
+        </div>
         {codex && authMode === 'coexist' && state.codexCoexist?.warnings.map((message, i) => <div className="notice warning" key={i}>{message}</div>)}
         {!window.aurora && !state.providers.some(p => p.enabled) && <div className="notice">请先在电脑桌面端添加并启用供应商，再从这里选择客户端连接。</div>}
-        <div className="wizard-toggle"><button className={!creating ? 'selected' : ''} disabled={!choices.length} onClick={() => setCreating(false)}>使用已有供应商</button><button className={creating ? 'selected' : ''} disabled={!window.aurora} onClick={() => setCreating(true)}><Ico name="plus" size={14} />添加供应商</button></div>
+        <div className="wizard-toggle"><button className={!creating ? 'selected' : ''} disabled={!choices.length} onClick={() => setCreating(false)}>使用已有供应商</button><button className={creating ? 'selected' : ''} disabled={!window.aurora} onClick={() => { setCreating(true); discovery.clear(); setError(''); }}><Ico name="plus" size={14} />添加供应商</button></div>
         {creating ? <div className="provider-inline-form">
           <Field label="从厂商预设开始" hint={catalogStatus}><PresetPicker presets={presets} value={draft.presetId} onChange={p => { setKey(''); if (!p) { setDraft(NEW_PROVIDER); setModelIds(''); return; } setDraft({ name: p.nameZh || p.name, presetId: p.id, baseUrl: p.baseUrl, format: p.format, models: p.models, color: p.color, icon: p.icon }); setModelIds(p.models.map(m => m.id).join('\n')); }} /></Field>
           <div className="grid cols-2"><Field label="供应商名称"><input aria-label="供应商名称" className="input" value={draft.name || ''} onChange={e => setDraft({ ...draft, name: e.target.value })} placeholder="例如：我的 DeepSeek" /></Field><Field label="API 协议"><select aria-label="API 协议" className="select" value={draft.format} onChange={e => setDraft({ ...draft, format: e.target.value as any })}>{Object.entries(PROTOCOL_TEXT).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></Field></div>
           <Field label="API 地址"><input aria-label="API 地址" className="input mono" value={draft.baseUrl || ''} onChange={e => setDraft({ ...draft, baseUrl: e.target.value })} placeholder="填写供应商提供的 API 地址" /></Field>
           <Field label="API Key" hint="密钥只保存在本机；无需认证的本地服务可以留空。"><input aria-label="API Key" className="input mono" type="password" autoComplete="off" value={key} onChange={e => setKey(e.target.value)} placeholder="输入你的 API Key" /></Field>
           <Field label="模型 ID" hint="保存后会尝试同步模型，并保留这里填写的模型。手动填写时每行一个，或用逗号分隔。"><textarea aria-label="模型 ID" className="textarea mono" rows={3} value={modelIds} onChange={e => setModelIds(e.target.value)} placeholder="留空自动读取，或填写实际模型 ID" /></Field>
-        </div> : <div className="provider-choices">{choices.map(p => <button className={`provider-choice ${providerId === p.id ? 'selected' : ''}`} key={p.id} disabled={!p.enabled} onClick={() => { if (p.id !== providerId) setRoleModels({}); setProviderId(p.id); setModel(p.models[0]?.id || ''); setManualModel(false); if (p.id === 'official') { setAuthMode('coexist'); setMode('gateway'); } clearSelectionFeedback(); }}><span className="vendor-avatar" style={{ color: p.color || 'var(--accent)' }}>{p.name.slice(0, 1)}</span><div><b>{p.name}</b><small>{p.id === 'official' ? '使用官方登录 · ' : ''}{p.models.length} 个模型 · {PROTOCOL_TEXT[p.format]}{!p.enabled ? p.id === 'official' ? ' · 请先在官方客户端加载模型' : ' · 已停用' : ''}</small></div><span className="choice-radio">{providerId === p.id ? '●' : '○'}</span></button>)}</div>}
+        </div> : <div className="provider-choices">{choices.map(p => <button className={`provider-choice ${providerId === p.id ? 'selected' : ''}`} key={p.id} disabled={!p.enabled} onClick={() => selectProvider(p)}><span className="vendor-avatar" style={{ color: p.color || 'var(--accent)' }}>{p.name.slice(0, 1)}</span><div><b>{p.name}</b><small>{p.id === 'official' ? '使用官方登录 · ' : ''}{p.models.length} 个模型 · {PROTOCOL_TEXT[p.format]}{!p.enabled ? p.id === 'official' ? ' · 请先在官方客户端加载模型' : ' · 已停用' : ''}</small></div><span className="choice-radio">{providerId === p.id ? '●' : '○'}</span></button>)}</div>}
       </>}
-      {step === 1 && <>
+      {(step === 1 || quickPage && provider?.enabled) && <>
         {agent.id === 'claude-desktop' && claudeLocations.length > 0 && (
           <Field label="Claude 配置位置" hint="请对照 Claude 第三方模型设置中的目录。只会备份和修改所选位置，其他版本保持原样。">
             <select aria-label="Claude 配置位置" className="select" value={claudeLocation} disabled={busy}
@@ -354,20 +458,37 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
             {claudeLocation && <p className="hint" style={{ overflowWrap: 'anywhere' }}>{claudeLocations.find(item => item.id === claudeLocation)?.root}</p>}
           </Field>
         )}
+        {step === 1 && <>
         {returning && <div className="notice"><div><b>上次中转 · {provider?.name}</b>
           <p>已带入上次选择，请核对模型和接入方式。预览并保存后才会切换，使用供应商当前的密钥。</p>
           {resume.mode !== connectionMode && <p role="alert">上次使用直连，当前条件只允许通过网关连接。{directIssue}</p>}
           {!chosenModel && !manualModel && <p role="alert">上次模型已不在列表中，请重新选择。</p>}
         </div></div>}
         {codingDesktop && <DesktopSetupRecovery agent={agent} detected={detected} platform={state.platform} busy={busy} operation={recoveryOperation} canPreview={!!chosenModel} onDetect={() => { void run(() => recoverDesktop('detect')); }} onSelect={() => { void run(() => recoverDesktop('select')); }} />}
-        <div className="review-summary"><b>{provider?.name}</b><span className="chip">{PROTOCOL_TEXT[provider?.format || '']}</span><span className="grow" /><Btn size="sm" disabled={busy || providerId === 'official'} onClick={() => run(async () => { const r = await call('provider.models', { providerId }); if (!r.ok) throw new Error(r.message); await reload(); toast.push(`模型已同步，新增 ${r.added || 0} 个`, 'ok'); })}><Ico name="refresh" size={12} />同步模型</Btn></div>
+        <div className="review-summary"><b>{provider?.name}</b><span className="chip">{PROTOCOL_TEXT[provider?.format || '']}</span><span className="grow" /><Btn size="sm" disabled={busy || providerId === 'official'} onClick={() => run(async () => { const r = await call('provider.models', { providerId }); if (!r.ok) throw new Error(r.message); await reload(); discovery.clear(); toast.push(`模型已同步，新增 ${r.added || 0} 个`, 'ok'); })}><Ico name="refresh" size={12} />同步模型</Btn></div>
+        </>}
+        {quickPage && <div className="quick-models">
+          <b>{desktopClaude ? '选择默认模型' : '选择模型'} <span className="muted"> · {provider?.name}</span></b>
+          {providerId !== 'official' && <Btn size="sm" disabled={discovery.loading} onClick={() => discovery.fetch(providerId)}><Ico name="refresh" size={12} />{discovery.loading ? '获取中…' : '获取模型列表'}</Btn>}
+        </div>}
+        {discovery.warning && <p className="hint" role="alert">{discovery.warning}</p>}
         <Field label={agent.id === 'claude-desktop' ? '选择默认模型' : '选择模型'} hint={agent.id === 'claude-desktop' ? desktopModelHint : undefined}><select aria-label="选择模型" className="select" disabled={manualModel} value={chosenModel} onChange={e => { setModel(e.target.value); clearSelectionFeedback(); }}><option value="" disabled>请选择模型</option>{availableModels.map(m => <option key={m.id} value={m.id}>{m.displayName || m.id}{agent.id === 'claude-desktop' && m.displayName && m.displayName !== m.id ? ` (${m.id})` : ''}{m.contextWindow ? ` · ${fmtCtx(m.contextWindow)} 上下文` : ''}</option>)}</select></Field>
-        {codex && <div><ContextCompactHint value={selectedContextWindow} id="client-context-compact-hint" /><p className="hint">应用时按上下文的 90% 同步默认自动压缩阈值，重启客户端后生效。其他压缩策略与实际触发时机由客户端决定。</p></div>}
+        {step === 1 && codex && <div><ContextCompactHint value={selectedContextWindow} id="client-context-compact-hint" /><p className="hint">应用时按上下文的 90% 同步默认自动压缩阈值，重启客户端后生效。其他压缩策略与实际触发时机由客户端决定。</p></div>}
         {providerId !== 'official' && <>
           {!!availableModels.length && <Btn size="sm" onClick={() => { setManualModel(!manualModel); if (manualModel) setModel(availableModels[0]?.id || ''); clearSelectionFeedback(); }}>{manualModel ? '返回模型列表' : '手动输入其他模型 ID'}</Btn>}
-          {(manualModel || !availableModels.length) && <Field label="手动模型 ID" hint="模型不在列表中时，填写供应商提供的准确 ID；预览前会保存到该供应商。"><input className="input mono" aria-label="手动模型 ID" value={manualModel ? model : chosenModel} onFocus={() => setEditingModel(chosenModel)} onBlur={() => setEditingModel(undefined)} onChange={e => { setManualModel(true); setModel(e.target.value); clearSelectionFeedback(); }} placeholder="填写该服务实际提供的模型 ID" /></Field>}
+          {(manualModel || !availableModels.length) && <Field label="手动模型 ID" hint="请填写供应商提供的准确 ID，应用配置时会保存到该供应商。"><input className="input mono" aria-label="手动模型 ID" value={manualModel ? model : chosenModel} onFocus={() => { if (!manualModel) { setManualModel(true); setModel(chosenModel); } setEditingModel(chosenModel); }} onBlur={() => setEditingModel(undefined)} onChange={e => { setManualModel(true); setModel(e.target.value); clearSelectionFeedback(); }} placeholder="填写该服务实际提供的模型 ID" /></Field>}
           {modelIssue && <p className="hint" role="alert">{modelIssue}</p>}
         </>}
+        {quickPage && <div className="quick-summary">
+          <p>{connectionMode === 'direct' ? '直连供应商，将地址和密钥写入客户端。' : '通过本地网关接入，使用时请保持云桥运行。'}
+            {codex && 'Codex CLI 与桌面端共享配置，保存后自动尝试修复历史会话索引。'}</p>
+          {canSetPermissions && permissionMode === 'full-access' && <p role="alert">当前为高级权限，命令无需逐次批准。可在高级配置中更改。</p>}
+          {!!Object.keys(modelMap).length && <p>已自定义 Claude 模型分工。{missingRole && '有模型已不可用，请在高级配置中重新选择。'}</p>}
+          <label className="checkbox-label"><input type="checkbox" checked={rebuildDamaged} onChange={e => setRebuildDamaged(e.target.checked)} />先备份，无法合并的文件按新配置重建</label>
+          <p>{rebuildDamaged ? '可读取的个人设置会保留。重建文件中的原设置仅保留在备份中。' : '仍会先备份配置。遇到损坏文件时暂停，请核对预览后再决定。'}</p>
+        </div>}
+      </>}
+      {step === 1 && <>
         {displayModel && <div className="model-feature-row">{Object.entries(selectedModel?.capabilities || {}).filter(([, v]) => v).map(([k]) => <span className="chip" key={k}>{({ tools: '工具调用', vision: '视觉理解', thinking: '深度思考' } as any)[k] || k}</span>)}</div>}
         <Field label="接入方式" hint={directIssue || '协议一致时可直连；需要协议转换、多密钥轮换或网关统计时使用本地网关。'}><select className="select" aria-label="接入方式" value={connectionMode} onChange={e => { setMode(e.target.value as 'gateway' | 'direct'); clearSelectionFeedback(); }}><option value="gateway">本地网关（推荐）</option><option value="direct" disabled={!!directIssue}>直连供应商</option></select></Field>
         <div className="notice"><Ico name="route" size={18} /><div><b>{connectionMode === 'direct' ? '客户端直接请求供应商' : '通过本地网关连接'}</b><p>{connectionMode === 'direct' ? '将供应商 API 地址、首个已启用的 Key 和模型 ID 写入客户端配置。客户端直接请求该供应商，配置加载后无需保持云桥运行。' : selectedAuthMode === 'coexist' ? '配置指向本地共存入口，云桥按模型分别使用官方登录或所选供应商的 Key 发送请求；使用期间保持云桥运行。' : '将本地网关地址和令牌写入客户端配置，云桥再使用所选供应商的 URL 与 Key 转发请求并转换协议；使用期间保持云桥运行。'}</p></div></div>
@@ -414,6 +535,6 @@ function ConnectWizard({ agent, state, reload, onClose, reuse }: { agent: AgentC
     </>}
     {!result && <div hidden={step !== 1}><ClientConnectionTests {...payload} disabled={busy || !chosenModel || !!modelIssue} selectionRevision={testRevision} prepare={ensureSelectedModel} onActiveChange={setConnectionTestActive} /></div>}
     </fieldset>
-    {result && <div className="client-restart-success"><h3>{agent.category === 'cli' ? '打开新终端，加载新配置' : '最后一步：重新启动客户端'}</h3><p className="hint">{connectionMode === 'gateway' ? '使用期间保持云桥运行。' : '直连供应商，加载配置后无需保持云桥运行。'}{'保存工作后重新启动客户端，即可加载新配置。'}</p><div className="client-tools"><ClientRestart agent={agent} primary onActiveChange={setClientActionActive} /><ClientDiagnostics agent={agent} /><ClientPermissions agent={agent} onActiveChange={setClientActionActive} onRestored={async () => { setPermissionMode('preserve'); await reload(); }} /></div></div>}
+    {result && <div className="client-restart-success"><h3>{agent.category === 'cli' ? '打开新终端，加载新配置' : '最后一步：重新启动客户端'}</h3><p className="hint">{connectionMode === 'gateway' ? '使用期间保持云桥运行。' : '直连供应商，加载配置后无需保持云桥运行。'}{'保存工作后重新启动客户端，即可加载新配置。'}</p><fieldset className="client-tools" disabled={repairingHistory} style={{ border: 0, padding: 0 }}><ClientRestart agent={agent} primary onActiveChange={setClientActionActive} /><ClientDiagnostics agent={agent} /><ClientPermissions agent={agent} onActiveChange={setClientActionActive} onRestored={async () => { setPermissionMode('preserve'); await reload(); }} /></fieldset></div>}
   </Modal>;
 }

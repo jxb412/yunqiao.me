@@ -45,7 +45,7 @@ import { providerBalance } from './providerBalance.js';
 import { diagnoseClient } from './clientDiagnostics.js';
 import { testClientConnection, cancelClientConnectionTest } from './clientConnectionTest.js';
 import { preferredProviderKey } from './providerCredentials.js';
-import { prepareClientHistory, recoverClientHistory, applyClientHistory, historyPreviewRevision, clientConnectionRevision, clientHistoryContext, CODEX_STATE_IDS, type PreparedClientHistory } from './agentHistory.js';
+import { prepareClientHistory, recoverClientHistory, applyClientHistory, retryClientHistory, historyPreviewRevision, clientConnectionRevision, clientHistoryContext, CODEX_STATE_IDS, type PreparedClientHistory } from './agentHistory.js';
 import { assertClientsStopped, type HistoryContext } from './historyRepairIO.js';
 import { discoverHistoryProviderIds } from './agents/historyProviders.js';
 
@@ -305,22 +305,67 @@ async function readProviderModelPages(endpoint: string, format: Provider['format
   return { error: '模型列表超过 100 页仍未读完，已保留本地模型' };
 }
 
-export async function fetchProviderModels(deps: ActionDeps, payload: { providerId: string }) {
+// getSettings() may migrate legacy files. Discovery must leave them untouched.
+const modelProxy = (store: AuroraStore, provider: Provider) => provider.proxy || store.settings.read().proxy || '';
+
+// Keep credentials out of snapshots; selection must still match the current service.
+function modelConnection(store: AuroraStore, provider: Provider): string {
+  return digest(JSON.stringify({ baseUrl: provider.baseUrl, format: provider.format,
+    headers: provider.headers, proxy: modelProxy(store, provider),
+    keys: provider.apiKeys.map(k => ({ key: k.key, enabled: k.enabled })) }));
+}
+interface ModelDiscovery {
+  providerId: string;
+  connection: string;
+  expires: number;
+  candidates: Map<string, ProviderModel>;
+  selected: Set<string>;
+}
+const modelDiscoveries = new WeakMap<AuroraStore, Map<string, ModelDiscovery>>();
+function rememberModelDiscovery(store: AuroraStore, providerId: string, connection: string, candidates: ProviderModel[]) {
+  let cache = modelDiscoveries.get(store);
+  if (!cache) { cache = new Map(); modelDiscoveries.set(store, cache); }
+  const now = Date.now();
+  for (const [key, entry] of cache) if (entry.expires <= now) cache.delete(key);
+  while (cache.size >= 8) cache.delete(cache.keys().next().value!);
+  const token = randomUUID();
+  cache.set(token, { providerId, connection, expires: now + 30 * 60_000,
+    candidates: new Map(structuredClone(candidates).map(model => [model.id, model])), selected: new Set() });
+  return token;
+}
+function addSelectedModel(store: AuroraStore, { providerId, modelId, discoveryToken }: { providerId: string; modelId: string; discoveryToken?: string }) {
+  if (discoveryToken === undefined) return store.appendProviderModel(providerId, modelId);
+  const entry = modelDiscoveries.get(store)?.get(discoveryToken);
+  const candidate = entry?.candidates.get(modelId);
+  if (!entry || entry.providerId !== providerId || entry.expires <= Date.now() || !candidate) {
+    throw new Error('模型列表已过期或选择不匹配，请重新获取列表或手动输入模型 ID。');
+  }
+  store.appendProviderModel(providerId, modelId, provider => {
+    store.settings.invalidate();
+    if (modelConnection(store, provider) !== entry.connection) throw new Error('供应商连接配置已变化，请重新获取模型列表。');
+    if (entry.selected.has(modelId) && !provider.models.some(m => m.id === modelId)) throw new Error('此模型已被删除，请重新获取模型列表。');
+    return candidate;
+  });
+  // Allow the same snapshot to supply several Claude roles and idempotent retries.
+  entry.selected.add(modelId);
+}
+
+export async function fetchProviderModels(deps: ActionDeps, payload: { providerId: string; previewOnly?: boolean }) {
   deps.store.providers.invalidate();
   deps.store.settings.invalidate();
   const p = deps.store.getProvider(payload.providerId);
   if (!p) return { ok: false, models: [], message: '供应商已不存在，请刷新列表' };
+  if (payload.previewOnly !== undefined && typeof payload.previewOnly !== 'boolean') return { ok: false, models: p.models, message: '模型列表请求参数无效' };
+  if (payload.previewOnly && !p.enabled) return { ok: false, models: p.models, message: '供应商已停用，请重新选择' };
   if (!p.baseUrl.trim()) return { ok: false, models: p.models, message: '请先填写供应商的实际 API 地址，再同步模型' };
-  const connection = (provider: Provider) => JSON.stringify({ baseUrl: provider.baseUrl, format: provider.format,
-    headers: provider.headers, proxy: provider.proxy || deps.store.getSettings().proxy,
-    keys: provider.apiKeys.map(k => ({ key: k.key, enabled: k.enabled })) });
-  const startedConnection = connection(p), startedModels = new Map(p.models.map(m => [m.id, m]));
+  const startedConnection = modelConnection(deps.store, p), startedModels = new Map(p.models.map(m => [m.id, m]));
   const currentProvider = () => {
     deps.store.providers.invalidate();
     deps.store.settings.invalidate();
     const current = deps.store.getProvider(p.id);
     if (!current) return { ok: false, models: [], message: '供应商已删除，本次同步结果已丢弃' } as const;
-    if (connection(current) !== startedConnection) return { ok: false, models: current.models, message: '供应商连接配置已变化，请重新同步模型' } as const;
+    if (payload.previewOnly && !current.enabled) return { ok: false, models: current.models, message: '供应商已停用，请重新选择' } as const;
+    if (modelConnection(deps.store, current) !== startedConnection) return { ok: false, models: current.models, message: '供应商连接配置已变化，请重新同步模型' } as const;
     return { ok: true, current } as const;
   };
   const key = preferredProviderKey(p);
@@ -342,7 +387,7 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
       if (!latest.ok) return latest;
     }
     try {
-      const catalog = await readProviderModelPages(url, p.format, { ...headers, ...p.headers }, p.proxy || deps.store.getSettings().proxy || undefined);
+      const catalog = await readProviderModelPages(url, p.format, { ...headers, ...p.headers }, modelProxy(deps.store, p) || undefined);
       if ('error' in catalog) {
         if (!catalog.retryPath) {
           const latest = currentProvider();
@@ -386,6 +431,13 @@ export async function fetchProviderModels(deps: ActionDeps, payload: { providerI
         if (!models.size) return { ok: false, models: current.models, message: '供应商返回的列表中没有适用于当前协议的对话模型' };
         const merged = [...current.models];
         const modelIndex = new Map(merged.map((model, index) => [model.id, index]));
+        if (payload.previewOnly) {
+          const candidates = [...models.values()]
+            .filter(m => !modelIndex.has(m.id) && !startedModels.has(m.id))
+            .map(applyContextDefaults);
+          return { ok: true, models: [...merged, ...candidates], candidateIds: candidates.map(m => m.id), added: candidates.length, updated: 0,
+            ...(candidates.length ? { discoveryToken: rememberModelDiscovery(deps.store, p.id, startedConnection, candidates) } : {}) };
+        }
         for (const m of models.values()) {
           const index = modelIndex.get(m.id);
           if (index !== undefined) {
@@ -548,7 +600,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
     case 'provider.save':
       return store.saveProvider(payload);
     case 'provider.model.add':
-      store.appendProviderModel(payload.providerId, payload.modelId);
+      addSelectedModel(store, payload);
       return { ok: true };
     case 'model.batch.preview':
       return manageModels(store, payload);
@@ -559,6 +611,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
     case 'provider.test':
       return testProvider(deps, payload);
     case 'provider.models':
+      if (deps.platform === 'web' && payload.previewOnly === true) return { ok: false, message: '请在桌面端获取配置候选模型。' };
       return fetchProviderModels(deps, payload);
     case 'provider.balance':
       return providerBalance(store, payload);
@@ -662,6 +715,9 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
       return testClientConnection(deps, payload);
     case 'agent.test.cancel':
       return cancelClientConnectionTest(deps, payload);
+    case 'agent.history.retry':
+      if (deps.platform === 'web') return { ok: false, message: '请在电脑端处理客户端历史。' };
+      return retryClientHistory(deps, payload);
     case 'agent.preview':
     case 'agent.parameters':
     case 'agent.connect': {
@@ -839,7 +895,10 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
       if (catalogPlan && clientRevision) preview.revision = digest(JSON.stringify({ clientRevision, catalogRevision: planRevision([catalogPlan]) }));
       let history: PreparedClientHistory | undefined;
       if (sharedCodex && preview.ok && action !== 'agent.parameters') {
-        const prepared = await prepareClientHistory(deps, codexPlan(context)[0].after, action === 'agent.preview');
+        // Quick setup never displays a history estimate. The post-write repair
+        // still checks the live configuration, backs up and repairs as usual.
+        const inspectHistory = action === 'agent.preview' && !(deps.platform !== 'web' && payload.quickSetup === true);
+        const prepared = await prepareClientHistory(deps, codexPlan(context)[0].after, inspectHistory);
         history = prepared; preview.history = history.history;
         if (clientConnectionRevision(deps) !== reviewedConnectionRevision) return { ...preview, ok: false, message: '供应商或连接状态在检查期间已变化，请重新预览' };
         preview.revision = historyPreviewRevision(preview.revision, history, reviewedConnectionRevision);
@@ -874,7 +933,7 @@ export async function runAction(deps: ActionDeps, action: string, payload: any):
         if (planRevision(files) !== clientRevision) return { ok: false, message: '配置在检查历史期间已变化，请重新预览' };
         if (catalogPlan) files.push(catalogPlan);
         let result = await applyClientHistory(deps, {
-          prepared: history, files,
+          prepared: history, files, retryAgentId: deps.platform === 'web' ? undefined : agentId,
           revalidate: () => {
             if (recoveryOffer && !recoveryStillCurrent()) throw new Error('恢复点在预览后已变化，请重新预览');
             validateCatalogPreview?.();

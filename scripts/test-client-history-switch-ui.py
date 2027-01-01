@@ -81,7 +81,7 @@ window.renderAgents();"""
                 page.get_by_role('button', name='开始配置 →', exact=True).click()
                 name = page.evaluate('window.state.agentCatalog[0].name')
                 dialog = page.get_by_role('dialog', name='配置 ' + name, exact=True)
-                dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+                dialog.get_by_role('button', name='高级配置', exact=True).click()
                 dialog.get_by_role('combobox', name='选择模型', exact=True).select_option('selected-model')
                 dialog.get_by_role('combobox', name='接入方式', exact=True).select_option('direct')
                 dialog.get_by_role('combobox', name='客户端执行权限', exact=True).select_option('full-access')

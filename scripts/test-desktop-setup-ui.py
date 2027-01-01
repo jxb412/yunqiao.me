@@ -21,6 +21,9 @@ FIXTURE = """() => {
  window.resetFixture();
  window.aurora={invoke:async(action,payload={})=>{
    window.calls.push({action,payload:structuredClone(payload)});
+   if(action==='provider.models' && payload.previewOnly===true && payload.providerId==='supplier'){
+     return {ok:true,models:structuredClone(window.state.providers[0].models),candidateIds:[],added:0,updated:0};
+   }
    if(action==='agent.test'){
      if(window.holdTest)await new Promise(resolve=>window.pendingTests.push(resolve));
      return {ok:!window.testFailure,message:window.testFailure||'测试通过，供应商 API 可用',requestId:payload.requestId,target:payload.target};
@@ -113,7 +116,8 @@ window.renderAgents();"""
                     expect(dialog.get_by_text('官方聊天及云功能可能暂不可用', exact=False)).to_be_visible()
                 elif codex:
                     expect(dialog.get_by_text('API 模式保留官方登录文件', exact=False)).to_be_visible()
-                dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+                automatic = page.evaluate("window.state.agentCatalog[0].support==='automatic'")
+                dialog.get_by_role('button', name='高级配置' if automatic else '下一步：选择模型 →', exact=True).click()
                 dialog.get_by_role('combobox', name='选择模型', exact=True).select_option(selected_model)
                 dialog.get_by_role('button', name='上游网关测试', exact=True).click()
                 expect(dialog.get_by_text('测试通过，供应商 API 可用', exact=False)).to_be_visible()
@@ -277,7 +281,7 @@ window.renderAgents();"""
                     dialog.locator('.provider-choice').filter(has=page.get_by_text('ChatGPT 官方账号', exact=True)).click()
                 else:
                     dialog.get_by_label('保留官方账号并与第三方模型共存', exact=True).check()
-                dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+                dialog.get_by_role('button', name='高级配置', exact=True).click()
                 expect(dialog.get_by_role('combobox', name='接入方式', exact=True)).to_have_value('gateway')
                 expect(dialog.locator('option[value="direct"]')).to_be_disabled()
                 expect(dialog.get_by_text('配置指向本地共存入口', exact=False)).to_be_visible()
@@ -321,7 +325,7 @@ window.renderAgents();"""
             dialog = open_wizard(setup="window.state.detected['chatgpt-desktop'].configured=false;window.state.codexCoexist.identity.available=true;window.state.codexCoexist.models=[{official:true,upstreamModel:'gpt-official',displayName:'官方模型'}]")
             dialog.get_by_role('button', name='上一步', exact=True).click()
             dialog.locator('.provider-choice').filter(has=page.get_by_text('ChatGPT 官方账号', exact=True)).click()
-            dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+            dialog.get_by_role('button', name='高级配置', exact=True).click()
             expect(dialog.locator('#client-context-compact-hint')).to_have_count(0)
             panel = panel_for(dialog)
             expect(panel.get_by_text('应用时创建', exact=True)).to_be_visible()

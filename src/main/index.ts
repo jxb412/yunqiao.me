@@ -59,10 +59,11 @@ function refreshLocalClients(force = false) {
   if (win && !win.isDestroyed()) win.webContents.send('aurora:gateway', status());
 }
 function deps(): ActionDeps { return { store, dataDir: store.dir, gatewayStatus: status, gatewayUrl, restartGateway: ensureGateway, resetCooldowns: () => gateway?.router.resetCooldowns(), platform: process.platform, version: app.getVersion(), localClientWarnings }; }
-async function ensureGateway(): Promise<void> {
+async function ensureGateway(localOnlyIfStopped = false): Promise<void> {
   const pending = gatewayChange || Promise.resolve();
   const change = pending.catch(() => {}).then(async () => {
     const settings = store.getSettings();
+    if (localOnlyIfStopped && (status().running || settings.lanShare || !['127.0.0.1', '::1', 'localhost'].includes(settings.gatewayHost))) return;
     if (gateway) await gateway.stop();
     resetGateway(); gatewayError = '';
     gateway = new GatewayServer({ store, uiDir: path.join(__dirname, '..', 'ui'),
@@ -211,7 +212,7 @@ async function handleAction(action: string, payload: any) {
       if (result.ok && reconnect) result.message += ' 如使用桌面增强，请在增强页面重新连接。';
       return result;
     }
-    case 'gateway.start': await ensureGateway(); return status();
+    case 'gateway.start': await ensureGateway(payload?.localOnlyIfStopped === true); return status();
     case 'gateway.stop': await gateway?.stop(); refreshTray(); return status();
     case 'app.openExternal': await shell.openExternal(allowedExternal(String(payload.url))); return { ok: true };
     case 'app.openPath': { const error = await shell.openPath(String(payload.path)); return { ok: !error, message: error }; }

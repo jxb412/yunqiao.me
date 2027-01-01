@@ -35,7 +35,7 @@ def token():
     return 'fixture.' + base64.urlsafe_b64encode(claims).decode().rstrip('=') + '.fixture'
 
 
-def configuration(key='fixture-source-key-one', model='relay-model-one'):
+def configuration(relay_url, key='fixture-source-key-one', model='relay-model-one'):
     # The native account remains selected. Inactive named providers are also discoverable.
     return f'''# Preserve official login, permissions and MCP
 model_provider = "openai"
@@ -44,12 +44,12 @@ approval_policy = "on-request"
 
 [model_providers.relay]
 name = "国内中转"
-base_url = "https://relay.example.test/v1"
+base_url = "{relay_url}"
 wire_api = "responses"
 experimental_bearer_token = "{key}"
 [model_providers.relay_backup]
 name = "备用线路"
-base_url = "https://relay.example.test/v1"
+base_url = "{relay_url}"
 wire_api = "responses"
 experimental_bearer_token = "{key}"
 [profiles.work]
@@ -95,10 +95,13 @@ def main():
     auth_file.write_text(json.dumps({'auth_mode': 'chatgpt', 'tokens': {'access_token': token(), 'refresh_token': 'fixture-refresh-never-import', 'account_id': 'fixture-account'}}), encoding='utf-8')
     (clients / '.codex/models_cache.json').write_text(json.dumps({'models': [{'slug': 'gpt-fixture', 'display_name': 'GPT 官方模型', 'visibility': 'list', 'context_window': 128000, 'base_instructions': 'Fixture native instructions'}]}), encoding='utf-8')
     (clients / '.claude/.credentials.json').write_text(json.dumps({'claudeAiOauth': {'accessToken': 'fixture-expired-claude', 'refreshToken': 'fixture-claude-refresh', 'expiresAt': int(time.time() * 1000) - 60000}}), encoding='utf-8')
-    config_file.write_text(configuration(), encoding='utf-8', newline='\n')
-    original_config, original_auth = config_file.read_bytes(), auth_file.read_bytes()
     catalog = ThreadingHTTPServer(('127.0.0.1', 0), CatalogHandler)
     threading.Thread(target=catalog.serve_forever, daemon=True).start()
+    # Selecting a supplier now probes the model list. Keep each fixture on
+    # loopback, with a 404 for discovery so manual fallback stays exercised.
+    relay_url = f'http://127.0.0.1:{catalog.server_port}/relay/v1'
+    config_file.write_text(configuration(relay_url), encoding='utf-8', newline='\n')
+    original_config, original_auth = config_file.read_bytes(), auth_file.read_bytes()
     gateway_port, debug_port = free_port(), free_port()
     (data / 'settings.json').write_text(json.dumps({'theme': 'light', 'gatewayHost': '127.0.0.1', 'gatewayPort': gateway_port, 'gatewayToken': 'fixture-local-gateway-token',
         'autoStartGateway': True, 'autoCheckUpdate': False, 'autoSyncModels': False, 'closeToTray': False, 'launchAtLogin': False,
@@ -162,7 +165,7 @@ def main():
                     expect(checkbox).not_to_be_checked()
                     checkbox.check()
                     expect(checkbox).to_be_checked()
-                dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+                dialog.get_by_role('button', name='高级配置', exact=True).click()
                 dialog.get_by_label('选择模型', exact=True).select_option(model)
                 before = config_file.read_bytes()
                 dialog.get_by_role('button', name='预览配置 →', exact=True).click()
@@ -245,7 +248,7 @@ def main():
             assert all(not state()['agents'][key]['connected'] for key in ['codex-cli', 'chatgpt-desktop', 'codex-desktop'])
             checks.append('UI restore returns the exact original configuration across repeated choices and disconnects both entry points')
 
-            config_file.write_text(configuration('fixture-source-key-two', 'relay-model-two'), encoding='utf-8', newline='\n')
+            config_file.write_text(configuration(relay_url, 'fixture-source-key-two', 'relay-model-two'), encoding='utf-8', newline='\n')
             go('我的供应商')
             # Do not invoke localClients.scan: the running main process must discover this change itself.
             # wait_for_function polls a synchronous predicate; an async Promise can be truthy
@@ -265,7 +268,7 @@ def main():
             checks.append('The running application automatically discovers source rotation and new models without clicking rescan')
 
             rpc('provider.save', {'id': supplier['id'], 'name': '用户手工维护的供应商'})
-            config_file.write_text(configuration('fixture-source-key-three', 'relay-model-three'), encoding='utf-8', newline='\n')
+            config_file.write_text(configuration(relay_url, 'fixture-source-key-three', 'relay-model-three'), encoding='utf-8', newline='\n')
             preserved = source_scan()
             manual = next(item for item in preserved['providers'] if item['id'] == supplier['id'])
             assert manual['name'] == '用户手工维护的供应商' and manual['apiKeys'][0]['key'] == 'fixture-source-key-two'
@@ -279,13 +282,13 @@ def main():
             assert all(item['status'] == 'ignored' and item.get('canRestore') for item in deleted['localClients']['sources'])
             checks.append('Deleted imported providers stay deleted during subsequent forced scans')
 
-            empty = rpc('provider.save', {'name': '手填模型服务', 'baseUrl': 'https://manual.example.test/v1', 'format': 'openai-responses', 'enabled': True,
+            empty = rpc('provider.save', {'name': '手填模型服务', 'baseUrl': f'http://127.0.0.1:{catalog.server_port}/manual/v1', 'format': 'openai-responses', 'enabled': True,
                 'models': [], 'apiKeys': [{'id': 'manual-fixture', 'label': 'fixture', 'key': 'fixture-manual-api-key', 'enabled': True, 'weight': 1}]})
             source_scan()
             before_manual = config_file.read_bytes()
             dialog = open_wizard()
             dialog.locator('.provider-choice').filter(has=page.get_by_text('手填模型服务', exact=True)).click()
-            dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+            dialog.get_by_role('button', name='高级配置', exact=True).click()
             dialog.get_by_label('手动模型 ID', exact=True).fill('manual-model-valid')
             dialog.get_by_role('button', name='预览配置 →', exact=True).click()
             expect(dialog.locator('.config-preview:has(> .preview-columns)')).to_have_count(1)
@@ -308,7 +311,7 @@ def main():
             checkbox = dialog.get_by_label('保留官方账号并与第三方模型共存', exact=True)
             if checkbox.is_checked():
                 checkbox.uncheck()
-            dialog.get_by_role('button', name='下一步：选择模型 →', exact=True).click()
+            dialog.get_by_role('button', name='高级配置', exact=True).click()
             dialog.get_by_role('button', name='预览配置 →', exact=True).click()
             dialog.get_by_role('button', name='预览全新配置', exact=True).click()
             expect(dialog.get_by_text('仅重建以下无法合并的文件', exact=True)).to_be_visible()

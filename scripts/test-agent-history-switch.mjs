@@ -268,6 +268,100 @@ try {
     f.control.blockers = [];
     const retry = await f.connect(); assert(retry.ok, retry.message); aligned(f);
   });
+  const retryHistory = (f, retryToken, patch = {}, deps = f.deps) => api.runAction(deps, 'agent.history.retry', { agentId: 'codex-cli', retryToken, ...patch });
+  async function busyConnection(name) {
+    const f = fixture(name);
+    f.add(4100);
+    f.control.blockers = ['fixture-running'];
+    const result = await f.connect();
+    assert(result.ok, result.message); noSecrets(result);
+    assert.equal(result.history.code, 'CLIENT_HISTORY_BUSY');
+    assert.equal(typeof result.history.retryToken, 'string');
+    f.retryToken = result.history.retryToken;
+    assert(!read(path.join(f.store.dir, 'agents.json')).includes(f.retryToken));
+    return f;
+  }
+  await check('Desktop history retry waits without writes, accepts only its scoped request and processes the latest sessions once', async () => {
+    const f = await busyConnection('desktop-retry'), before = snapshot(f);
+    const reject = async pending => { const response = await pending; assert.equal(response.ok, false); noSecrets(response); };
+    await reject(retryHistory(f, 'invented'));
+    await reject(retryHistory(f, f.retryToken, { agentId: 'chatgpt-desktop' }));
+    await reject(retryHistory(f, f.retryToken, { home: f.home, configurationText: originalConfig, targetProvider: 'untrusted' }));
+    await reject(retryHistory(f, f.retryToken, {}, { ...f.deps, platform: 'web' }));
+    await reject(retryHistory(f, f.retryToken, {}, { ...f.deps, store: new api.AuroraStore(f.store.dir) }));
+    const waiting = await retryHistory(f, f.retryToken);
+    assert(waiting.ok); assert.equal(waiting.history.code, 'CLIENT_HISTORY_BUSY'); assert.equal(waiting.history.retryToken, f.retryToken);
+    assertSnapshot(f, before);
+    f.add(4101, { archived: true });
+    f.control.blockers = [];
+    const untouched = filesSnapshot([f.config, f.auth, f.catalog, ...['providers', 'agents', 'settings'].map(id => path.join(f.store.dir, id + '.json'))]);
+    const prior = snapshot(f);
+    const [result, duplicate] = await Promise.all([retryHistory(f, f.retryToken), retryHistory(f, f.retryToken)]);
+    assert.equal(duplicate.ok, false);
+    assert(result.ok, result.message); noSecrets(result);
+    assert.equal(result.history.status, 'completed'); assert.equal(result.history.retryToken, undefined);
+    assert.equal(result.history.repaired, 2); aligned(f);
+    historyBackup(f, result, prior.files.filter(file => f.sessions.some(s => s.file === file.file)), prior.rows);
+    assertFiles(untouched);
+    await reject(retryHistory(f, f.retryToken));
+  });
+  await check('History retries expire and stop after an external config, provider, connection or SQLite location change', async () => {
+    const changes = {
+      config: f => write(f.config, read(f.config) + '\n# external edit\n'),
+      state: f => f.store.saveAgent({ id: 'codex-cli', connected: false }),
+      provider: f => f.store.saveProvider({ id: f.provider.id, baseUrl: 'https://other.invalid/v1' }),
+      location: f => { f.deps.historyContext.sqliteHome = path.join(f.home, 'different'); },
+      expiry: () => { const timestamp = Date.now() + 301_000; Date.now = () => timestamp; },
+    };
+    for (const [name, mutate] of Object.entries(changes)) {
+      const f = await busyConnection('stale-retry-' + name), now = Date.now;
+      f.control.blockers = [];
+      try {
+        mutate(f);
+        const before = snapshot(f), response = await retryHistory(f, f.retryToken);
+        assert.equal(response.ok, false, name); noSecrets(response); assertSnapshot(f, before);
+      } finally { Date.now = now; }
+      assert.equal((await retryHistory(f, f.retryToken)).ok, false);
+    }
+  });
+  await check('Reapplying the same connection invalidates the old attempt and a web connect cannot issue a retry token', async () => {
+    const f = await busyConnection('retry-latest'), current = await f.connect();
+    assert(current.history.retryToken && current.history.retryToken !== f.retryToken);
+    assert.equal((await retryHistory(f, f.retryToken)).ok, false);
+    f.deps.platform = 'web';
+    const remote = await f.connect();
+    assert(remote.ok, remote.message); assert.equal(remote.history.code, 'CLIENT_HISTORY_BUSY'); assert(!remote.history.retryToken);
+    delete f.deps.platform;
+    assert.equal((await retryHistory(f, current.history.retryToken)).ok, false);
+  });
+  await check('A connection change after backup stops retry before history writes and consumes its token', async () => {
+    const f = await busyConnection('retry-mid-flight');
+    const before = snapshot(f);
+    let checks = 0;
+    f.deps.historyContext.blockingProcesses = async () => {
+      if (++checks === 3) f.store.saveAgent({ id: 'codex-cli', connected: false });
+      return [];
+    };
+    const response = await retryHistory(f, f.retryToken);
+    assert.equal(checks, 3); assert(response.ok); assert.equal(response.history.status, 'failed');
+    assert(!response.history.retryToken); noSecrets(response);
+    assertFiles(before.files); assert.deepEqual(f.rows(), before.rows);
+    assert.equal(f.store.listAgents()['codex-cli'].connected, false);
+    assert.equal((await retryHistory(f, f.retryToken)).ok, false);
+  });
+  await check('A competing edit immediately after the connection commit cannot receive a history retry', async () => {
+    const f = fixture('retry-post-commit');
+    f.control.blockers = ['fixture-running'];
+    const save = f.store.saveAgentsIfUnchanged.bind(f.store);
+    f.store.saveAgentsIfUnchanged = (...args) => {
+      const committed = save(...args);
+      f.store.saveAgent({ id: 'codex-cli', connected: false });
+      return committed;
+    };
+    const result = await f.connect();
+    assert(result.ok, result.message); assert.equal(result.history.code, 'CLIENT_HISTORY_BUSY');
+    assert(!result.history.retryToken); assert.equal(f.store.listAgents()['codex-cli'].connected, false);
+  });
   await check('A client already running at preview can apply reapply and disconnect without reading or modifying history or official auth', async () => {
     const f = fixture('always-running'), session = f.add(3000), before = f.rows(), prepare = DatabaseSync.prototype.prepare; f.control.blockers = ['private-running-client'];
     DatabaseSync.prototype.prepare = function(sql) { if (/sqlite_master|threads|quick_check/.test(sql)) throw new Error('Running history must never be scanned'); return prepare.call(this, sql); };
